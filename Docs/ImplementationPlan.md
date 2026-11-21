@@ -210,3 +210,16 @@ Known limitations:
 Port the previous implementation's UI (`Applications/UI`, `Modules/onebox_ui`) to `MBoxCoreAudio`,
 linking `MBoxCoreEmbedded`. Analysis, decisions and order: `Docs/UIPortPlan.md`. Steps 1 to 4
 done, and the tuner (step 5); the bank-slot loudness is postponed.
+
+## Phase 10: MIDI and DMX tracks
+
+From the analysis `One_Band_Box_MIDI_DMX_Design_Analysis.pdf` (kept outside the repo), its
+phase 1 in the library: `MBoxMidiTrack` and `MBoxDMXTrack` in the song, saved in track.json,
+played on the shared frame clock with seek and stop rules (`Docs/DataModel.md`). MIDI goes to
+MIDI output devices (`MBoxMidiSender`), DMX to Art-Net (`MBoxDmxSender`, rig.json `dmx`).
+Done (2026-11-21), tested in `Tests/MBoxMidiDmxTests.cpp`. The UI edits them: "MIDI" and "DMX
+lights" in the arrangement's + menu, their lanes (notes and events, cue fades; double-click adds a
+note or a fade), the Track tab (MIDI output and events table, DMX cues table), and the Art-Net
+address and blackout on stop in the Audio window; they have no mixer strip or mute / solo. Not
+done yet: editing them over TCP, MIDI to hosted plugins, fixture profiles, the rack's own DMX
+controller.

@@ -451,7 +451,8 @@ void MixerPanel::sessionChanged()
     if (song != nullptr)
     {
         for (const auto& track : song->getTracks())
-            ids.push_back (track->getId());
+            if (UIHelpers::hasMix (track->getType()))   // MIDI and DMX have nothing to mix
+                ids.push_back (track->getId());
 
         if (showsClick (*song))
             ids.push_back (Strip::clickId);
@@ -555,6 +556,9 @@ void MixerPanel::rebuildStrips()
     {
         for (const auto& track : song->getTracks())
         {
+            if (! UIHelpers::hasMix (track->getType()))
+                continue;
+
             auto strip = std::make_unique<Strip> (m_session, m_pluginWindows, track->getId(), juce::Colours::grey);
             const auto trackId = track->getId();
             auto* stripPtr = strip.get();

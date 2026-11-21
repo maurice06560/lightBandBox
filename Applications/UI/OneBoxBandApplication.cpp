@@ -23,6 +23,9 @@ void OneBoxBandApplication::initialise (const juce::String& commandLine)
 
     m_snapshotBanks = arguments.contains ("--banks");
 
+    if (const auto index = arguments.indexOf ("--track"); index >= 0 && index + 1 < arguments.size())
+        m_snapshotTrack = arguments[index + 1].getIntValue();
+
     // Everything without a look and feel of its own (alert windows, popups) uses the OneBox theme
     juce::LookAndFeel::setDefaultLookAndFeel (&onebox::ui::LookAndFeel::getShared());
 
@@ -106,6 +109,13 @@ void OneBoxBandApplication::takeSnapshotWhenReady (int attemptsLeft)
     }
 
     auto* main = dynamic_cast<MainComponent*> (m_mainWindow->getContent());
+
+    if (auto* song = m_session->getSelectedSong(); song != nullptr && juce::isPositiveAndNotGreaterThan (m_snapshotTrack, (int) song->getTracks().size())
+                                                   && m_snapshotTrack > 0)
+    {
+        m_session->selectTrack (song->getTracks()[(size_t) m_snapshotTrack - 1]->getId());
+        m_session->showInList (Session::ListTab::Track, {});
+    }
 
     if (m_snapshotBanks && main != nullptr)
         main->showBanks();

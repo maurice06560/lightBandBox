@@ -22,6 +22,12 @@ constexpr int ticksPerQuarterNote = 960;
 constexpr int ticksPerDivision    = 240;  // one division is a sixteenth note
 constexpr int countInBeats        = 4;
 
+// DMX512: slots per universe, universes a song can address (1-based), and how often the
+// lighting state is evaluated and sent
+constexpr int dmxChannelsPerUniverse = 512;
+constexpr int maxDmxUniverses        = 4;
+constexpr int dmxRefreshRate         = 40;  // Hz
+
 // The only sample rate supported for WAV files and for the engine
 constexpr double supportedSampleRate = 44100.0;
 

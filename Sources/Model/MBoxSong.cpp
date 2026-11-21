@@ -188,6 +188,15 @@ void MBoxSong::clampPositionsToSignatures()
         else if (auto* info = dynamic_cast<MBoxInfoTrack*> (track.get()))
             for (auto& click : info->m_infoClicks)
                 click = clampPosition (timeline, click);
+        else if (auto* midi = dynamic_cast<MBoxMidiTrack*> (track.get()))
+            for (auto& event : midi->m_events)
+                event.m_position = clampPosition (timeline, event.m_position);
+        else if (auto* dmx = dynamic_cast<MBoxDMXTrack*> (track.get()))
+            for (auto& cue : dmx->m_cues)
+            {
+                cue.m_start = clampPosition (timeline, cue.m_start);
+                cue.m_end = juce::jmax (cue.m_start, clampPosition (timeline, cue.m_end));
+            }
     }
 }
 

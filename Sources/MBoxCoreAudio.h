@@ -245,6 +245,17 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setBufferSize (int bufferSize);
 
     //==========================================================================
+    // MIDI and DMX tracks (edited through getSongInstance(), like the other tracks). MIDI
+    // tracks send to a MIDI output device by name; DMX tracks are sent to the outputs set in
+    // the rig (MBoxRig::m_dmx, then rigChanged()).
+    //
+    // The MIDI output devices connected now
+    std::vector<std::string> getMidiOutputNames() const;
+    // The latest lighting state sent of a universe (1 to maxDmxUniverses): 512 values, or
+    // empty for an invalid universe
+    std::vector<std::uint8_t> getDmxUniverse (int universe) const;
+
+    //==========================================================================
     // Tuner. While it's on, one device input (1-based) goes to the tuner only: it is silent for
     // every track (their live chains and DI outputs), playing or not, until the tuner is off.
     // tuner events report its pitch about 20 times per second while there is one, then once

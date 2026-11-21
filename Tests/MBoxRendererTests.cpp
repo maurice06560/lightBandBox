@@ -112,7 +112,7 @@ public:
             constexpr int latency = 1000;
             const auto banks = createDefaultBanks();
             const MBoxRig rig;
-            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {} };
+            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
             juce::String error;
             auto player = buildPlaylistPlayer (playlist, context, error);
             expect (player != nullptr, error);
@@ -357,7 +357,7 @@ public:
             auto* running = load (renderer, playlist);
             const auto banks = createDefaultBanks();
             const MBoxRig rig;
-            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {} };
+            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
             juce::String error;
 
             // A cue track added to A
@@ -540,7 +540,7 @@ private:
     {
         const auto banks = createDefaultBanks();
         const MBoxRig rig;
-        const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {} };
+        const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
         juce::String error;
         auto player = buildPlaylistPlayer (playlist, context, error);
         expect (player != nullptr, error);

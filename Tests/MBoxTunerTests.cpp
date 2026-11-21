@@ -94,7 +94,7 @@ public:
             MBoxAudioClipCache clips;
             const auto banks = createDefaultBanks();
             const MBoxRig rig;
-            const MBoxPlayerBuildContext context { clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {} };
+            const MBoxPlayerBuildContext context { clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
             juce::String error;
             auto player = buildPlaylistPlayer (playlist, context, error);
             expect (player != nullptr, error);

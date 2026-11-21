@@ -18,8 +18,8 @@ class StartupSplash;
 // runs the library, it says so and quits.
 //
 // Command line: --snapshot <file.png> renders the main window into a PNG once the first song
-// has loaded (or after 10 s), then quits; with --banks, the Banks window. For checking the
-// layout without a screen.
+// has loaded (or after 10 s), then quits; with --banks, the Banks window; with --track <n>, with
+// the song's n-th track selected and the Track tab shown. For checking the layout without a screen.
 //==============================================================================
 class OneBoxBandApplication final : public juce::JUCEApplication
 {
@@ -45,6 +45,7 @@ private:
 
     juce::File m_snapshotFile;
     bool m_snapshotBanks = false;
+    int m_snapshotTrack = 0;   // --track n: the selected song's n-th track (1-based) in the Track tab
     std::unique_ptr<StartupSplash> m_splash;
     std::unique_ptr<MBoxCoreAudio> m_core;
     std::unique_ptr<Session> m_session;

@@ -29,6 +29,31 @@ std::optional<MBoxSlotRef> MBoxSongPlayer::Track::getSlotAt (std::int64_t frame)
     return it == m_slotChanges.begin() ? it->second : std::prev (it)->second;
 }
 
+std::uint8_t MBoxSongPlayer::Track::DmxCue::getValueAt (std::int64_t frame) const noexcept
+{
+    if (frame >= m_endFrame)
+        return m_endValue;
+
+    const auto t = (double) (frame - m_startFrame) / (double) (m_endFrame - m_startFrame);
+
+    switch (m_curve)
+    {
+        case MBoxDmxCue::Curve::Step:
+            return m_startValue;
+
+        case MBoxDmxCue::Curve::Smooth:
+        {
+            const auto eased = t * t * (3.0 - 2.0 * t);
+            return (std::uint8_t) std::lround (m_startValue + (m_endValue - m_startValue) * eased);
+        }
+
+        case MBoxDmxCue::Curve::Linear:
+            break;
+    }
+
+    return (std::uint8_t) std::lround (m_startValue + (m_endValue - m_startValue) * t);
+}
+
 MBoxSongPlayer::Track* MBoxSongPlayer::findTrack (int trackId) noexcept
 {
     for (auto& track : m_tracks)
@@ -113,6 +138,44 @@ namespace
 
         std::sort (clicks.begin(), clicks.end());
         return clicks;
+    }
+
+    // MIDI events in frames, in the track's order (sorted by position, stable)
+    void buildMidiEvents (const MBoxMidiTrack& midi, const MBoxPlayerBuildContext& context, MBoxSongPlayer::Track& track,
+                          const MBoxSongPlayer& player)
+    {
+        track.m_midiPort = context.m_midiPortIndex ? context.m_midiPortIndex (midi.getMidiOutput()) : 0;
+
+        for (const auto& event : midi.getEvents())
+        {
+            MBoxSongPlayer::Track::MidiEvent runtime { player.m_timeline.barToFrames (event.m_position), {}, event.m_message.getRawDataSize() };
+            std::copy (event.m_message.getRawData(), event.m_message.getRawData() + runtime.m_size, runtime.m_bytes.begin());
+            track.m_midiEvents.push_back (runtime);
+        }
+
+        std::stable_sort (track.m_midiEvents.begin(), track.m_midiEvents.end(),
+                          [] (const auto& a, const auto& b) { return a.m_frame < b.m_frame; });
+    }
+
+    // DMX cues in frames, grouped by channel, each channel's sorted by start (stable, so a later
+    // cue starting together with an earlier one comes after it and wins)
+    void buildDmxChannels (const MBoxDMXTrack& dmx, MBoxSongPlayer::Track& track, MBoxSongPlayer& player)
+    {
+        std::map<int, std::vector<MBoxSongPlayer::Track::DmxCue>> channels;
+
+        for (const auto& cue : dmx.getCues())
+        {
+            const auto slot = (cue.m_universe - 1) * dmxChannelsPerUniverse + cue.m_channel - 1;
+            channels[slot].push_back ({ player.m_timeline.barToFrames (cue.m_start), player.m_timeline.barToFrames (cue.m_end),
+                                        cue.m_startValue, cue.m_endValue, cue.m_curve });
+            player.m_dmxUniverses = juce::jmax (player.m_dmxUniverses, cue.m_universe);
+        }
+
+        for (auto& [slot, cues] : channels)
+        {
+            std::stable_sort (cues.begin(), cues.end(), [] (const auto& a, const auto& b) { return a.m_startFrame < b.m_startFrame; });
+            track.m_dmxChannels.push_back ({ slot, std::move (cues) });
+        }
     }
 
     // Whether a running chain built from one effect list can stand for another: the same
@@ -239,6 +302,14 @@ namespace
             else if (const auto* info = dynamic_cast<const MBoxInfoTrack*> (modelTrack.get()))
             {
                 track.m_infoClicks = buildInfoClicks (*info, *player);
+            }
+            else if (const auto* midi = dynamic_cast<const MBoxMidiTrack*> (modelTrack.get()))
+            {
+                buildMidiEvents (*midi, context, track, *player);
+            }
+            else if (const auto* dmx = dynamic_cast<const MBoxDMXTrack*> (modelTrack.get()))
+            {
+                buildDmxChannels (*dmx, track, *player);
             }
 
             const auto numChannels = track.m_type == TrackType::Audio ? 2 : 1;

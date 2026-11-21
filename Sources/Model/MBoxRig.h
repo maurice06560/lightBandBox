@@ -74,6 +74,17 @@ struct MBoxDeviceSettings
 };
 
 //==============================================================================
+// Where the DMX tracks' lighting state goes, and what it does when the transport stops.
+// Art-Net sends universe u (1-based) as Art-Net port-address u - 1 to m_artNetAddress (an IP
+// address, a broadcast address such as 2.255.255.255, or empty for no Art-Net output).
+//==============================================================================
+struct MBoxDmxSettings
+{
+    bool m_blackoutOnStop { false };  // false: the lights hold their state when stopped
+    juce::String m_artNetAddress;
+};
+
+//==============================================================================
 // Everything describing the rack itself rather than a song, saved in rig.json
 //==============================================================================
 struct MBoxRig
@@ -82,6 +93,7 @@ struct MBoxRig
 
     std::array<MBoxMixBus, numberOfMixBus> m_mixBuses;  // m_mixBuses[i] has id i + 1
     MBoxDeviceSettings m_device;
+    MBoxDmxSettings m_dmx;
 };
 
 // Converts between a volume in dB and a linear gain. Volumes at or below minVolumeDb are silent.

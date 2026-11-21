@@ -1069,8 +1069,492 @@ protected:
 };
 
 //==============================================================================
+/** The events of the selected MIDI track: position, kind, channel and values. */
+class MidiEventTable final : public EventTable
+{
+public:
+    explicit MidiEventTable (Session& session)
+        : EventTable (session, { { "Position", 90, true }, { "Type", 110, false }, { "Ch", 40, true },
+                                 { "Value 1", 70, true }, { "Value 2", 60, true } })
+    {
+    }
+
+    int getNumRows() override
+    {
+        auto* track = midiTrack();
+        return track != nullptr ? (int) track->getEvents().size() : 0;
+    }
+
+    int rowForPosition (const Bar& position) override
+    {
+        auto* track = midiTrack();
+
+        if (track == nullptr)
+            return -1;
+
+        const auto& events = track->getEvents();
+
+        for (size_t i = 0; i < events.size(); ++i)
+            if (events[i].m_position == position)
+                return (int) i;
+
+        return -1;
+    }
+
+protected:
+    MBoxMidiTrack* midiTrack()
+    {
+        return dynamic_cast<MBoxMidiTrack*> (m_session.getSelectedTrack());
+    }
+
+    juce::String getCaption() override { return "Events"; }
+    juce::String getHint() override    { return {}; }   // the track page explains them
+    bool canAdd() override             { return midiTrack() != nullptr; }
+
+    bool hasCustomCell (int columnId) override { return columnId == 2; }
+
+    juce::Component* createCustomCell (int row, int, juce::Component* existing) override
+    {
+        auto* box = dynamic_cast<juce::ComboBox*> (existing);
+
+        if (box == nullptr)
+        {
+            delete existing;
+            box = new juce::ComboBox();
+        }
+
+        box->clear (juce::dontSendNotification);
+        box->addItemList (UIHelpers::midiKindNames(), 1);
+        const auto& message = midiTrack()->getEvents()[(size_t) row].m_message;
+        box->setSelectedId ((int) UIHelpers::midiKind (message) + 1, juce::dontSendNotification);
+        box->setEnabled (! m_session.isEditLocked());
+        box->onChange = [this, row, box]
+        {
+            // As with text cells: apply after the callback, since the edit rebuilds this combo box
+            juce::MessageManager::callAsync ([table = juce::Component::SafePointer<MidiEventTable> (this), row, id = box->getSelectedId()]
+            {
+                if (table != nullptr && id > 0)
+                    table->setKind (row, (UIHelpers::MidiKind) (id - 1));
+            });
+        };
+
+        return box;
+    }
+
+    juce::String getCellText (int row, int columnId) override
+    {
+        const auto& event = midiTrack()->getEvents()[(size_t) row];
+
+        switch (columnId)
+        {
+            case 1:  return UIHelpers::positionText (event.m_position);
+            case 3:  return juce::String (event.m_message.getChannel());
+            case 4:  return UIHelpers::midiFirstValueText (event.m_message);
+            case 5:  return UIHelpers::midiSecondValueText (event.m_message);
+            default: return {};
+        }
+    }
+
+    bool isCellEditable (int row, int columnId) override
+    {
+        if (columnId != 5)
+            return columnId != 2;
+
+        auto* track = midiTrack();
+        return track != nullptr && row < (int) track->getEvents().size()
+            && UIHelpers::midiHasSecondValue (UIHelpers::midiKind (track->getEvents()[(size_t) row].m_message));
+    }
+
+    /** Applies an edit to the selected MIDI track. */
+    juce::Result editMidi (const std::function<juce::Result (MBoxMidiTrack&)>& edit, const juce::String& message)
+    {
+        return m_session.editTrack ([&edit] (MBoxTrack& t)
+                                    {
+                                        auto* midi = dynamic_cast<MBoxMidiTrack*> (&t);
+                                        return midi != nullptr ? edit (*midi) : juce::Result::fail ("Not a MIDI track");
+                                    },
+                                    message);
+    }
+
+    /** Replaces an event and selects it where it went. */
+    juce::Result replace (int row, const Bar& position, const juce::MidiMessage& message, const juce::String& status)
+    {
+        const auto result = editMidi ([&] (MBoxMidiTrack& t) { return t.replaceEvent (row, position, message); }, status);
+
+        if (result.wasOk())
+            selectRow (lastRowAt (position, message));
+
+        return result;
+    }
+
+    int lastRowAt (const Bar& position, const juce::MidiMessage& message)
+    {
+        const auto& events = midiTrack()->getEvents();
+
+        for (auto i = (int) events.size() - 1; i >= 0; --i)
+            if (events[(size_t) i].m_position == position && events[(size_t) i].m_message.getDescription() == message.getDescription())
+                return i;
+
+        return -1;
+    }
+
+    void setKind (int row, UIHelpers::MidiKind kind)
+    {
+        auto* track = midiTrack();
+
+        if (track == nullptr || row >= (int) track->getEvents().size())
+            return;
+
+        const auto& event = track->getEvents()[(size_t) row];
+        auto [first, second] = UIHelpers::midiValues (event.m_message);
+
+        // Keep the values where they mean the same; otherwise start from sensible ones
+        const auto wasNote = UIHelpers::midiIsNoteKind (UIHelpers::midiKind (event.m_message));
+
+        if (UIHelpers::midiIsNoteKind (kind) && ! wasNote)
+            first = 60;
+
+        if (kind == UIHelpers::MidiKind::PitchBend || UIHelpers::midiKind (event.m_message) == UIHelpers::MidiKind::PitchBend)
+            first = 0;
+
+        if (kind == UIHelpers::MidiKind::NoteOn && second == 0)
+            second = 100;
+
+        const auto message = UIHelpers::makeMidi (kind, event.m_message.getChannel(), first, second);
+        replace (row, event.m_position, message, UIHelpers::midiKindNames()[(int) kind] + " at " + UIHelpers::positionText (event.m_position));
+    }
+
+    juce::Result setCellText (int row, int columnId, const juce::String& text) override
+    {
+        auto* song = m_session.getSelectedSong();
+        const auto event = midiTrack()->getEvents()[(size_t) row];
+        const auto kind = UIHelpers::midiKind (event.m_message);
+        auto channel = event.m_message.getChannel();
+        auto [first, second] = UIHelpers::midiValues (event.m_message);
+        auto position = event.m_position;
+        const auto number = text.trim();
+        const auto isNumber = number.isNotEmpty() && number.trimCharactersAtStart ("-").containsOnly ("0123456789");
+
+        switch (columnId)
+        {
+            case 1:
+                if (auto r = parseSongPosition (*song, text, position); r.failed())
+                    return r;
+                break;
+
+            case 3:
+                if (! isNumber || number.getIntValue() < 1 || number.getIntValue() > 16)
+                    return juce::Result::fail ("A MIDI channel is 1 to 16");
+                channel = number.getIntValue();
+                break;
+
+            case 4:
+                if (UIHelpers::midiIsNoteKind (kind))
+                {
+                    const auto note = UIHelpers::parseNote (text.upToFirstOccurrenceOf ("(", false, false));
+
+                    if (! note.has_value())
+                        return juce::Result::fail ("Invalid note \"" + text + "\" (e.g. 60, C4 or F#2)");
+
+                    first = *note;
+                }
+                else if (kind == UIHelpers::MidiKind::PitchBend)
+                {
+                    if (! isNumber || number.getIntValue() < -8192 || number.getIntValue() > 8191)
+                        return juce::Result::fail ("A pitch bend is -8192 to 8191 (0 is the centre)");
+
+                    first = number.getIntValue();
+                }
+                else
+                {
+                    if (! isNumber || ! juce::isPositiveAndBelow (number.getIntValue(), 128))
+                        return juce::Result::fail ("A MIDI value is 0 to 127");
+
+                    first = number.getIntValue();
+                }
+                break;
+
+            default:
+                if (! isNumber || ! juce::isPositiveAndBelow (number.getIntValue(), 128))
+                    return juce::Result::fail ("A MIDI value is 0 to 127");
+
+                second = number.getIntValue();
+
+                if (kind == UIHelpers::MidiKind::NoteOn && second == 0)
+                    return juce::Result::fail ("A note on needs a velocity of 1 to 127 (use a note off to end a note)");
+                break;
+        }
+
+        return replace (row, position, UIHelpers::makeMidi (kind, channel, first, second),
+                        UIHelpers::midiKindNames()[(int) kind] + " at " + UIHelpers::positionText (position));
+    }
+
+    juce::Result addRow() override
+    {
+        auto* song = m_session.getSelectedSong();
+
+        if (midiTrack() == nullptr || song == nullptr)
+            return juce::Result::fail ("Select a MIDI track first");
+
+        const auto position = m_session.getCursor();
+        const auto result = editMidi ([&] (MBoxMidiTrack& t) { return addNote (*song, t, position); },
+                                      "Note C4 added at " + UIHelpers::positionText (position) + ", one beat long");
+        selectRow (lastRowAt (position, juce::MidiMessage::noteOn (1, 60, (std::uint8_t) 100)));
+        return result;
+    }
+
+    juce::Result deleteRow (int row) override
+    {
+        return editMidi ([row] (MBoxMidiTrack& t) { return t.removeEvent (row) ? juce::Result::ok() : juce::Result::fail ("No event there"); },
+                         "MIDI event deleted");
+    }
+
+public:
+    /** Adds a C4 note at a position: a note on, and its note off one beat-unit later. */
+    static juce::Result addNote (const MBoxSong& song, MBoxMidiTrack& track, const Bar& position)
+    {
+        const auto timeline = song.getTimeline();
+        const auto ticks = timeline.barToTicks (position);
+        const auto end = timeline.ticksToBar (ticks + timeline.getSignatureAtBar (position.m_bar).ticksPerBeatUnit());
+
+        if (auto result = track.addEvent (position, juce::MidiMessage::noteOn (1, 60, (std::uint8_t) 100)); result.failed())
+            return result;
+
+        return track.addEvent (end, juce::MidiMessage::noteOff (1, 60));
+    }
+};
+
+//==============================================================================
+/** The cues of the selected DMX track: when, which channel, from what value to what value. */
+class DmxCueTable final : public EventTable
+{
+public:
+    explicit DmxCueTable (Session& session)
+        : EventTable (session, { { "Start", 70, true }, { "End", 70, true }, { "Univ", 34, true }, { "Ch", 36, true },
+                                 { "From", 40, true }, { "To", 36, true }, { "Curve", 96, false } })
+    {
+    }
+
+    int getNumRows() override
+    {
+        auto* track = dmxTrack();
+        return track != nullptr ? (int) track->getCues().size() : 0;
+    }
+
+    int rowForPosition (const Bar& position) override
+    {
+        auto* track = dmxTrack();
+
+        if (track == nullptr)
+            return -1;
+
+        const auto& cues = track->getCues();
+
+        for (size_t i = 0; i < cues.size(); ++i)
+            if (cues[i].m_start == position)
+                return (int) i;
+
+        return -1;
+    }
+
+protected:
+    MBoxDMXTrack* dmxTrack()
+    {
+        return dynamic_cast<MBoxDMXTrack*> (m_session.getSelectedTrack());
+    }
+
+    juce::String getCaption() override { return "Cues"; }
+    juce::String getHint() override    { return {}; }   // the track page explains them
+    bool canAdd() override             { return dmxTrack() != nullptr; }
+
+    bool hasCustomCell (int columnId) override { return columnId == 7; }
+
+    juce::Component* createCustomCell (int row, int, juce::Component* existing) override
+    {
+        auto* box = dynamic_cast<juce::ComboBox*> (existing);
+
+        if (box == nullptr)
+        {
+            delete existing;
+            box = new juce::ComboBox();
+        }
+
+        box->clear (juce::dontSendNotification);
+        box->addItemList (UIHelpers::dmxCurveNames(), 1);
+        const auto& cue = dmxTrack()->getCues()[(size_t) row];
+        box->setSelectedId ((int) cue.m_curve + 1, juce::dontSendNotification);
+        box->setEnabled (! m_session.isEditLocked());
+        box->setColour (juce::ComboBox::backgroundColourId, UIHelpers::dmxChannelColour (cue.m_universe, cue.m_channel).withAlpha (0.3f).darker (0.5f));
+        box->onChange = [this, row, box]
+        {
+            juce::MessageManager::callAsync ([table = juce::Component::SafePointer<DmxCueTable> (this), row, id = box->getSelectedId()]
+            {
+                if (table == nullptr || id <= 0 || table->dmxTrack() == nullptr || row >= table->getNumRows())
+                    return;
+
+                auto edited = table->dmxTrack()->getCues()[(size_t) row];
+                edited.m_curve = (MBoxDmxCue::Curve) (id - 1);
+                table->m_session.report (table->replace (row, edited));
+            });
+        };
+
+        return box;
+    }
+
+    juce::String getCellText (int row, int columnId) override
+    {
+        const auto& cue = dmxTrack()->getCues()[(size_t) row];
+
+        switch (columnId)
+        {
+            case 1:  return UIHelpers::positionText (cue.m_start);
+            case 2:  return UIHelpers::positionText (cue.m_end);
+            case 3:  return juce::String (cue.m_universe);
+            case 4:  return juce::String (cue.m_channel);
+            case 5:  return juce::String ((int) cue.m_startValue);
+            case 6:  return juce::String ((int) cue.m_endValue);
+            default: return {};
+        }
+    }
+
+    bool isCellEditable (int, int columnId) override { return columnId != 7; }
+
+    /** Replaces a cue and selects it where it went. */
+    juce::Result replace (int row, const MBoxDmxCue& cue)
+    {
+        const auto result = m_session.editTrack ([&] (MBoxTrack& t)
+                                                 {
+                                                     auto* dmx = dynamic_cast<MBoxDMXTrack*> (&t);
+                                                     return dmx != nullptr ? dmx->replaceCue (row, cue) : juce::Result::fail ("Not a DMX track");
+                                                 },
+                                                 UIHelpers::dmxChannelText (cue.m_universe, cue.m_channel) + " cue at "
+                                                     + UIHelpers::positionText (cue.m_start));
+
+        if (result.wasOk())
+            selectRow (lastRowOf (cue));
+
+        return result;
+    }
+
+    int lastRowOf (const MBoxDmxCue& cue)
+    {
+        const auto& cues = dmxTrack()->getCues();
+
+        for (auto i = (int) cues.size() - 1; i >= 0; --i)
+        {
+            const auto& c = cues[(size_t) i];
+
+            if (c.m_start == cue.m_start && c.m_end == cue.m_end && c.m_universe == cue.m_universe && c.m_channel == cue.m_channel)
+                return i;
+        }
+
+        return -1;
+    }
+
+    juce::Result setCellText (int row, int columnId, const juce::String& text) override
+    {
+        auto* song = m_session.getSelectedSong();
+        auto cue = dmxTrack()->getCues()[(size_t) row];
+        const auto number = text.trim();
+        const auto isNumber = number.isNotEmpty() && number.containsOnly ("0123456789");
+
+        auto value = [&] (int low, int high, const juce::String& what, int& result)
+        {
+            if (! isNumber || number.getIntValue() < low || number.getIntValue() > high)
+                return juce::Result::fail (what + " is " + juce::String (low) + " to " + juce::String (high));
+
+            result = number.getIntValue();
+            return juce::Result::ok();
+        };
+
+        juce::Result result = juce::Result::ok();
+        int v = 0;
+
+        switch (columnId)
+        {
+            case 1:
+            {
+                Bar start;
+
+                if (result = parseSongPosition (*song, text, start); result.failed())
+                    return result;
+
+                // Moving the start keeps the cue's length
+                const auto timeline = song->getTimeline();
+                const auto length = timeline.barToTicks (cue.m_end) - timeline.barToTicks (cue.m_start);
+                cue.m_start = start;
+                cue.m_end = timeline.ticksToBar (timeline.barToTicks (start) + length);
+                break;
+            }
+
+            case 2:
+                if (result = parseSongPosition (*song, text, cue.m_end); result.failed())
+                    return result;
+
+                if (cue.m_end < cue.m_start)
+                    return juce::Result::fail ("A cue can't end before it starts (" + UIHelpers::positionText (cue.m_start) + ")");
+                break;
+
+            case 3: result = value (1, maxDmxUniverses, "A universe", cue.m_universe); break;
+            case 4: result = value (1, dmxChannelsPerUniverse, "A DMX channel", cue.m_channel); break;
+            case 5: result = value (0, 255, "A DMX value", v); cue.m_startValue = (std::uint8_t) v; break;
+            default: result = value (0, 255, "A DMX value", v); cue.m_endValue = (std::uint8_t) v; break;
+        }
+
+        return result.failed() ? result : replace (row, cue);
+    }
+
+    juce::Result addRow() override
+    {
+        auto* track = dmxTrack();
+        auto* song = m_session.getSelectedSong();
+
+        if (track == nullptr || song == nullptr)
+            return juce::Result::fail ("Select a DMX track first");
+
+        const auto cue = makeCue (*song, *track, m_session.getCursor());
+        const auto result = m_session.editTrack ([&cue] (MBoxTrack& t) { return dynamic_cast<MBoxDMXTrack&> (t).addCue (cue); },
+                                                 UIHelpers::dmxChannelText (cue.m_universe, cue.m_channel) + " cue added at "
+                                                     + UIHelpers::positionText (cue.m_start));
+        selectRow (lastRowOf (cue));
+        return result;
+    }
+
+    juce::Result deleteRow (int row) override
+    {
+        return m_session.editTrack ([row] (MBoxTrack& t)
+                                    {
+                                        auto* dmx = dynamic_cast<MBoxDMXTrack*> (&t);
+                                        return dmx != nullptr && dmx->removeCue (row) ? juce::Result::ok() : juce::Result::fail ("No cue there");
+                                    },
+                                    "DMX cue deleted");
+    }
+
+public:
+    /** A new cue at a position: a one-beat fade up to full, on the channel of the track's last cue (or channel 1). */
+    static MBoxDmxCue makeCue (const MBoxSong& song, const MBoxDMXTrack& track, const Bar& position)
+    {
+        const auto timeline = song.getTimeline();
+        MBoxDmxCue cue;
+        cue.m_start = position;
+        cue.m_end = timeline.ticksToBar (timeline.barToTicks (position) + timeline.getSignatureAtBar (position.m_bar).ticksPerBeatUnit());
+        cue.m_startValue = 0;
+        cue.m_endValue = 255;
+
+        if (! track.getCues().empty())
+        {
+            cue.m_universe = track.getCues().back().m_universe;
+            cue.m_channel = track.getCues().back().m_channel;
+        }
+
+        return cue;
+    }
+};
+
+//==============================================================================
 /** The selected track: name, type, input and DI output (physical), WAV (audio), its cues (info),
-    and its volume and mute / solo in the selected mix bus.
+    its output and events (MIDI), its cues (DMX), and its volume and mute / solo in the selected
+    mix bus (not for MIDI and DMX, which have nothing to mix).
 */
 class TrackPage final : public juce::Component
 {
@@ -1099,6 +1583,35 @@ public:
                 if (safe != nullptr)
                     safe->editPhysical ([output] (MBoxPhysicalTrack& t) { t.setDIOutput (output); },
                                         output < 0 ? juce::String ("DI output off") : "DI output " + juce::String (output + 1));
+            });
+        };
+
+        m_midiOutput.setTooltip ("The MIDI device this track plays to");
+        m_midiOutput.onChange = [this]
+        {
+            const auto id = m_midiOutput.getSelectedId();
+
+            if (id == 0)
+                return;
+
+            const auto name = id == firstOutputId ? juce::String() : m_midiOutput.getItemText (m_midiOutput.indexOfItemId (id))
+                                                                                         .upToLastOccurrenceOf (notConnected, false, false);
+
+            // Deferred: the edit refreshes this page, which refills the box
+            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<TrackPage> (this), name]
+            {
+                if (safe != nullptr)
+                    safe->m_session.editTrack ([name] (MBoxTrack& t)
+                                               {
+                                                   auto* midi = dynamic_cast<MBoxMidiTrack*> (&t);
+
+                                                   if (midi == nullptr)
+                                                       return juce::Result::fail ("Not a MIDI track");
+
+                                                   midi->setMidiOutput (name);
+                                                   return juce::Result::ok();
+                                               },
+                                               "MIDI output: " + (name.isEmpty() ? juce::String ("the first available") : name));
             });
         };
 
@@ -1170,6 +1683,7 @@ public:
         m_rows.push_back ({ caption ("Type"), &m_type, 30 });
         m_rows.push_back ({ caption ("Input"), &m_input, 28 });
         m_rows.push_back ({ caption ("DI output"), &m_diOutput, 28 });
+        m_rows.push_back ({ caption ("MIDI output"), &m_midiOutput, 28 });
         m_rows.push_back ({ caption ("WAV"), &m_file, 30 });
         m_rows.push_back ({ nullptr, &m_wavButtons, 32 });
         m_rows.push_back ({ caption ("Starts at"), &m_start, 30 });
@@ -1190,7 +1704,22 @@ public:
         addAndMakeVisible (m_placeholder);
         addAndMakeVisible (m_hint);
         addAndMakeVisible (m_cues);
+        addAndMakeVisible (m_midiEvents);
+        addAndMakeVisible (m_dmxCues);
         refresh();
+    }
+
+    /** Selects the selected track's entry at a position in its list (cues, events). */
+    void selectEntry (const Bar& position)
+    {
+        for (auto* table : std::initializer_list<EventTable*> { &m_cues, &m_midiEvents, &m_dmxCues })
+        {
+            if (table->isVisible())
+            {
+                table->refresh();
+                table->selectRow (table->rowForPosition (position));
+            }
+        }
     }
 
     void refresh()
@@ -1207,6 +1736,8 @@ public:
 
         auto* audio = dynamic_cast<MBoxAudioTrack*> (track);
         auto* physical = dynamic_cast<MBoxPhysicalTrack*> (track);
+        auto* midi = dynamic_cast<MBoxMidiTrack*> (track);
+        auto* dmx = dynamic_cast<MBoxDMXTrack*> (track);
         const auto hasFile = audio != nullptr && audio->getFilename() != juce::File();
 
         m_title.setText ("Track " + juce::String (track->getId()), juce::dontSendNotification);
@@ -1243,6 +1774,29 @@ public:
         m_diOutput.setSelectedId (di < 0 ? noneId : di + 2, juce::dontSendNotification);
         m_diOutput.setEnabled (physical != nullptr && unlocked);
 
+        // MIDI output: the first available, the connected devices, and the saved one if it isn't connected
+        m_midiOutput.clear (juce::dontSendNotification);
+        m_midiOutput.addItem ("First available output", firstOutputId);
+        const auto devices = m_session.getCore().getMidiOutputNames();
+        auto selectedId = firstOutputId;
+
+        for (size_t i = 0; i < devices.size(); ++i)
+        {
+            m_midiOutput.addItem (juce::String (devices[i]), (int) i + firstOutputId + 1);
+
+            if (midi != nullptr && juce::String (devices[i]) == midi->getMidiOutput())
+                selectedId = (int) i + firstOutputId + 1;
+        }
+
+        if (midi != nullptr && midi->getMidiOutput().isNotEmpty() && selectedId == firstOutputId)
+        {
+            selectedId = (int) devices.size() + firstOutputId + 1;
+            m_midiOutput.addItem (midi->getMidiOutput() + notConnected, selectedId);
+        }
+
+        m_midiOutput.setSelectedId (selectedId, juce::dontSendNotification);
+        m_midiOutput.setEnabled (midi != nullptr && unlocked);
+
         m_file.setText (hasFile ? audio->getFilename().getFileName() : juce::String (audio != nullptr ? "None" : "-"), juce::dontSendNotification);
         m_start.setText (hasFile ? UIHelpers::positionText (audio->getAudioStart()) : juce::String ("-"), juce::dontSendNotification);
         m_choose.setEnabled (audio != nullptr && unlocked);
@@ -1264,18 +1818,30 @@ public:
         for (auto* control : std::initializer_list<juce::Component*> { &m_file, &m_wavButtons, &m_start })
             showRow (m_rows, *control, audio != nullptr);
 
-        // An info track's mix is in the mixer and its header: the room goes to its cues
+        showRow (m_rows, m_midiOutput, midi != nullptr);
+
+        // An info track's mix is in the mixer and its header, and MIDI and DMX tracks have nothing
+        // to mix: the room goes to their lists
         const auto isInfo = dynamic_cast<MBoxInfoTrack*> (track) != nullptr;
 
         for (auto* control : std::initializer_list<juce::Component*> { &m_mix, &m_volume, &m_muteSolo })
-            showRow (m_rows, *control, ! isInfo);
+            showRow (m_rows, *control, ! isInfo && UIHelpers::hasMix (track->getType()));
 
         m_cues.setVisible (isInfo);
-        m_cues.refresh();
+        m_midiEvents.setVisible (midi != nullptr);
+        m_dmxCues.setVisible (dmx != nullptr);
+
+        for (auto* table : std::initializer_list<EventTable*> { &m_cues, &m_midiEvents, &m_dmxCues })
+            table->refresh();
+
         resized();
 
         m_hint.setText (audio != nullptr    ? "The WAV starts at its position and plays to its end; the right locator follows it if it ends later."
                         : physical != nullptr ? "Plays the input live through the bankslots set in the Bankslots list."
+                        : midi != nullptr ? "Sends each event as it is heard. Stopping releases the notes; playing from anywhere first "
+                                            "sends the programs and controllers set before. Notes take a C4 or a number."
+                        : dmx != nullptr ? "Each cue fades a channel from one value to another (0-255), then holds it until the "
+                                           "channel's next cue. The highest value wins between tracks. Outputs: Audio window."
                                               : "Each cue clicks once per beat of its bar's signature, the first one accented. Add one at the "
                                                 "edit cursor with +, or click in the arrangement; double-click a position to move it.",
                         juce::dontSendNotification);
@@ -1291,7 +1857,8 @@ public:
         m_mute.setBounds (muteSolo.removeFromLeft (muteSolo.getWidth() / 2).reduced (2, 0));
         m_solo.setBounds (muteSolo.reduced (2, 0));
         m_hint.setBounds (area.removeFromTop (44));
-        m_cues.setBounds (area.withTrimmedTop (4));
+        for (auto* table : std::initializer_list<juce::Component*> { &m_cues, &m_midiEvents, &m_dmxCues })
+            table->setBounds (area.withTrimmedTop (4));
 
         auto buttons = m_wavButtons.getLocalBounds().withTrimmedLeft (90);
         m_choose.setBounds (buttons.removeFromLeft (buttons.getWidth() / 2).reduced (2, 0));
@@ -1300,6 +1867,8 @@ public:
 
 private:
     static constexpr int noneId = 1;
+    static constexpr int firstOutputId = 1;
+    static constexpr const char* notConnected = "  (not connected)";
 
     void editPhysical (const std::function<void (MBoxPhysicalTrack&)>& edit, const juce::String& message)
     {
@@ -1344,6 +1913,7 @@ private:
     ui::Label m_type { {}, ui::Label::Style::Body };
     juce::ComboBox m_input;
     juce::ComboBox m_diOutput;
+    juce::ComboBox m_midiOutput;
     ui::Label m_mix { {}, ui::Label::Style::Body };
     ui::Label m_file { {}, ui::Label::Style::Body };
     juce::Component m_wavButtons;
@@ -1357,6 +1927,8 @@ private:
     ui::Label m_hint { {}, ui::Label::Style::Caption };
     ui::Label m_placeholder { "No track selected", ui::Label::Style::Caption };
     CueTable m_cues { m_session };
+    MidiEventTable m_midiEvents { m_session };
+    DmxCueTable m_dmxCues { m_session };
     std::unique_ptr<juce::FileChooser> m_chooser;
 };
 
@@ -1435,6 +2007,9 @@ void ListEditorPanel::sessionChanged()
 void ListEditorPanel::showInList (Session::ListTab tab, const Bar& position)
 {
     showTab (tab);
+
+    if (tab == Session::ListTab::Track)
+        dynamic_cast<TrackPage&> (*m_pages[1]).selectEntry (position);
 
     if ((int) tab >= 2)
     {

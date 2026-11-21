@@ -145,6 +145,9 @@ void MBoxRenderer::takePublishedPlayer() noexcept
 
     if (m_active->m_songs.empty())
     {
+        if (m_state != TransportState::Stopped)
+            queueMidi (allNotesOff, nullptr, 0);
+
         m_state = TransportState::Stopped;
         m_songIndex = 0;
         m_position = 0;
@@ -154,6 +157,9 @@ void MBoxRenderer::takePublishedPlayer() noexcept
 
     if (m_songIndex >= (int) m_active->m_songs.size())
     {
+        if (m_state != TransportState::Stopped)
+            queueMidi (allNotesOff, nullptr, 0);
+
         m_songIndex = 0;
         m_state = TransportState::Stopped;
         m_gain = m_targetGain = 0.0f;
@@ -183,6 +189,7 @@ void MBoxRenderer::handleCommands() noexcept
                     m_position = song.m_leftFrame - song.getPreRollFrames();
                     m_gain = 0.0f;
                     clearDelays (song, true, true);
+                    transportJumped();
                 }
                 else if (m_state == TransportState::Paused)
                 {
@@ -263,6 +270,7 @@ void MBoxRenderer::startPlayingFrom (std::int64_t frame) noexcept
     m_targetGain = 1.0f;
     m_afterFade = AfterFade::Nothing;
     clearDelays (song, true, true);
+    transportJumped();
 }
 
 // Every path is delayed by the playlist latency, so what is heard lags m_position by it: the
@@ -299,6 +307,7 @@ void MBoxRenderer::startFadeOut (AfterFade action) noexcept
 void MBoxRenderer::finishFadeOut() noexcept
 {
     m_gain = m_targetGain = 0.0f;
+    queueMidi (allNotesOff, nullptr, 0);
 
     if (m_afterFade == AfterFade::PlayFrom)
     {
@@ -338,6 +347,7 @@ void MBoxRenderer::handleSongEnd() noexcept
         m_position = next.m_leftFrame - next.getPreRollFrames() - song.m_endDelayFrames;
         ++m_songIndex;
         clearDelays (next, true, false);   // the live inputs carry on
+        transportJumped();
     }
     else
     {
@@ -390,6 +400,8 @@ void MBoxRenderer::process (const float* const* inputs, int numInputs, float* co
     for (int offset = 0; offset < numFrames; offset += maxChunkSize)
         processChunk (inputs, numInputs, outputs, numOutputs, offset, juce::jmin (maxChunkSize, numFrames - offset));
 
+    updateDmx (numFrames);
+
     m_reportedState = (int) m_state;
     m_reportedSongIndex = m_songIndex;
     m_reportedPosition = m_position;
@@ -441,8 +453,24 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         for (size_t bus = 0; bus < soloActive.size(); ++bus)
             soloActive[bus] = soloActive[bus] || track.m_mix[bus]->m_solo.load (std::memory_order_relaxed);
 
+    // MIDI goes out as it is heard, like the clicks
+    const auto heard = m_position - m_active->m_totalLatency;
+
+    if (m_midiChasePending)
+    {
+        m_midiChasePending = false;
+        chaseMidi (song, heard);
+    }
+
     for (auto& track : song.m_tracks)
     {
+        // No audio: MIDI is queued, DMX is evaluated by updateDmx()
+        if (track.m_type == TrackType::Midi)
+            queueMidiEvents (track, heard, numFrames);
+
+        if (track.m_type == TrackType::Midi || track.m_type == TrackType::Dmx)
+            continue;
+
         m_trackBuffer.clear (0, numFrames);
         auto* mono = m_trackBuffer.getWritePointer (0);
 
@@ -466,6 +494,10 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
             case TrackType::Info:
                 MBoxClickSounds::render (track.m_infoClicks, m_clickSounds->getInfo (false), m_clickSounds->getInfo (true),
                                          m_position, numFrames, mono);
+                break;
+
+            case TrackType::Midi:
+            case TrackType::Dmx:
                 break;
         }
 
@@ -649,4 +681,173 @@ void MBoxRenderer::applyTransportGain (float* const* outputs, int numOutputs, in
     }
 
     m_gain = gain;
+}
+
+//==============================================================================
+// Audio thread: MIDI
+//==============================================================================
+void MBoxRenderer::queueMidi (int port, const std::uint8_t* bytes, int size) noexcept
+{
+    const auto scope = m_midiFifo.write (1);
+
+    if (scope.blockSize1 + scope.blockSize2 == 0)
+        return;  // full: dropped
+
+    auto& out = m_midiQueue[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)];
+    out.m_port = port;
+    out.m_size = juce::jlimit (0, 3, size);
+    out.m_bytes = {};
+
+    if (bytes != nullptr)
+        std::copy (bytes, bytes + out.m_size, out.m_bytes.begin());
+}
+
+// The track's events with a frame in [from, from + numFrames)
+void MBoxRenderer::queueMidiEvents (const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames) noexcept
+{
+    const auto& events = track.m_midiEvents;
+    auto it = std::lower_bound (events.begin(), events.end(), from,
+                                [] (const auto& event, std::int64_t frame) { return event.m_frame < frame; });
+
+    for (; it != events.end() && it->m_frame < from + numFrames; ++it)
+        queueMidi (track.m_midiPort, it->m_bytes.data(), it->m_size);
+}
+
+// Before playing from a frame: the last program, controllers and pitch bend of each channel
+// of each MIDI track before it. Notes aren't replayed.
+void MBoxRenderer::chaseMidi (const MBoxSongPlayer& song, std::int64_t frame) noexcept
+{
+    for (const auto& track : song.m_tracks)
+    {
+        if (track.m_type != TrackType::Midi)
+            continue;
+
+        m_chasePrograms.fill (-1);
+        m_chaseControllers.fill (-1);
+        m_chaseBends.fill (-1);
+
+        for (const auto& event : track.m_midiEvents)
+        {
+            if (event.m_frame >= frame)
+                break;
+
+            const auto status = event.m_bytes[0] & 0xf0;
+            const auto channel = (size_t) (event.m_bytes[0] & 0x0f);
+
+            if (status == 0xc0 && event.m_size >= 2)
+                m_chasePrograms[channel] = event.m_bytes[1];
+            else if (status == 0xb0 && event.m_size >= 3 && event.m_bytes[1] < 120)  // not the channel mode messages
+                m_chaseControllers[channel * 128 + event.m_bytes[1]] = event.m_bytes[2];
+            else if (status == 0xe0 && event.m_size >= 3)
+                m_chaseBends[channel] = event.m_bytes[1] | (event.m_bytes[2] << 7);
+        }
+
+        for (size_t channel = 0; channel < 16; ++channel)
+        {
+            if (m_chasePrograms[channel] >= 0)
+            {
+                const std::uint8_t bytes[] { (std::uint8_t) (0xc0 | channel), (std::uint8_t) m_chasePrograms[channel] };
+                queueMidi (track.m_midiPort, bytes, 2);
+            }
+
+            for (size_t controller = 0; controller < 128; ++controller)
+            {
+                if (const auto value = m_chaseControllers[channel * 128 + controller]; value >= 0)
+                {
+                    const std::uint8_t bytes[] { (std::uint8_t) (0xb0 | channel), (std::uint8_t) controller, (std::uint8_t) value };
+                    queueMidi (track.m_midiPort, bytes, 3);
+                }
+            }
+
+            if (const auto bend = m_chaseBends[channel]; bend >= 0)
+            {
+                const std::uint8_t bytes[] { (std::uint8_t) (0xe0 | channel), (std::uint8_t) (bend & 0x7f), (std::uint8_t) (bend >> 7) };
+                queueMidi (track.m_midiPort, bytes, 3);
+            }
+        }
+    }
+}
+
+// The playhead moved somewhere new (a start, a jump, the next song): release the held notes,
+// chase the MIDI state there, and evaluate the lights there at once
+void MBoxRenderer::transportJumped() noexcept
+{
+    queueMidi (allNotesOff, nullptr, 0);
+    m_midiChasePending = true;
+    m_dmxEvaluateNow = true;
+}
+
+//==============================================================================
+// Audio thread: DMX
+//==============================================================================
+void MBoxRenderer::updateDmx (int numFrames) noexcept
+{
+    auto& frame = m_dmxFrames[(size_t) m_dmxWriteIndex];
+
+    if (m_state == TransportState::Stopped || m_active == nullptr || m_active->m_songs.empty())
+    {
+        if (! m_dmxWasStopped && m_dmxBlackoutOnStop.load (std::memory_order_relaxed))
+        {
+            frame.m_values.fill (0);
+            frame.m_universes = m_dmxUniverses;
+            publishDmx();
+        }
+
+        m_dmxWasStopped = true;
+        m_dmxEvaluateNow = true;
+        return;
+    }
+
+    m_dmxWasStopped = false;
+    m_dmxFramesToUpdate -= numFrames;
+
+    if (! m_dmxEvaluateNow && m_dmxFramesToUpdate > 0)
+        return;
+
+    m_dmxEvaluateNow = false;
+    m_dmxFramesToUpdate = (int) (m_sampleRate / dmxRefreshRate);
+    evaluateDmx (*m_active->m_songs[(size_t) m_songIndex], m_position - m_active->m_totalLatency, frame);
+    m_dmxUniverses = frame.m_universes;
+    publishDmx();
+}
+
+// Each channel takes the value of its latest cue started at or before the frame; tracks
+// driving the same channel merge by highest value
+void MBoxRenderer::evaluateDmx (const MBoxSongPlayer& song, std::int64_t frame, DmxFrame& out) const noexcept
+{
+    out.m_values.fill (0);
+    out.m_universes = song.m_dmxUniverses;
+
+    for (const auto& track : song.m_tracks)
+    {
+        for (const auto& channel : track.m_dmxChannels)
+        {
+            const auto& cues = channel.m_cues;
+            auto it = std::upper_bound (cues.begin(), cues.end(), frame,
+                                        [] (std::int64_t value, const auto& cue) { return value < cue.m_startFrame; });
+
+            if (it == cues.begin())
+                continue;
+
+            auto& value = out.m_values[(size_t) channel.m_slot];
+            value = juce::jmax (value, std::prev (it)->getValueAt (frame));
+        }
+    }
+}
+
+void MBoxRenderer::publishDmx() noexcept
+{
+    const auto previous = m_dmxMiddle.exchange (m_dmxWriteIndex | dmxNewFrame, std::memory_order_acq_rel);
+    m_dmxWriteIndex = previous & 3;
+}
+
+bool MBoxRenderer::takeDmxFrame (DmxFrame& frame) noexcept
+{
+    if ((m_dmxMiddle.load (std::memory_order_acquire) & dmxNewFrame) == 0)
+        return false;
+
+    const auto previous = m_dmxMiddle.exchange (m_dmxReadIndex, std::memory_order_acq_rel);
+    m_dmxReadIndex = previous & 3;
+    frame = m_dmxFrames[(size_t) m_dmxReadIndex];
+    return true;
 }

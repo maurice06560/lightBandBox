@@ -90,8 +90,41 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
     addAndMakeVisible (m_panel);
 
     for (auto* c : std::initializer_list<juce::Component*> { &m_outputCaption, &m_output, &m_inputCaption, &m_input, &m_bufferCaption,
-                                                              &m_buffer, &m_details, &m_listHeading, m_list.get(), &m_rescan })
+                                                              &m_buffer, &m_details, &m_listHeading, m_list.get(), &m_rescan,
+                                                              &m_dmxHeading, &m_artNetCaption, &m_artNet, &m_blackout })
         m_panel.addAndMakeVisible (c);
+
+    m_artNet.setEditable (false, true);
+    m_artNet.setTooltip ("Double-click to edit: a node's IP address, or a broadcast address such as 2.255.255.255. "
+                         "Empty: no Art-Net output. Universe 1 is Art-Net universe 0.");
+    m_artNet.onTextChange = [this]
+    {
+        auto address = m_artNet.getText().trim();
+
+        if (address.equalsIgnoreCase ("off"))
+            address.clear();
+
+        const auto valid = address.isEmpty() || juce::IPAddress (address).toString() == address;
+        m_session.editRig ([&] (MBoxRig& rig)
+                           {
+                               if (! valid)
+                                   return juce::Result::fail ("Not an IP address: " + address);
+
+                               rig.m_dmx.m_artNetAddress = address;
+                               return juce::Result::ok();
+                           },
+                           address.isEmpty() ? juce::String ("Art-Net off") : "DMX lights go to Art-Net " + address);
+        refresh();
+    };
+
+    m_blackout.setTooltip ("On: the lights go dark when the transport stops. Off: they hold their state");
+    m_blackout.onClick = [this]
+    {
+        const auto on = m_blackout.getToggleState();
+        m_session.editRig ([on] (MBoxRig& rig) { rig.m_dmx.m_blackoutOnStop = on; return juce::Result::ok(); },
+                           on ? "The lights black out when stopped" : "The lights hold their state when stopped");
+        refresh();
+    };
 
     m_rescan.onClick = [this] { refresh(); };
     m_buffer.setTooltip ("Smaller buffers lower the latency of live inputs, and load the CPU more");
@@ -129,6 +162,8 @@ void AudioDevicePanel::sessionChanged()
     m_list->setEnabled (unlocked);
     m_list->setAlpha (unlocked ? 1.0f : 0.45f);   // greyed while playback locks device changes
     m_buffer.setEnabled (unlocked);
+    m_artNet.setEnabled (unlocked);
+    m_blackout.setEnabled (unlocked);
     m_listHeading.setText (unlocked ? "Available devices: click one to use it" : "Available devices: stop playback to switch",
                            juce::dontSendNotification);
     m_list->repaint();
@@ -153,6 +188,10 @@ void AudioDevicePanel::refresh()
         m_buffer.addItem (juce::String (size) + " samples  (" + juce::String (1000.0 * size / rate, 1) + " ms)", size);
 
     m_buffer.setSelectedId (current.m_bufferSize, juce::dontSendNotification);
+
+    const auto& dmx = m_session.getRig().m_dmx;
+    m_artNet.setText (dmx.m_artNetAddress.isEmpty() ? juce::String ("Off") : dmx.m_artNetAddress, juce::dontSendNotification);
+    m_blackout.setToggleState (dmx.m_blackoutOnStop, juce::dontSendNotification);
 
     // Every device of every type, once, with the sides it has
     std::vector<DeviceList::Device> devices;
@@ -202,6 +241,18 @@ void AudioDevicePanel::resized()
 
     m_details.setBounds (area.removeFromTop (22));
     area.removeFromTop (12);
+
+    {
+        auto row = area.removeFromBottom (30);
+        m_artNetCaption.setBounds (row.removeFromLeft (70));
+        m_blackout.setBounds (row.removeFromRight (170));
+        row.removeFromRight (12);
+        m_artNet.setBounds (row);
+        area.removeFromBottom (4);
+        m_dmxHeading.setBounds (area.removeFromBottom (26));
+        area.removeFromBottom (14);
+    }
+
     auto heading = area.removeFromTop (26);
     m_rescan.setBounds (heading.removeFromRight (90));
     m_listHeading.setBounds (heading);

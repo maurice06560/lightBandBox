@@ -25,6 +25,37 @@ namespace
         return p;
     }
 
+    /** A 5-pin DIN socket for MIDI tracks. */
+    juce::Path makeMidiIcon()
+    {
+        juce::Path p;
+        p.addEllipse (0.0f, 0.0f, 1.0f, 1.0f);
+        p.setUsingNonZeroWinding (false);
+
+        // The five pins on a half circle, and the key notch
+        for (int pin = 0; pin < 5; ++pin)
+        {
+            const auto angle = juce::MathConstants<float>::pi * (0.75f + 0.375f * (float) pin);
+            p.addEllipse (0.5f + 0.3f * std::cos (angle) - 0.07f, 0.5f - 0.3f * std::sin (angle) - 0.07f, 0.14f, 0.14f);
+        }
+
+        p.addRectangle (0.44f, 0.84f, 0.12f, 0.16f);
+        return p;
+    }
+
+    /** A spotlight and its beam for DMX tracks. */
+    juce::Path makeDmxIcon()
+    {
+        juce::Path p;
+        p.addRoundedRectangle (0.3f, 0.0f, 0.4f, 0.34f, 0.06f);
+        p.startNewSubPath (0.36f, 0.4f);
+        p.lineTo (0.64f, 0.4f);
+        p.lineTo (1.0f, 1.0f);
+        p.lineTo (0.0f, 1.0f);
+        p.closeSubPath();
+        return p;
+    }
+
     /** Waveform bars for audio tracks. */
     juce::Path makeWaveIcon()
     {
@@ -823,9 +854,11 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
     g.setColour (juce::Colours::black.withAlpha (0.5f));
     g.drawRoundedRectangle (tile, 6.0f, 1.0f);
 
-    auto icon = isAudio ? makeWaveIcon() : type == TrackType::Physical ? makeInputIcon() : makeInfoIcon();
+    auto icon = isAudio ? makeWaveIcon() : type == TrackType::Physical ? makeInputIcon() : type == TrackType::Midi ? makeMidiIcon()
+              : type == TrackType::Dmx ? makeDmxIcon() : makeInfoIcon();
     icon.applyTransform (icon.getTransformToScaleToFit (tile.reduced (10.0f), true));
-    g.setColour (isAudio ? palette.accent : type == TrackType::Physical ? palette.accentWarm : palette.textDim.brighter (0.5f));
+    g.setColour (isAudio ? palette.accent : type == TrackType::Physical ? palette.accentWarm : type == TrackType::Midi ? UIHelpers::midiColour()
+                 : type == TrackType::Dmx ? UIHelpers::dmxColour() : palette.textDim.brighter (0.5f));
     g.fillPath (icon);
 
     content.removeFromLeft (10.0f);
@@ -835,7 +868,7 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
     // Volume and mute / solo in the bus the mixer shows
     auto* song = m_session.getSelectedSong();
     const auto* trackMix = m_session.getTrackMix (track.getId());
-    const auto audible = song != nullptr && UIHelpers::isAudible (*song, m_session.getSelectedBus(), track.getId());
+    const auto audible = song != nullptr && (! UIHelpers::hasMix (type) || UIHelpers::isAudible (*song, m_session.getSelectedBus(), track.getId()));
     g.setColour (audible ? palette.text.brighter (selected ? 0.5f : 0.3f) : palette.textDim);
     g.setFont (ui::LookAndFeel::makeFont (14.0f, true));
     g.drawText (track.getName(), nameArea, juce::Justification::bottomLeft, true);
@@ -846,6 +879,10 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
         detail = audio->getFilename() != juce::File() ? audio->getFilename().getFileName() : "No WAV";
     else if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (&track))
         detail = "Input " + juce::String (physical->getPhysicalInput() + 1);
+    else if (const auto* midi = dynamic_cast<const MBoxMidiTrack*> (&track))
+        detail = midi->getMidiOutput().isNotEmpty() ? midi->getMidiOutput() : juce::String ("MIDI, first output");
+    else if (const auto* dmx = dynamic_cast<const MBoxDMXTrack*> (&track))
+        detail = "DMX, " + juce::String ((int) dmx->getCues().size()) + (dmx->getCues().size() == 1 ? " cue" : " cues");
     else
         detail = "Cue clicks";
 
@@ -853,7 +890,8 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
     g.setFont (ui::LookAndFeel::makeFont (11.5f));
     g.drawText (detail, content.withTrimmedRight (64.0f), juce::Justification::topLeft, true);
 
-    if (trackMix == nullptr)
+    // MIDI and DMX have nothing to mix: no volume, mute or solo
+    if (trackMix == nullptr || ! UIHelpers::hasMix (type))
         return;
 
     g.setColour (palette.textDim.brighter (0.2f));
@@ -908,7 +946,8 @@ void ArrangementView::paintTrackLane (juce::Graphics& g, juce::Rectangle<int> ar
     paintGrid (g, area, false);
 
     auto* song = m_session.getSelectedSong();
-    const auto greyed = song == nullptr || ! UIHelpers::isAudible (*song, m_session.getSelectedBus(), track.getId());
+    const auto greyed = song == nullptr
+                     || (UIHelpers::hasMix (track.getType()) && ! UIHelpers::isAudible (*song, m_session.getSelectedBus(), track.getId()));
 
     if (const auto* audio = dynamic_cast<const MBoxAudioTrack*> (&track))
         paintWavRegion (g, area, *audio, greyed);
@@ -916,6 +955,10 @@ void ArrangementView::paintTrackLane (juce::Graphics& g, juce::Rectangle<int> ar
         paintBankRegions (g, area, *physical, greyed);
     else if (const auto* info = dynamic_cast<const MBoxInfoTrack*> (&track))
         paintInfoClicks (g, area, *info, greyed);
+    else if (const auto* midi = dynamic_cast<const MBoxMidiTrack*> (&track))
+        paintMidiEvents (g, area, *midi);
+    else if (const auto* dmx = dynamic_cast<const MBoxDMXTrack*> (&track))
+        paintDmxCues (g, area, *dmx);
 
     paintPastEnd (g, area);
 
@@ -1248,6 +1291,224 @@ void ArrangementView::paintInfoClicks (juce::Graphics& g, juce::Rectangle<int> l
     }
 }
 
+void ArrangementView::paintEmptyLane (juce::Graphics& g, juce::Rectangle<int> lane, const juce::String& text)
+{
+    g.setColour (ui::getTheme (*this).getPalette().textDim);
+    g.setFont (ui::LookAndFeel::makeFont (12.0f));
+    g.drawText (text, lane.reduced (12, 0).withX ((int) juce::jmax ((float) lane.getX() + 12.0f, xForBeats (0.0) + 12.0f)),
+                juce::Justification::centredLeft, false);
+}
+
+void ArrangementView::paintMidiEvents (juce::Graphics& g, juce::Rectangle<int> lane, const MBoxMidiTrack& track)
+{
+    const auto& palette = ui::getTheme (*this).getPalette();
+    const auto& events = track.getEvents();
+
+    if (events.empty())
+    {
+        paintEmptyLane (g, lane, "No MIDI events  -  double-click to add a note here");
+        return;
+    }
+
+    // Notes as a piano roll over the top of the lane (the track's range of notes, at least an
+    // octave); the other events as markers along the bottom
+    struct Note { double start, end; int number; };
+    std::vector<Note> notes;
+    std::map<int, size_t> open;   // channel * 128 + note -> index in notes
+    int lowest = 127, highest = 0;
+
+    for (const auto& event : events)
+    {
+        const auto kind = UIHelpers::midiKind (event.m_message);
+        const auto beats = m_tempoMap->toBeats (event.m_position);
+
+        if (kind != UIHelpers::MidiKind::NoteOn && kind != UIHelpers::MidiKind::NoteOff)
+            continue;
+
+        const auto key = event.m_message.getChannel() * 128 + event.m_message.getNoteNumber();
+
+        if (auto found = open.find (key); found != open.end())
+        {
+            notes[found->second].end = beats;
+            open.erase (found);
+        }
+
+        if (kind == UIHelpers::MidiKind::NoteOn)
+        {
+            open[key] = notes.size();
+            notes.push_back ({ beats, m_tempoMap->getLengthInBeats(), event.m_message.getNoteNumber() });
+            lowest = juce::jmin (lowest, event.m_message.getNoteNumber());
+            highest = juce::jmax (highest, event.m_message.getNoteNumber());
+        }
+    }
+
+    if (highest - lowest < 12)
+    {
+        const auto middle = (lowest + highest) / 2;
+        lowest = middle - 6;
+        highest = lowest + 12;
+    }
+
+    const auto colour = UIHelpers::midiColour();
+    auto area = lane.toFloat().reduced (0.0f, 4.0f);
+    const auto markers = area.removeFromBottom (15.0f);
+    const auto rowHeight = area.getHeight() / (float) (highest - lowest + 1);
+
+    for (const auto& note : notes)
+    {
+        const auto x = xForBeats (note.start);
+        const auto box = juce::Rectangle<float> (x, area.getBottom() - (float) (note.number - lowest + 1) * rowHeight,
+                                                 juce::jmax (2.0f, xForBeats (note.end) - x), juce::jmax (2.0f, rowHeight - 1.0f));
+
+        if (box.getRight() < (float) lane.getX() || box.getX() > (float) lane.getRight())
+            continue;
+
+        g.setColour (colour.withAlpha (0.8f));
+        g.fillRoundedRectangle (box, 1.5f);
+
+        if (box.getWidth() > 34.0f && rowHeight >= 7.0f)
+        {
+            g.setColour (palette.textOnAccent);
+            g.setFont (ui::LookAndFeel::makeFont (juce::jmin (10.0f, rowHeight + 2.0f)));
+            g.drawText (UIHelpers::noteName (note.number), box.reduced (3.0f, 0.0f), juce::Justification::centredLeft, false);
+        }
+    }
+
+    // Controllers, programs, bends and pressures: a tick and a label while there is room for it
+    auto lastLabelRight = (float) lane.getX() - 1.0f;
+    g.setFont (ui::LookAndFeel::makeFont (10.0f));
+
+    for (const auto& event : events)
+    {
+        const auto kind = UIHelpers::midiKind (event.m_message);
+
+        if (kind == UIHelpers::MidiKind::NoteOn || kind == UIHelpers::MidiKind::NoteOff)
+            continue;
+
+        const auto x = xForBeats (m_tempoMap->toBeats (event.m_position));
+
+        if (x < (float) lane.getX() - 60.0f || x > (float) lane.getRight())
+            continue;
+
+        g.setColour (kind == UIHelpers::MidiKind::Program ? palette.accentWarm : colour.brighter (0.3f));
+        g.fillRect (x, markers.getY(), 1.5f, markers.getHeight());
+
+        const auto text = UIHelpers::midiShortText (event.m_message);
+        const auto width = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), text) + 4.0f;
+
+        if (x + 3.0f > lastLabelRight)
+        {
+            g.drawText (text, juce::Rectangle<float> (x + 3.0f, markers.getY(), width, markers.getHeight()), juce::Justification::centredLeft, false);
+            lastLabelRight = x + 3.0f + width;
+        }
+    }
+}
+
+void ArrangementView::paintDmxCues (juce::Graphics& g, juce::Rectangle<int> lane, const MBoxDMXTrack& track)
+{
+    const auto& cues = track.getCues();
+
+    if (cues.empty())
+    {
+        paintEmptyLane (g, lane, "No DMX cues  -  double-click to add a fade here");
+        return;
+    }
+
+    // Each cue as its value over time (0 at the bottom, 255 at the top): the fade, then the hold
+    // until the channel's next cue (or the end of the song)
+    const auto area = lane.toFloat().reduced (0.0f, 5.0f);
+    auto yFor = [&] (double value) { return area.getBottom() - (float) (value / 255.0) * area.getHeight(); };
+    const auto songEnd = m_tempoMap->getLengthInBeats();
+
+    // Labels go on the first of three lines where they don't overlap the previous ones
+    std::array<float, 3> labelRights;
+    labelRights.fill ((float) lane.getX() - 1.0f);
+    g.setFont (ui::LookAndFeel::makeFont (10.0f, true));
+
+    for (size_t i = 0; i < cues.size(); ++i)
+    {
+        const auto& cue = cues[i];
+        const auto startBeats = m_tempoMap->toBeats (cue.m_start);
+        const auto endBeats = m_tempoMap->toBeats (cue.m_end);
+        auto holdBeats = songEnd;
+
+        for (size_t j = i + 1; j < cues.size(); ++j)
+        {
+            if (cues[j].m_universe == cue.m_universe && cues[j].m_channel == cue.m_channel)
+            {
+                holdBeats = m_tempoMap->toBeats (cues[j].m_start);
+                break;
+            }
+        }
+
+        const auto x0 = xForBeats (startBeats), x1 = xForBeats (endBeats), x2 = xForBeats (holdBeats);
+
+        if (x2 < (float) lane.getX() || x0 > (float) lane.getRight())
+            continue;
+
+        // The channel's value just before the cue: the previous cue's held value, or 0 before its
+        // first cue. The curve joins it with a vertical only when the cue jumps from it.
+        auto previousValue = 0;
+
+        for (auto j = (int) i - 1; j >= 0; --j)
+        {
+            if (cues[(size_t) j].m_universe == cue.m_universe && cues[(size_t) j].m_channel == cue.m_channel)
+            {
+                previousValue = cues[(size_t) j].m_endValue;
+                break;
+            }
+        }
+
+        juce::Path curve;
+        curve.startNewSubPath (x0, yFor (previousValue));
+        curve.lineTo (x0, yFor (cue.m_startValue));
+
+        if (cue.m_curve == MBoxDmxCue::Curve::Step)
+        {
+            curve.lineTo (x1, yFor (cue.m_startValue));
+            curve.lineTo (x1, yFor (cue.m_endValue));
+        }
+        else
+        {
+            const auto steps = cue.m_curve == MBoxDmxCue::Curve::Smooth ? juce::jlimit (2, 40, (int) ((x1 - x0) / 4.0f)) : 1;
+
+            for (int step = 1; step <= steps; ++step)
+            {
+                const auto t = (double) step / steps;
+                const auto eased = cue.m_curve == MBoxDmxCue::Curve::Smooth ? t * t * (3.0 - 2.0 * t) : t;
+                curve.lineTo (x0 + (x1 - x0) * (float) t, yFor (cue.m_startValue + (cue.m_endValue - cue.m_startValue) * eased));
+            }
+        }
+
+        curve.lineTo (x2, yFor (cue.m_endValue));
+
+        auto fill = curve;
+        fill.lineTo (x2, area.getBottom());
+        fill.lineTo (x0, area.getBottom());
+        fill.closeSubPath();
+
+        const auto colour = UIHelpers::dmxChannelColour (cue.m_universe, cue.m_channel);
+        g.setColour (colour.withAlpha (0.14f));
+        g.fillPath (fill);
+        g.setColour (colour);
+        g.strokePath (curve, juce::PathStrokeType (1.5f));
+
+        const auto label = UIHelpers::dmxChannelText (cue.m_universe, cue.m_channel);
+        const auto width = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), label) + 6.0f;
+
+        for (size_t line = 0; line < labelRights.size(); ++line)
+        {
+            if (x0 + 4.0f > labelRights[line])
+            {
+                g.drawText (label, juce::Rectangle<float> (x0 + 4.0f, area.getY() + 12.0f * (float) line, width, 12.0f),
+                            juce::Justification::centredLeft, false);
+                labelRights[line] = x0 + 4.0f + width;
+                break;
+            }
+        }
+    }
+}
+
 void ArrangementView::paintPlayheadAndCursor (juce::Graphics& g)
 {
     const auto& palette = ui::getTheme (*this).getPalette();
@@ -1319,7 +1580,8 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
 
             // Mute / solo (in the selected bus) work any time, like the mixer's
             const auto* trackMix = m_session.getTrackMix (trackId);
-            const auto button = headerButtonAt (row, e.position);
+            const auto hasMix = UIHelpers::hasMix (song->getTracks()[(size_t) hit.trackIndex]->getType());
+            const auto button = hasMix ? headerButtonAt (row, e.position) : std::nullopt;
 
             if (button == HeaderButton::mute && trackMix != nullptr)
                 m_session.setTrackMute (trackId, ! trackMix->m_mute);
@@ -1444,6 +1706,50 @@ void ArrangementView::mouseDoubleClick (const juce::MouseEvent& e)
                 break;
             }
 
+            if (track.getType() == TrackType::Midi)
+            {
+                const auto position = barAt (hit.beats, true);
+
+                if (m_session.editTrack ([&] (MBoxTrack& t)
+                                         {
+                                             auto& midi = dynamic_cast<MBoxMidiTrack&> (t);
+                                             const auto timeline = song->getTimeline();
+                                             const auto end = timeline.ticksToBar (timeline.barToTicks (position)
+                                                                                   + timeline.getSignatureAtBar (position.m_bar).ticksPerBeatUnit());
+
+                                             if (auto r = midi.addEvent (position, juce::MidiMessage::noteOn (1, 60, (std::uint8_t) 100)); r.failed())
+                                                 return r;
+
+                                             return midi.addEvent (end, juce::MidiMessage::noteOff (1, 60));
+                                         },
+                                         "Note C4 added at " + UIHelpers::positionText (position) + ": edit it in the Track list").wasOk())
+                    m_session.showInList (Session::ListTab::Track, position);
+                break;
+            }
+
+            if (const auto* dmx = dynamic_cast<const MBoxDMXTrack*> (&track))
+            {
+                // A one-beat fade up to full, on the channel of the track's last cue
+                const auto position = barAt (hit.beats, true);
+                const auto timeline = song->getTimeline();
+                MBoxDmxCue cue;
+                cue.m_start = position;
+                cue.m_end = timeline.ticksToBar (timeline.barToTicks (position) + timeline.getSignatureAtBar (position.m_bar).ticksPerBeatUnit());
+                cue.m_endValue = 255;
+
+                if (! dmx->getCues().empty())
+                {
+                    cue.m_universe = dmx->getCues().back().m_universe;
+                    cue.m_channel = dmx->getCues().back().m_channel;
+                }
+
+                if (m_session.editTrack ([&cue] (MBoxTrack& t) { return dynamic_cast<MBoxDMXTrack&> (t).addCue (cue); },
+                                         UIHelpers::dmxChannelText (cue.m_universe, cue.m_channel) + " cue added at "
+                                             + UIHelpers::positionText (position) + ": edit it in the Track list").wasOk())
+                    m_session.showInList (Session::ListTab::Track, position);
+                break;
+            }
+
             if (const auto* info = dynamic_cast<const MBoxInfoTrack*> (&track))
             {
                 const auto position = barAt (hit.beats, true);
@@ -1477,7 +1783,7 @@ void ArrangementView::mouseDoubleClick (const juce::MouseEvent& e)
             const auto& track = *song->getTracks()[(size_t) hit.trackIndex];
 
             // A quick double click on M or S just toggles twice; it doesn't rename
-            if (headerButtonAt (row, e.position).has_value())
+            if (UIHelpers::hasMix (track.getType()) && headerButtonAt (row, e.position).has_value())
                 break;
 
             const auto trackId = track.getId();
@@ -1533,6 +1839,8 @@ void ArrangementView::addTrack()
     menu.addItem ("Physical input", [add] { add ([] { return std::make_unique<MBoxPhysicalTrack> (0, "Input"); }, "Physical track added"); });
     menu.addItem ("Audio", [add] { add ([] { return std::make_unique<MBoxAudioTrack> (0, "Audio"); }, "Audio track added"); });
     menu.addItem ("Cue clicks", [add] { add ([] { return std::make_unique<MBoxInfoTrack> (0, "Cues"); }, "Cue click track added"); });
+    menu.addItem ("MIDI", [add] { add ([] { return std::make_unique<MBoxMidiTrack> (0, "MIDI"); }, "MIDI track added"); });
+    menu.addItem ("DMX lights", [add] { add ([] { return std::make_unique<MBoxDMXTrack> (0, "Lights"); }, "DMX track added"); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&m_addTrack));
 }
 

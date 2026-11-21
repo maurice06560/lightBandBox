@@ -61,6 +61,37 @@ struct MBoxSongPlayer
         // Info tracks
         std::vector<MBoxClickEvent> m_infoClicks;
 
+        // MIDI tracks: short messages, sorted by frame, for one output port (an index from
+        // MBoxPlayerBuildContext::m_midiPortIndex)
+        struct MidiEvent
+        {
+            std::int64_t m_frame;
+            std::array<std::uint8_t, 3> m_bytes;
+            int m_size;
+        };
+
+        int m_midiPort { -1 };
+        std::vector<MidiEvent> m_midiEvents;
+
+        // DMX tracks: the cues of each channel the track drives, sorted by start
+        struct DmxCue
+        {
+            std::int64_t m_startFrame, m_endFrame;
+            std::uint8_t m_startValue, m_endValue;
+            MBoxDmxCue::Curve m_curve;
+
+            // The cue's value at a frame at or after its start
+            std::uint8_t getValueAt (std::int64_t frame) const noexcept;
+        };
+
+        struct DmxChannel
+        {
+            int m_slot;  // (universe - 1) * dmxChannelsPerUniverse + channel - 1
+            std::vector<DmxCue> m_cues;
+        };
+
+        std::vector<DmxChannel> m_dmxChannels;
+
         // Per mix bus: inserts (always present, possibly empty, padded for latency), the
         // effects they were built from, and mix state. Shared with the players a single-song
         // rebuild makes, so a running chain or mix keeps going through the swap.
@@ -87,6 +118,7 @@ struct MBoxSongPlayer
     std::vector<MBoxClickEvent> m_metronomeClicks;  // every beat-unit between the locators
     std::atomic<MetronomeState> m_metronomeState { MetronomeState::Off };
     std::vector<Track> m_tracks;
+    int m_dmxUniverses { 0 };  // the highest universe its DMX tracks drive, 0 without DMX
 
     Track* findTrack (int trackId) noexcept;
 
@@ -130,6 +162,9 @@ struct MBoxPlayerBuildContext
     double m_warmUpSeconds { 2.0 };
     std::function<bool()> m_shouldCancel;          // checked between steps; true aborts the build
     std::function<void (float)> m_onProgress;      // 0 to 1
+    // The output port index of a MIDI output device name (see MBoxMidiSender::getPortIndex);
+    // when not set, every MIDI track uses port 0. Called on the loader thread.
+    std::function<int (const juce::String&)> m_midiPortIndex;
 };
 
 // Builds the players of every song of a playlist snapshot: decodes the WAVs (through the

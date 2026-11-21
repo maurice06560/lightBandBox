@@ -3,7 +3,7 @@
 #include "MBoxBank.h"
 #include "MBoxTypes.h"
 
-#include <juce_core/juce_core.h>
+#include <juce_audio_basics/juce_audio_basics.h>
 
 #include <memory>
 #include <optional>
@@ -14,7 +14,9 @@ enum class TrackType
 {
     Audio,     // a WAV file
     Physical,  // a live mono input of the audio interface
-    Info       // synthesised informational cue clicks
+    Info,      // synthesised informational cue clicks
+    Midi,      // MIDI messages sent to an external MIDI output
+    Dmx        // DMX512 lighting cues
 };
 
 const char* toString (TrackType type);
@@ -132,4 +134,115 @@ private:
     friend class MBoxSong;
 
     std::vector<Bar> m_infoClicks;
+};
+
+//==============================================================================
+// A MIDI message at a position. Only short messages (channel messages, 1 to 3 bytes) are
+// supported: no sysex or meta events.
+//==============================================================================
+struct MBoxMidiEvent
+{
+    Bar m_position;
+    juce::MidiMessage m_message;
+};
+
+//==============================================================================
+// MIDI messages (notes, controllers, program changes, pitch bend) sent to an external MIDI
+// output at their positions. The channel is in each message. Events are kept sorted by
+// position; events at the same position keep the order they were added in.
+//
+// While playing, the notes still held are released when the transport stops, pauses or
+// jumps; a start or a jump first sends the last program, controller and pitch bend of each
+// channel before the position, so the device is in the state the song expects there.
+//==============================================================================
+class MBoxMidiTrack final : public MBoxTrack
+{
+public:
+    MBoxMidiTrack (int id, const juce::String& name);
+
+    TrackType getType() const override  { return TrackType::Midi; }
+    std::unique_ptr<MBoxTrack> clone() const override;
+
+    // The name of the MIDI output device (as juce::MidiOutput lists it). Empty: the first
+    // MIDI output found.
+    void setMidiOutput (const juce::String& deviceName)  { m_midiOutput = deviceName; }
+    juce::String getMidiOutput() const                   { return m_midiOutput; }
+
+    // Fails for a message that isn't a short channel message
+    juce::Result addEvent (const Bar& position, const juce::MidiMessage& message);
+    // Replaces the event at an index. At the same position it keeps its place among the
+    // events there; at another one it goes after them. Fails for an unsupported message or
+    // an index out of range.
+    juce::Result replaceEvent (int index, const Bar& position, const juce::MidiMessage& message);
+    bool removeEvent (int index);
+    // Removes the events at a position; returns how many
+    int removeEventsAt (const Bar& position);
+    void clearEvents() noexcept  { m_events.clear(); }
+    const std::vector<MBoxMidiEvent>& getEvents() const noexcept  { return m_events; }
+
+    // Whether a message can be stored in a MIDI track
+    static bool isSupported (const juce::MidiMessage& message);
+
+private:
+    friend class MBoxSong;
+
+    juce::String m_midiOutput;
+    std::vector<MBoxMidiEvent> m_events;
+};
+
+//==============================================================================
+// A DMX cue: one channel of one universe goes from m_startValue at m_start to m_endValue at
+// m_end along a curve, then holds m_endValue until the next cue of that channel starts.
+// Step holds m_startValue until m_end, then jumps. A cue with m_end == m_start sets
+// m_endValue at once. Universes and channels are 1-based.
+//==============================================================================
+struct MBoxDmxCue
+{
+    enum class Curve { Step, Linear, Smooth };
+
+    Bar m_start;
+    Bar m_end;
+    int m_universe { 1 };       // 1..maxDmxUniverses
+    int m_channel { 1 };        // 1..dmxChannelsPerUniverse
+    std::uint8_t m_startValue { 0 };
+    std::uint8_t m_endValue { 0 };
+    Curve m_curve { Curve::Linear };
+
+    bool isValid() const noexcept;
+};
+
+const char* toString (MBoxDmxCue::Curve curve);
+bool fromString (const std::string& text, MBoxDmxCue::Curve& result);
+
+//==============================================================================
+// Lighting cues on the song's timeline. The engine evaluates every channel at the current
+// position dmxRefreshRate times per second: each channel takes the value of its latest cue
+// started at or before the position (0 before its first cue). When tracks drive the same
+// channel, the highest value wins (HTP). Cues are kept sorted by start; for two cues of a
+// channel starting together, the one added later wins.
+//==============================================================================
+class MBoxDMXTrack final : public MBoxTrack
+{
+public:
+    MBoxDMXTrack (int id, const juce::String& name);
+
+    TrackType getType() const override  { return TrackType::Dmx; }
+    std::unique_ptr<MBoxTrack> clone() const override;
+
+    // Fails for an invalid universe, channel, or an end before the start
+    juce::Result addCue (const MBoxDmxCue& cue);
+    // Replaces the cue at an index. With the same start it keeps its place among the cues
+    // starting there; with another one it goes after them. Fails for an invalid cue or an
+    // index out of range.
+    juce::Result replaceCue (int index, const MBoxDmxCue& cue);
+    bool removeCue (int index);
+    // Removes the cues of a channel starting at a position; returns how many
+    int removeCuesAt (const Bar& start, int universe, int channel);
+    void clearCues() noexcept  { m_cues.clear(); }
+    const std::vector<MBoxDmxCue>& getCues() const noexcept  { return m_cues; }
+
+private:
+    friend class MBoxSong;
+
+    std::vector<MBoxDmxCue> m_cues;
 };

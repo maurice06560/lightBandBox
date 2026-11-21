@@ -14,7 +14,8 @@
         [ corner tools ][ ruler with bar numbers, cursor and playhead             ]
         [ Tempo         ][ tempo steps, filled, with a value at every change       ]
         [ Signature     ][ time-signature changes                                  ]
-        [ track header  ][ lane: WAV region with waveform, or bankslot regions     ]
+        [ track header  ][ lane: WAV region with waveform, bankslot regions, cue clicks,
+                           MIDI notes and events, or DMX fades                      ]
         ...
 
     The horizontal axis is in beats (constant tempo = constant speed), so bars of different
@@ -22,7 +23,7 @@
 
     Click: select a track / move the edit cursor. Drag a WAV region left or right to move it (smoothly, to the
     tick; hold Shift to snap to beats). Double-click a lane to add an entry there (tempo, signature,
-    bankslot switch) or to place a WAV; double-click a track header to rename the track.
+    bankslot switch, cue clicks, a MIDI note, a DMX fade) or to place a WAV; double-click a track header to rename the track.
     Wheel scrolls; shift-wheel scrolls sideways; cmd/ctrl-wheel zooms. Zoom goes from the whole song
     (fully out) to one bar across the view (fully in), always around the edit cursor.
 */
@@ -112,6 +113,11 @@ private:
     void paintWavRegion (juce::Graphics&, juce::Rectangle<int> lane, const MBoxAudioTrack&, bool greyed);
     void paintBankRegions (juce::Graphics&, juce::Rectangle<int> lane, const MBoxPhysicalTrack&, bool greyed);
     void paintInfoClicks (juce::Graphics&, juce::Rectangle<int> lane, const MBoxInfoTrack&, bool greyed);
+    /** Notes as a piano roll over the track's range of notes; other events as labelled markers along the bottom. */
+    void paintMidiEvents (juce::Graphics&, juce::Rectangle<int> lane, const MBoxMidiTrack&);
+    /** Each cue's value over time: its fade, then its hold until the channel's next cue. */
+    void paintDmxCues (juce::Graphics&, juce::Rectangle<int> lane, const MBoxDMXTrack&);
+    void paintEmptyLane (juce::Graphics&, juce::Rectangle<int> lane, const juce::String& text);
 
     /** The track header's buttons, right to left: S (solo) and M (mute). */
     enum class HeaderButton { solo, mute };

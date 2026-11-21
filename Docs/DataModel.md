@@ -151,6 +151,26 @@ class MBoxInfoTrack : public MBoxTrack         // cue clicks
 {
     std::vector<Bar> m_infoClicks;             // each starts a group of clicks, sorted
 };
+
+class MBoxMidiTrack : public MBoxTrack         // MIDI to an external device
+{
+    juce::String m_midiOutput;                 // device name; empty: the first MIDI output
+    std::vector<MBoxMidiEvent> m_events;       // {Bar, juce::MidiMessage}, sorted, stable
+};
+
+class MBoxDMXTrack : public MBoxTrack          // DMX512 lighting cues
+{
+    std::vector<MBoxDmxCue> m_cues;            // sorted by start, stable
+};
+
+struct MBoxDmxCue                              // one channel of one universe
+{
+    Bar m_start, m_end;                        // m_start <= m_end
+    int m_universe { 1 };                      // 1..maxDmxUniverses (4)
+    int m_channel { 1 };                       // 1..512
+    std::uint8_t m_startValue, m_endValue;
+    Curve m_curve { Curve::Linear };           // Step, Linear, Smooth
+};
 ```
 
 - A physical track's input goes through the bank slot active at the playhead: the last entry
@@ -158,6 +178,15 @@ class MBoxInfoTrack : public MBoxTrack         // cue clicks
   mixes.
 - An info cue clicks once per beat-unit, as many times as the numerator of its bar's signature,
   the first click accented. Cue clicks outside the locators don't sound.
+- MIDI events are short channel messages only (notes, controllers, programs, pitch bend: no
+  sysex or meta events). They go out as they are heard while playing. A stop, pause, jump or
+  song change releases the notes still held; a start or jump first sends, per channel, the
+  last program, controllers and pitch bend before the position (notes aren't replayed).
+- A DMX channel takes the value of its latest cue started at or before the position, 0 before
+  its first one. A cue goes from its start value to its end value between its start and end
+  (Step holds the start value, then jumps), then holds the end value. Two cues of a channel
+  starting together: the later one added wins. Tracks driving the same channel: the highest
+  value wins (HTP). MIDI and DMX tracks have mixes like every track, but nothing to mix.
 
 ## Mixes
 
@@ -226,6 +255,13 @@ struct MBoxRig
 {
     std::array<MBoxMixBus, numberOfMixBus> m_mixBuses;   // m_mixBuses[i] has id i + 1
     MBoxDeviceSettings                     m_device;
+    MBoxDmxSettings                        m_dmx;
+};
+
+struct MBoxDmxSettings
+{
+    bool         m_blackoutOnStop { false };  // false: the lights hold their state when stopped
+    juce::String m_artNetAddress;             // Art-Net destination; empty: no Art-Net output
 };
 
 struct MBoxDeviceSettings            // empty names: the system default device
@@ -296,8 +332,10 @@ struct MBoxSongPlayer
     std::vector<MBoxClickEvent> m_countInClicks, m_metronomeClicks;
     std::atomic<MetronomeState> m_metronomeState;          // live
     std::vector<Track> m_tracks;   // per track: the decoded clip or live input and slot changes,
-                                   // the info clicks, and per bus its inserts (MBoxEffectChain)
-                                   // and mix state (atomics)
+                                   // the info clicks, the MIDI events (frames, port index), the
+                                   // DMX cues per channel, and per bus its inserts
+                                   // (MBoxEffectChain) and mix state (atomics)
+    int m_dmxUniverses;            // the highest universe its DMX tracks drive
 };
 ```
 
@@ -308,6 +346,13 @@ struct MBoxSongPlayer
   inputs, clicks) is padded to `m_totalLatency`.
 - Live inputs are shared by all the songs, so an instrument's chain keeps running across songs.
   A slot switch crossfades over 10 ms, and the old chain's tail rings out.
+- MIDI and DMX run on the same frame clock, as heard (latency included), and nothing touches a
+  device or the network on the audio thread. The renderer queues MIDI messages in a lock-free
+  FIFO that `MBoxMidiSender` drains every millisecond to the MIDI output devices (opened by
+  name, retried every 2 s). It evaluates the DMX state 40 times per second while playing or
+  paused (and at once after a jump) into a triple buffer; `MBoxDmxSender` sends the latest one
+  40 times per second to the outputs (Art-Net for now: `MBoxDmxOutput` is the interface for
+  the rack's future DMX controller).
 - `songChanged` rebuilds only that song's player, sharing the other songs, the live inputs and
   the master chains with the running player. Tracks keep their running inserts and mix state
   when their plugins are unchanged (same plugins, order and bypass). It falls back to a full
@@ -328,5 +373,7 @@ struct MBoxSongPlayer
 - The metronome clicks every beat-unit, beat 1 accented; the count-in is 4 beat-units at the
   left locator's tempo and signature. Info clicks sound different from the metronome.
 - Live inputs only sound while playing.
+- MIDI follows the transport (see Tracks). The lights are evaluated at the position while
+  playing or paused; when stopped they hold, or black out (`MBoxDmxSettings`).
 - While the tuner is on (`setTunerOn()`, not saved), its device input is captured for pitch
   detection (`MBoxTuner`, on the message thread) and silent for every track, playing or not.

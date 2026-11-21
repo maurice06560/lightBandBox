@@ -11,6 +11,8 @@ const char* toString (TrackType type)
     {
         case TrackType::Physical: return "physical";
         case TrackType::Info:     return "info";
+        case TrackType::Midi:     return "midi";
+        case TrackType::Dmx:      return "dmx";
         case TrackType::Audio:    break;
     }
 
@@ -22,6 +24,8 @@ bool fromString (const std::string& text, TrackType& result)
     if (text == "audio")    { result = TrackType::Audio;    return true; }
     if (text == "physical") { result = TrackType::Physical; return true; }
     if (text == "info")     { result = TrackType::Info;     return true; }
+    if (text == "midi")     { result = TrackType::Midi;     return true; }
+    if (text == "dmx")      { result = TrackType::Dmx;      return true; }
     return false;
 }
 
@@ -130,4 +134,165 @@ bool MBoxInfoTrack::removeInfoClick (const Bar& position)
 
     m_infoClicks.erase (it);
     return true;
+}
+
+//==============================================================================
+// MBoxMidiTrack
+//==============================================================================
+MBoxMidiTrack::MBoxMidiTrack (int id, const juce::String& name)
+    : MBoxTrack (id, name)
+{
+}
+
+std::unique_ptr<MBoxTrack> MBoxMidiTrack::clone() const  { return std::make_unique<MBoxMidiTrack> (*this); }
+
+bool MBoxMidiTrack::isSupported (const juce::MidiMessage& message)
+{
+    const auto size = message.getRawDataSize();
+    return size >= 1 && size <= 3 && message.getChannel() >= 1 && ! message.isSysEx() && ! message.isMetaEvent();
+}
+
+juce::Result MBoxMidiTrack::addEvent (const Bar& position, const juce::MidiMessage& message)
+{
+    if (! isSupported (message))
+        return juce::Result::fail ("Only MIDI channel messages (notes, controllers, programs, pitch bend...) are supported");
+
+    // After the events already at that position
+    auto it = std::upper_bound (m_events.begin(), m_events.end(), position,
+                                [] (const Bar& value, const MBoxMidiEvent& event) { return value < event.m_position; });
+    m_events.insert (it, { position, message });
+    return juce::Result::ok();
+}
+
+juce::Result MBoxMidiTrack::replaceEvent (int index, const Bar& position, const juce::MidiMessage& message)
+{
+    if (! juce::isPositiveAndBelow (index, (int) m_events.size()))
+        return juce::Result::fail ("No MIDI event " + juce::String (index + 1));
+
+    if (! isSupported (message))
+        return juce::Result::fail ("Only MIDI channel messages (notes, controllers, programs, pitch bend...) are supported");
+
+    if (m_events[(size_t) index].m_position == position)
+    {
+        m_events[(size_t) index].m_message = message;
+        return juce::Result::ok();
+    }
+
+    removeEvent (index);
+    return addEvent (position, message);
+}
+
+bool MBoxMidiTrack::removeEvent (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) m_events.size()))
+        return false;
+
+    m_events.erase (m_events.begin() + index);
+    return true;
+}
+
+int MBoxMidiTrack::removeEventsAt (const Bar& position)
+{
+    const auto sizeBefore = m_events.size();
+    m_events.erase (std::remove_if (m_events.begin(), m_events.end(),
+                                    [&] (const MBoxMidiEvent& event) { return event.m_position == position; }),
+                    m_events.end());
+    return (int) (sizeBefore - m_events.size());
+}
+
+//==============================================================================
+// MBoxDmxCue
+//==============================================================================
+bool MBoxDmxCue::isValid() const noexcept
+{
+    return m_universe >= 1 && m_universe <= maxDmxUniverses
+        && m_channel >= 1 && m_channel <= dmxChannelsPerUniverse
+        && m_start <= m_end;
+}
+
+const char* toString (MBoxDmxCue::Curve curve)
+{
+    switch (curve)
+    {
+        case MBoxDmxCue::Curve::Step:   return "step";
+        case MBoxDmxCue::Curve::Smooth: return "smooth";
+        case MBoxDmxCue::Curve::Linear: break;
+    }
+
+    return "linear";
+}
+
+bool fromString (const std::string& text, MBoxDmxCue::Curve& result)
+{
+    if (text == "step")   { result = MBoxDmxCue::Curve::Step;   return true; }
+    if (text == "linear") { result = MBoxDmxCue::Curve::Linear; return true; }
+    if (text == "smooth") { result = MBoxDmxCue::Curve::Smooth; return true; }
+    return false;
+}
+
+//==============================================================================
+// MBoxDMXTrack
+//==============================================================================
+MBoxDMXTrack::MBoxDMXTrack (int id, const juce::String& name)
+    : MBoxTrack (id, name)
+{
+}
+
+std::unique_ptr<MBoxTrack> MBoxDMXTrack::clone() const  { return std::make_unique<MBoxDMXTrack> (*this); }
+
+juce::Result MBoxDMXTrack::addCue (const MBoxDmxCue& cue)
+{
+    if (! cue.isValid())
+        return juce::Result::fail ("Invalid DMX cue: universe 1 to " + juce::String (maxDmxUniverses) + ", channel 1 to "
+                                   + juce::String (dmxChannelsPerUniverse) + ", and an end at or after the start");
+
+    // After the cues already starting there, so it wins over them
+    auto it = std::upper_bound (m_cues.begin(), m_cues.end(), cue.m_start,
+                                [] (const Bar& value, const MBoxDmxCue& entry) { return value < entry.m_start; });
+    m_cues.insert (it, cue);
+    return juce::Result::ok();
+}
+
+juce::Result MBoxDMXTrack::replaceCue (int index, const MBoxDmxCue& cue)
+{
+    if (! juce::isPositiveAndBelow (index, (int) m_cues.size()))
+        return juce::Result::fail ("No DMX cue " + juce::String (index + 1));
+
+    if (m_cues[(size_t) index].m_start == cue.m_start)
+    {
+        if (! cue.isValid())
+            return addCue (cue);   // fails with the reason
+
+        m_cues[(size_t) index] = cue;
+        return juce::Result::ok();
+    }
+
+    const auto old = m_cues[(size_t) index];
+    removeCue (index);
+
+    if (auto result = addCue (cue); result.failed())
+    {
+        m_cues.insert (m_cues.begin() + index, old);
+        return result;
+    }
+
+    return juce::Result::ok();
+}
+
+bool MBoxDMXTrack::removeCue (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) m_cues.size()))
+        return false;
+
+    m_cues.erase (m_cues.begin() + index);
+    return true;
+}
+
+int MBoxDMXTrack::removeCuesAt (const Bar& start, int universe, int channel)
+{
+    const auto sizeBefore = m_cues.size();
+    m_cues.erase (std::remove_if (m_cues.begin(), m_cues.end(), [&] (const MBoxDmxCue& cue)
+                                  { return cue.m_start == start && cue.m_universe == universe && cue.m_channel == channel; }),
+                  m_cues.end());
+    return (int) (sizeBefore - m_cues.size());
 }

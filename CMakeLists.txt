@@ -28,6 +28,8 @@ target_sources(MBoxCoreSources
         Sources/Audio/MBoxAudioClipCache.cpp
         Sources/Audio/MBoxAudioEngine.cpp
         Sources/Audio/MBoxClickSynth.cpp
+        Sources/Audio/MBoxDmxSender.cpp
+        Sources/Audio/MBoxMidiSender.cpp
         Sources/Audio/MBoxRenderer.cpp
         Sources/Audio/MBoxSongPlayer.cpp
         Sources/Audio/MBoxTuner.cpp
@@ -126,6 +128,7 @@ if(MBOX_BUILD_TESTS)
             Tests/Main.cpp
             Tests/MBoxTestUtilities.cpp
             Tests/MBoxCoreFeatureTests.cpp
+            Tests/MBoxMidiDmxTests.cpp
             Tests/MBoxModelTests.cpp
             Tests/MBoxRendererTests.cpp
             Tests/MBoxServerTests.cpp

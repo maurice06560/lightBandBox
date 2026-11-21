@@ -129,10 +129,19 @@ namespace UIHelpers
         return ! anySolo || mix->m_solo;
     }
 
-    /** "Audio", "Physical" or "Info". */
+    /** "Audio", "Physical", "Info", "MIDI" or "DMX". */
     inline juce::String trackTypeName (TrackType type)
     {
-        return type == TrackType::Audio ? "Audio" : type == TrackType::Physical ? "Physical" : "Info";
+        switch (type)
+        {
+            case TrackType::Audio:    return "Audio";
+            case TrackType::Physical: return "Physical";
+            case TrackType::Midi:     return "MIDI";
+            case TrackType::Dmx:      return "DMX";
+            case TrackType::Info:     break;
+        }
+
+        return "Info";
     }
 
     /** One colour per bank (1-based), used for bankslot regions and list badges. None is blue: blue is for audio regions. */
@@ -142,6 +151,191 @@ namespace UIHelpers
                                               juce::Colour (0xffd9706a), juce::Colour (0xff7fbf5a) };
         return colours[(size_t) juce::jlimit (0, 4, bank - 1)];
     }
+
+    /** Whether a track's mix (volume, mute, solo) does anything: not for MIDI and DMX tracks. */
+    inline bool hasMix (TrackType type)
+    {
+        return type != TrackType::Midi && type != TrackType::Dmx;
+    }
+
+    //==========================================================================
+    // MIDI events, as the list editor shows them: a kind, a channel (1-16) and up to two values
+
+    enum class MidiKind { NoteOn, NoteOff, Controller, Program, PitchBend, ChannelPressure, PolyPressure };
+
+    inline const juce::StringArray& midiKindNames()
+    {
+        static const juce::StringArray names { "Note on", "Note off", "Controller", "Program", "Pitch bend", "Pressure", "Poly pressure" };
+        return names;
+    }
+
+    inline MidiKind midiKind (const juce::MidiMessage& message)
+    {
+        switch (message.getRawData()[0] & 0xf0)
+        {
+            case 0x80: return MidiKind::NoteOff;
+            case 0xa0: return MidiKind::PolyPressure;
+            case 0xb0: return MidiKind::Controller;
+            case 0xc0: return MidiKind::Program;
+            case 0xd0: return MidiKind::ChannelPressure;
+            case 0xe0: return MidiKind::PitchBend;
+            default:   return message.getVelocity() == 0 ? MidiKind::NoteOff : MidiKind::NoteOn;
+        }
+    }
+
+    /** Whether a kind has a second value (velocity, controller value, pressure). */
+    inline bool midiHasSecondValue (MidiKind kind)
+    {
+        return kind == MidiKind::NoteOn || kind == MidiKind::NoteOff || kind == MidiKind::Controller || kind == MidiKind::PolyPressure;
+    }
+
+    inline bool midiIsNoteKind (MidiKind kind)
+    {
+        return kind == MidiKind::NoteOn || kind == MidiKind::NoteOff || kind == MidiKind::PolyPressure;
+    }
+
+    /** "C4" for 60 (middle C is C4, as in the tuner). */
+    inline juce::String noteName (int note)
+    {
+        return juce::MidiMessage::getMidiNoteName (note, true, true, 4);
+    }
+
+    /** A note number, or a name like "C4", "F#2", "Bb-1" (middle C is C4). */
+    inline std::optional<int> parseNote (const juce::String& text)
+    {
+        const auto trimmed = text.trim();
+
+        if (trimmed.containsOnly ("0123456789") && trimmed.isNotEmpty())
+            return juce::isPositiveAndBelow (trimmed.getIntValue(), 128) ? std::optional<int> (trimmed.getIntValue()) : std::nullopt;
+
+        static const juce::String letters ("C D EF G A B");
+        const auto letter = letters.indexOfChar (juce::CharacterFunctions::toUpperCase (trimmed[0]));
+
+        if (trimmed.isEmpty() || letter < 0 || trimmed[0] == ' ')
+            return std::nullopt;
+
+        auto rest = trimmed.substring (1);
+        auto note = letter;
+
+        if (rest.startsWithChar ('#'))       { ++note; rest = rest.substring (1); }
+        else if (rest.startsWithChar ('b'))  { --note; rest = rest.substring (1); }
+
+        if (rest.isEmpty() || ! rest.trimCharactersAtStart ("-").containsOnly ("0123456789"))
+            return std::nullopt;
+
+        const auto number = note + (rest.getIntValue() + 1) * 12;
+        return juce::isPositiveAndBelow (number, 128) ? std::optional<int> (number) : std::nullopt;
+    }
+
+    /** The first value: the note, controller number, program (0-127), pressure, or the pitch bend (-8192..8191). */
+    inline juce::String midiFirstValueText (const juce::MidiMessage& message)
+    {
+        const auto kind = midiKind (message);
+
+        if (midiIsNoteKind (kind))
+            return noteName (message.getNoteNumber()) + " (" + juce::String (message.getNoteNumber()) + ")";
+
+        switch (kind)
+        {
+            case MidiKind::Controller:      return juce::String (message.getControllerNumber());
+            case MidiKind::Program:         return juce::String (message.getProgramChangeNumber());
+            case MidiKind::PitchBend:       return juce::String (message.getPitchWheelValue() - 8192);
+            case MidiKind::ChannelPressure: return juce::String (message.getChannelPressureValue());
+            case MidiKind::NoteOn:
+            case MidiKind::NoteOff:
+            case MidiKind::PolyPressure:    break;
+        }
+
+        return {};
+    }
+
+    /** The second value: velocity, controller value or pressure; empty for the other kinds. */
+    inline juce::String midiSecondValueText (const juce::MidiMessage& message)
+    {
+        const auto kind = midiKind (message);
+
+        if (! midiHasSecondValue (kind))
+            return {};
+
+        return juce::String (message.getRawDataSize() >= 3 ? (int) message.getRawData()[2] : 0);
+    }
+
+    /** Builds a message; values out of range are clamped. */
+    inline juce::MidiMessage makeMidi (MidiKind kind, int channel, int first, int second)
+    {
+        channel = juce::jlimit (1, 16, channel);
+        auto byte = [] (int v) { return juce::jlimit (0, 127, v); };
+
+        switch (kind)
+        {
+            case MidiKind::NoteOff:         return juce::MidiMessage::noteOff (channel, byte (first), (std::uint8_t) byte (second));
+            case MidiKind::Controller:      return juce::MidiMessage::controllerEvent (channel, byte (first), byte (second));
+            case MidiKind::Program:         return juce::MidiMessage::programChange (channel, byte (first));
+            case MidiKind::PitchBend:       return juce::MidiMessage::pitchWheel (channel, juce::jlimit (0, 16383, first + 8192));
+            case MidiKind::ChannelPressure: return juce::MidiMessage::channelPressureChange (channel, byte (first));
+            case MidiKind::PolyPressure:    return juce::MidiMessage::aftertouchChange (channel, byte (first), byte (second));
+            case MidiKind::NoteOn:          break;
+        }
+
+        return juce::MidiMessage::noteOn (channel, byte (first), (std::uint8_t) juce::jlimit (1, 127, second));
+    }
+
+    /** The two values of a message, as makeMidi() takes them. */
+    inline std::pair<int, int> midiValues (const juce::MidiMessage& message)
+    {
+        const auto kind = midiKind (message);
+
+        if (kind == MidiKind::PitchBend)
+            return { message.getPitchWheelValue() - 8192, 0 };
+
+        const auto* data = message.getRawData();
+        return { message.getRawDataSize() >= 2 ? (int) data[1] : 0, message.getRawDataSize() >= 3 ? (int) data[2] : 0 };
+    }
+
+    /** A short label for the arrangement: "PC 6", "CC7 64", "Bend -512", "Pres 40". */
+    inline juce::String midiShortText (const juce::MidiMessage& message)
+    {
+        const auto [first, second] = midiValues (message);
+
+        switch (midiKind (message))
+        {
+            case MidiKind::Controller:      return "CC" + juce::String (first) + " " + juce::String (second);
+            case MidiKind::Program:         return "PC " + juce::String (first);
+            case MidiKind::PitchBend:       return "Bend " + juce::String (first);
+            case MidiKind::ChannelPressure: return "Pres " + juce::String (first);
+            case MidiKind::PolyPressure:    return "PPres " + noteName (first);
+            case MidiKind::NoteOn:
+            case MidiKind::NoteOff:         break;
+        }
+
+        return noteName (first);
+    }
+
+    //==========================================================================
+    // DMX
+
+    inline const juce::StringArray& dmxCurveNames()
+    {
+        static const juce::StringArray names { "Step", "Linear", "Smooth" };   // in MBoxDmxCue::Curve order
+        return names;
+    }
+
+    /** "U1 Ch 12", or "Ch 12" in universe 1. */
+    inline juce::String dmxChannelText (int universe, int channel)
+    {
+        return (universe > 1 ? "U" + juce::String (universe) + " " : juce::String()) + "Ch " + juce::String (channel);
+    }
+
+    /** A colour per DMX channel, so a lane's cues of one channel look alike. */
+    inline juce::Colour dmxChannelColour (int universe, int channel)
+    {
+        const auto hue = std::fmod (0.12f + (float) channel * 0.137f + (float) universe * 0.31f, 1.0f);
+        return juce::Colour::fromHSV (hue, 0.55f, 0.92f, 1.0f);
+    }
+
+    /** Track colours: audio, physical, info, MIDI, DMX (mixer plates, arrangement icons). */
+    inline juce::Colour midiColour() { return juce::Colour (0xff4fc08a); }
+    inline juce::Colour dmxColour()  { return juce::Colour (0xffe0b84a); }
 
     /** Regions of a muted track, or of tracks silenced by a solo. */
     inline juce::Colour mutedRegionColour() { return juce::Colour (0xff5f6675); }

@@ -33,6 +33,12 @@
 //   latency, so this happens once the right locator has been heard, latency included.
 // - A start or a song change empties the compensation delays, so no stale audio sounds.
 // - Live inputs only sound while playing.
+// - MIDI and DMX follow the same clock, as heard (latency included). MIDI events are queued
+//   (drainMidi()) as their frame is heard while playing. A stop, pause, jump or song change
+//   queues a release of the held notes; a start or jump first queues the last program,
+//   controllers and pitch bend of each channel before the position. The DMX state of the
+//   current song is evaluated dmxRefreshRate times per second while playing or paused, and
+//   at once after a jump (takeDmxFrame()); when stopped it holds, or blacks out.
 // - The tuner's input (setTunerInput()) is copied to a FIFO for the message thread and is
 //   silent for everything else (tracks, live inputs, DI) while the tuner is on.
 //
@@ -112,6 +118,44 @@ public:
             consume (m_tunerSamples.data() + scope.startIndex2, scope.blockSize2);
     }
 
+    //==========================================================================
+    // MIDI and DMX, for the threads that send them (MBoxMidiSender, MBoxDmxSender)
+
+    // A MIDI message for an output port. m_port == allNotesOff releases every held note.
+    struct MidiOut
+    {
+        int m_port;
+        std::array<std::uint8_t, 3> m_bytes;
+        int m_size;
+    };
+
+    static constexpr int allNotesOff = -1;
+
+    // Hands the queued MIDI messages to consume (const MidiOut&), oldest first. A single
+    // consumer thread. What didn't fit in the queue between two calls was dropped.
+    template <typename Consumer>
+    void drainMidi (Consumer&& consume)
+    {
+        const auto scope = m_midiFifo.read (m_midiFifo.getNumReady());
+
+        for (int i = 0; i < scope.blockSize1; ++i)  consume (m_midiQueue[(size_t) (scope.startIndex1 + i)]);
+        for (int i = 0; i < scope.blockSize2; ++i)  consume (m_midiQueue[(size_t) (scope.startIndex2 + i)]);
+    }
+
+    // The lighting state: universe u (1-based) channel c is m_values[(u - 1) * 512 + c - 1]
+    struct DmxFrame
+    {
+        std::array<std::uint8_t, maxDmxUniverses * dmxChannelsPerUniverse> m_values {};
+        int m_universes { 0 };  // the universes the song drives (0 without DMX tracks)
+    };
+
+    // Copies the latest DMX frame into frame when one was published since the last call. A
+    // single consumer thread.
+    bool takeDmxFrame (DmxFrame& frame) noexcept;
+
+    // Whether the lights go dark when the transport stops (they hold their state otherwise)
+    void setDmxBlackoutOnStop (bool blackout) noexcept  { m_dmxBlackoutOnStop = blackout; }
+
     struct Status
     {
         TransportState m_state { TransportState::Stopped };
@@ -164,6 +208,14 @@ private:
     void mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, int numFrames) noexcept;
     void applyTransportGain (float* const* outputs, int numOutputs, int offset, int numFrames) noexcept;
 
+    void queueMidi (int port, const std::uint8_t* bytes, int size) noexcept;
+    void queueMidiEvents (const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames) noexcept;
+    void chaseMidi (const MBoxSongPlayer& song, std::int64_t frame) noexcept;
+    void transportJumped() noexcept;
+    void updateDmx (int numFrames) noexcept;
+    void evaluateDmx (const MBoxSongPlayer& song, std::int64_t frame, DmxFrame& out) const noexcept;
+    void publishDmx() noexcept;
+
     // Commands, message thread -> audio thread
     juce::AbstractFifo m_commandFifo { 64 };
     std::array<Command, 64> m_commands {};
@@ -201,6 +253,29 @@ private:
     juce::AbstractFifo m_tunerFifo { tunerFifoSize };
     std::vector<float> m_tunerSamples = std::vector<float> ((size_t) tunerFifoSize);
     std::array<const float*, maxTunerInputs> m_tunerInputPointers {};  // audio thread
+
+    // MIDI, audio thread -> sender thread
+    static constexpr int midiQueueSize = 4096;
+    juce::AbstractFifo m_midiFifo { midiQueueSize };
+    std::array<MidiOut, midiQueueSize> m_midiQueue {};
+    bool m_midiChasePending { false };                       // audio thread
+    std::array<std::int16_t, 16> m_chasePrograms {};         // audio thread scratch, -1: none
+    std::array<std::int16_t, 16 * 128> m_chaseControllers {};
+    std::array<std::int32_t, 16> m_chaseBends {};
+
+    // DMX, audio thread -> sender thread, through a triple buffer: the audio thread fills
+    // m_dmxFrames[m_dmxWriteIndex] and swaps it with the middle one; the reader swaps its own
+    // with the middle one when dmxNewFrame is set
+    static constexpr int dmxNewFrame = 4;
+    std::array<DmxFrame, 3> m_dmxFrames {};
+    std::atomic<int> m_dmxMiddle { 1 };
+    int m_dmxWriteIndex { 0 };                               // audio thread
+    int m_dmxReadIndex { 2 };                                // reader thread
+    std::atomic<bool> m_dmxBlackoutOnStop { false };
+    int m_dmxFramesToUpdate { 0 };                           // audio thread
+    bool m_dmxEvaluateNow { true };                          // audio thread
+    bool m_dmxWasStopped { true };                           // audio thread
+    int m_dmxUniverses { 0 };                                // audio thread: of the last evaluation
 
     // Scratch buffers and sounds, allocated by prepare()
     double m_sampleRate { supportedSampleRate };

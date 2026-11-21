@@ -276,6 +276,11 @@ juce::var MBoxStorage::rigToJson (const MBoxRig& rig)
     }
 
     set (json, "mixBuses", buses);
+
+    auto dmx = makeObject();
+    set (dmx, "blackoutOnStop", rig.m_dmx.m_blackoutOnStop);
+    set (dmx, "artNetAddress", rig.m_dmx.m_artNetAddress);
+    set (json, "dmx", dmx);
     return json;
 }
 
@@ -291,6 +296,10 @@ juce::Result MBoxStorage::rigFromJson (const juce::var& json, MBoxRig& rig)
     rig.m_device.m_inputDeviceName  = get (device, "input").toString();
     rig.m_device.m_outputDeviceName = get (device, "output").toString();
     rig.m_device.m_bufferSize       = get (device, "bufferSize", 0);
+
+    const auto dmx = get (json, "dmx");
+    rig.m_dmx.m_blackoutOnStop = get (dmx, "blackoutOnStop", false);
+    rig.m_dmx.m_artNetAddress  = get (dmx, "artNetAddress").toString();
 
     const auto buses = get (json, "mixBuses");
 
@@ -529,6 +538,45 @@ juce::var MBoxStorage::tracksToJson (const MBoxSong& song, const juce::File& tra
 
             set (entry, "infoClicks", clicks);
         }
+        else if (const auto* midi = dynamic_cast<const MBoxMidiTrack*> (track.get()))
+        {
+            set (entry, "midiOutput", midi->getMidiOutput());
+            juce::Array<juce::var> events;
+
+            for (const auto& event : midi->getEvents())
+            {
+                auto eventJson = makeObject();
+                set (eventJson, "position", positionToJson (event.m_position));
+                juce::Array<juce::var> bytes;
+
+                for (int i = 0; i < event.m_message.getRawDataSize(); ++i)
+                    bytes.add ((int) event.m_message.getRawData()[i]);
+
+                set (eventJson, "data", bytes);
+                events.add (eventJson);
+            }
+
+            set (entry, "events", events);
+        }
+        else if (const auto* dmx = dynamic_cast<const MBoxDMXTrack*> (track.get()))
+        {
+            juce::Array<juce::var> cues;
+
+            for (const auto& cue : dmx->getCues())
+            {
+                auto cueJson = makeObject();
+                set (cueJson, "start", positionToJson (cue.m_start));
+                set (cueJson, "end", positionToJson (cue.m_end));
+                set (cueJson, "universe", cue.m_universe);
+                set (cueJson, "channel", cue.m_channel);
+                set (cueJson, "from", (int) cue.m_startValue);
+                set (cueJson, "to", (int) cue.m_endValue);
+                set (cueJson, "curve", juce::String (toString (cue.m_curve)));
+                cues.add (cueJson);
+            }
+
+            set (entry, "cues", cues);
+        }
 
         tracks.add (entry);
     }
@@ -592,6 +640,67 @@ juce::Result MBoxStorage::tracksFromJson (const juce::var& json, MBoxSong& song,
             }
 
             song.addTrackForStorage (std::move (physical));
+        }
+        else if (type == TrackType::Midi)
+        {
+            auto midi = std::make_unique<MBoxMidiTrack> (id, name);
+            midi->setMidiOutput (get (entry, "midiOutput").toString());
+
+            if (const auto events = get (entry, "events"); events.isArray())
+            {
+                for (const auto& event : *events.getArray())
+                {
+                    Bar position;
+                    if (auto result = parsePosition (get (event, "position"), position, context); result.failed())
+                        return result;
+
+                    const auto data = get (event, "data");
+                    std::uint8_t bytes[3] {};
+                    const auto size = data.isArray() ? data.size() : 0;
+
+                    if (size < 1 || size > 3)
+                        return juce::Result::fail (context + ": invalid MIDI event at " + juce::String (position.toString()));
+
+                    for (int i = 0; i < size; ++i)
+                        bytes[i] = (std::uint8_t) juce::jlimit (0, 255, (int) data[i]);
+
+                    const juce::MidiMessage message (bytes, size);
+
+                    if (auto result = midi->addEvent (position, message); result.failed())
+                        return juce::Result::fail (context + ": " + result.getErrorMessage());
+                }
+            }
+
+            song.addTrackForStorage (std::move (midi));
+        }
+        else if (type == TrackType::Dmx)
+        {
+            auto dmx = std::make_unique<MBoxDMXTrack> (id, name);
+
+            if (const auto cues = get (entry, "cues"); cues.isArray())
+            {
+                for (const auto& cueJson : *cues.getArray())
+                {
+                    MBoxDmxCue cue;
+                    if (auto result = parsePosition (get (cueJson, "start"), cue.m_start, context); result.failed())
+                        return result;
+                    if (auto result = parsePosition (get (cueJson, "end"), cue.m_end, context); result.failed())
+                        return result;
+
+                    cue.m_universe = get (cueJson, "universe", 1);
+                    cue.m_channel = get (cueJson, "channel", 1);
+                    cue.m_startValue = (std::uint8_t) juce::jlimit (0, 255, (int) get (cueJson, "from", 0));
+                    cue.m_endValue = (std::uint8_t) juce::jlimit (0, 255, (int) get (cueJson, "to", 0));
+
+                    if (! fromString (get (cueJson, "curve", "linear").toString().toStdString(), cue.m_curve))
+                        return juce::Result::fail (context + ": unknown DMX curve");
+
+                    if (auto result = dmx->addCue (cue); result.failed())
+                        return juce::Result::fail (context + ": " + result.getErrorMessage());
+                }
+            }
+
+            song.addTrackForStorage (std::move (dmx));
         }
         else
         {

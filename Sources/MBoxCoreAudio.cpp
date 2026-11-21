@@ -1,5 +1,7 @@
 #include "MBoxCoreAudio.h"
 #include "Audio/MBoxAudioEngine.h"
+#include "Audio/MBoxDmxSender.h"
+#include "Audio/MBoxMidiSender.h"
 #include "Audio/MBoxTuner.h"
 #include "Persistence/MBoxStorage.h"
 #include "Plugins/MBoxPluginHost.h"
@@ -108,6 +110,7 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     void pushMetronomeStates();
     void unloadPlaylist();
     void pushBusToRenderer (int bus);
+    void pushDmxSettings();
 
     std::vector<MBoxEffect>* getModelEffects (const MBoxEffectTarget& target, const juce::String& playlist, const juce::String& song);
     std::vector<MBoxEffectChain*> getRuntimeChains (const MBoxEffectTarget& target, const juce::String& song) const;
@@ -134,6 +137,8 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
 
     // Audio engine
     std::unique_ptr<MBoxAudioEngine> m_audioEngine;
+    std::unique_ptr<MBoxMidiSender> m_midiSender;  // after the engine: they read its renderer
+    std::unique_ptr<MBoxDmxSender> m_dmxSender;
     std::unique_ptr<MBoxServer> m_server;
     juce::ThreadPool m_loader { juce::ThreadPoolOptions {}.withNumberOfThreads (1).withThreadName ("MBox loader") };
 
@@ -178,6 +183,8 @@ MBoxCoreAudio::Impl::Impl (MBoxCoreAudio& owner, const MBoxCoreOptions& options)
     m_storage = std::make_unique<MBoxStorage> (dataDirectory);
     m_pluginHost = std::make_unique<MBoxPluginHost> (dataDirectory.getChildFile ("plugins.xml"));
     m_audioEngine = std::make_unique<MBoxAudioEngine>();
+    m_midiSender = std::make_unique<MBoxMidiSender> (m_audioEngine->getRenderer());
+    m_dmxSender = std::make_unique<MBoxDmxSender> (m_audioEngine->getRenderer());
     m_banks = createDefaultBanks();
 
     // A second instance stays inert: no data, no device, no server, never saves
@@ -232,6 +239,8 @@ MBoxCoreAudio::Impl::Impl (MBoxCoreAudio& owner, const MBoxCoreOptions& options)
 
     for (int bus = 1; bus <= numberOfMixBus; ++bus)
         pushBusToRenderer (bus);
+
+    pushDmxSettings();
 
     auto port = options.m_tcpPort;
 
@@ -529,7 +538,8 @@ void MBoxCoreAudio::Impl::startLoad (const juce::String& playlistName, const juc
         const MBoxPlayerBuildContext context { m_clipCache, m_pluginHost.get(), *banks, *rig,
                                                supportedSampleRate, MBoxRenderer::maxChunkSize, 2.0,
                                                [this, generation] { return generation != m_loadGeneration.load(); },
-                                               [this] (float progress) { m_loadProgress = progress; } };
+                                               [this] (float progress) { m_loadProgress = progress; },
+                                               [this] (const juce::String& name) { return m_midiSender->getPortIndex (name); } };
         juce::String error;
         std::unique_ptr<MBoxPlaylistPlayer> player;
 
@@ -661,6 +671,18 @@ void MBoxCoreAudio::Impl::pushBusToRenderer (int bus)
     const auto& settings = m_rig.m_mixBuses[(size_t) bus - 1];
     getRenderer().setBus (bus, settings.getOutputs(), settings.getMasterVolume(), settings.getMasterBalance(),
                           settings.getMetronomeVolume(), settings.isMetronomeOn());
+}
+
+void MBoxCoreAudio::Impl::pushDmxSettings()
+{
+    getRenderer().setDmxBlackoutOnStop (m_rig.m_dmx.m_blackoutOnStop);
+
+    std::vector<std::unique_ptr<MBoxDmxOutput>> outputs;
+
+    if (m_rig.m_dmx.m_artNetAddress.isNotEmpty())
+        outputs.push_back (std::make_unique<MBoxArtNetOutput> (m_rig.m_dmx.m_artNetAddress));
+
+    m_dmxSender->setOutputs (std::move (outputs));
 }
 
 //==============================================================================
@@ -1192,6 +1214,7 @@ MBoxResult MBoxCoreAudio::rigChanged()
     for (int bus = 1; bus <= numberOfMixBus; ++bus)
         m_impl->pushBusToRenderer (bus);
 
+    m_impl->pushDmxSettings();
     m_impl->markDirty();
     m_impl->rebuildIfLoaded (m_impl->m_loadedPlaylist);
     return MBoxResult::ok();
@@ -1579,6 +1602,19 @@ MBoxResult MBoxCoreAudio::setBufferSize (int bufferSize)
     m_impl->m_rig.m_device = m_impl->m_audioEngine->getCurrentDeviceSettings();
     m_impl->markDirty();
     return MBoxResult::ok();
+}
+
+//==============================================================================
+// MIDI and DMX
+//==============================================================================
+std::vector<std::string> MBoxCoreAudio::getMidiOutputNames() const
+{
+    return toStdStrings (MBoxMidiSender::getAvailableOutputNames());
+}
+
+std::vector<std::uint8_t> MBoxCoreAudio::getDmxUniverse (int universe) const
+{
+    return m_impl->m_dmxSender->getUniverse (universe);
 }
 
 //==============================================================================
