@@ -2,7 +2,7 @@
 
 The UI of the previous implementation (`Applications/UI`, built on the `Modules/onebox_ui` JUCE
 module) talked to `MBoxApplication`. This plan ports it to `MBoxCoreAudio`. Status: steps 1 to 4
-done (2026-11-20); step 5 (tuner, loudness) postponed.
+done (2026-11-20); step 5: the tuner is done (2026-11-21), the loudness postponed.
 
 ## Decisions (2026-11-20)
 
@@ -13,7 +13,7 @@ done (2026-11-20); step 5 (tuner, loudness) postponed.
 | Metronome on/off | Per mix, rack-wide (see "Model changes" below). |
 | Input monitoring while stopped (`isMonitored`) | Dropped for now: the monitor button goes. |
 | Built-in, non-plugin effects (`IAudioEffect`, `AudioEffectFactory`) | Dropped: chains hold AU / VST3 plugins only. |
-| Tuner, bank-slot loudness (LUFS) | Postponed: the UI keeps them hidden until the engine has them. |
+| Tuner, bank-slot loudness (LUFS) | Postponed: the UI keeps them hidden until the engine has them. The tuner is done (step 5). |
 
 ## What is reused
 
@@ -107,4 +107,11 @@ done (2026-11-20); step 5 (tuner, loudness) postponed.
      mix, play from the edit cursor (space, Ctrl-Space), the count-in countdown, playlist copy /
      paste, channel names in the routing menus, the Banks window (names, chains, plugins).
    - The plugin scan runs on the message thread: the app doesn't respond while it scans.
-5. Tuner and loudness stay hidden until implemented.
+5. Tuner (done) and loudness (hidden until implemented).
+   - Library: `setTunerOn` / `setTunerOff` / `selectTunerInput` (1-based device input). The
+     renderer copies the tuner's input to a FIFO and silences it for every track; the 50 ms
+     timer runs YIN pitch detection (`MBoxTuner`, from the previous implementation's
+     `PitchDetector`) and emits `tuner` readings and `tunerChanged` events. Same TCP methods.
+     Tested in `Tests/MBoxTunerTests.cpp`.
+   - UI: a Tuner button right of Audio opens the Tuner window (switching the tuner on); closing
+     it switches it off. The window follows the tuner when a TCP client switches it.

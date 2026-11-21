@@ -481,6 +481,33 @@ namespace
             return Outcome::from (core.setMetronomeInMix (bus, on));
         }
 
+        if (method == M::setTunerOn || method == M::setTunerOff || method == M::selectTunerInput)
+        {
+            auto outcome = Outcome::ok();
+
+            if (method == M::selectTunerInput)
+            {
+                int input = 0;
+
+                if (! getInt (params, "input", input))
+                    return badParameters ("input");
+
+                outcome = Outcome::from (core.selectTunerInput (input));
+            }
+            else
+            {
+                outcome = Outcome::from (method == M::setTunerOn ? core.setTunerOn() : core.setTunerOff());
+            }
+
+            if (outcome.m_code == 0)
+            {
+                set (outcome.m_result, "on", core.isTunerOn());
+                set (outcome.m_result, "input", core.getTunerInput());
+            }
+
+            return outcome;
+        }
+
         if (method == M::play)   return Outcome::from (core.play());
         if (method == M::pause)  return Outcome::from (core.pause());
         if (method == M::stop)   return Outcome::from (core.stop());

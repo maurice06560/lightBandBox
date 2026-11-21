@@ -30,6 +30,7 @@ target_sources(MBoxCoreSources
         Sources/Audio/MBoxClickSynth.cpp
         Sources/Audio/MBoxRenderer.cpp
         Sources/Audio/MBoxSongPlayer.cpp
+        Sources/Audio/MBoxTuner.cpp
         Sources/Model/MBoxBank.cpp
         Sources/Model/MBoxPlaylist.cpp
         Sources/Model/MBoxRig.cpp
@@ -130,6 +131,7 @@ if(MBOX_BUILD_TESTS)
             Tests/MBoxServerTests.cpp
             Tests/MBoxStorageTests.cpp
             Tests/MBoxTimelineTests.cpp
+            Tests/MBoxTunerTests.cpp
             Tests/UISessionTests.cpp
             Applications/UI/Session.cpp)  # the UI's Session, tested against the real library
 

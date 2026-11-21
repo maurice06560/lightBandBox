@@ -44,6 +44,8 @@ class RackConnection:
         self.pending_lock = threading.Lock()
         self.next_id = 1
         self.transport = {}          # the latest transport event's data
+        self.tuner_on = False
+        self.showing_tuner = False   # tuner readings are printed (on one line) while set
         self.closed = threading.Event()
 
         threading.Thread(target=self._read_loop, daemon=True).start()
@@ -147,6 +149,17 @@ class RackConnection:
                 print(f"\n[loading {data.get('playlist')} failed: {data.get('error')}]")
         elif name == "songChanged":
             print(f"\n[song: {data.get('playlist')} / {data.get('song')}]")
+        elif name == "tunerChanged":
+            self.tuner_on = bool(data.get("on"))
+            print(f"\n[tuner {'on, input ' + str(data.get('input')) if self.tuner_on else 'off'}]")
+        elif name == "tuner":
+            if self.showing_tuner:
+                if data.get("frequency", 0) > 0:
+                    reading = (f"{data.get('note')}{data.get('octave')}  {data.get('cents', 0):+5.1f} cents  "
+                               f"{data.get('frequency'):7.2f} Hz")
+                else:
+                    reading = "no pitch"
+                print(f"\r  input {data.get('input')}: {reading:<40}", end="", flush=True)
         elif name == "error":
             print(f"\n[rack error: {data.get('message')}]")
 
@@ -279,6 +292,22 @@ def toggle_track(rack, method, field):
     print(f"{field} {'on' if not current.get(field) else 'off'}")
 
 
+def tuner(rack):
+    """Switches the tuner on (on a chosen input) and shows its readings until Enter, then off."""
+    state = rack.request("setTunerOn")
+    input_number = ask_int("Input to tune", state.get("input", 1))
+    if input_number is not None:
+        rack.request("selectTunerInput", {"input": input_number})
+
+    print("Play a string (Enter stops the tuner)")
+    rack.showing_tuner = True
+    try:
+        input()
+    finally:
+        rack.showing_tuner = False
+        rack.request("setTunerOff")
+
+
 def ask_int(prompt, default):
     answer = input(f"{prompt}{f' [{default}]' if default is not None else ''}: ").strip()
     if not answer:
@@ -315,6 +344,7 @@ MENU = [
     ("v", "Set a track's volume", set_track_volume),
     ("u", "Mute / unmute a track", lambda rack: toggle_track(rack, "setTrackMute", "mute")),
     ("z", "Solo / unsolo a track", lambda rack: toggle_track(rack, "setTrackSolo", "solo")),
+    ("n", "Tuner", tuner),
 ]
 
 

@@ -33,7 +33,7 @@ struct MBOX_EXPORT MBoxResult
 //==============================================================================
 // Something that happened, for the UI and the TCP clients. m_name is the event name of the
 // protocol (transport, playlistLoading, playlistLoaded, songChanged, mixChanged,
-// deviceChanged, error) and m_json its data as a JSON object.
+// deviceChanged, tunerChanged, tuner, error) and m_json its data as a JSON object.
 //==============================================================================
 struct MBOX_EXPORT MBoxEvent
 {
@@ -243,6 +243,23 @@ class MBOX_EXPORT MBoxCoreAudio {
     // Empty names mean the type's default devices
     MBoxResult setAudioDevice (const std::string& type, const std::string& inputDevice, const std::string& outputDevice);
     MBoxResult setBufferSize (int bufferSize);
+
+    //==========================================================================
+    // Tuner. While it's on, one device input (1-based) goes to the tuner only: it is silent for
+    // every track (their live chains and DI outputs), playing or not, until the tuner is off.
+    // tuner events report its pitch about 20 times per second while there is one, then once
+    // with frequency 0 when it's lost. tunerChanged events report it being switched on or off
+    // and its input changing. The tuner isn't saved: it's off at startup.
+    //
+    // Switches it on, on the last selected input (input 1 at first, or when the device no
+    // longer has that input)
+    MBoxResult setTunerOn();
+    MBoxResult setTunerOff();
+    // Changes the tuner's input. Fails when the tuner is off or the device has no such input.
+    MBoxResult selectTunerInput (int input);
+    bool isTunerOn() const;
+    // 1-based. While the tuner is off: the input setTunerOn() will use.
+    int getTunerInput() const;
 
     //==========================================================================
     // Events, called on the message thread. Returns an id for removeEventListener.

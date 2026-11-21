@@ -1,10 +1,10 @@
 #include "TunerPanel.h"
-#include "../Audio/MBoxAudioEngine.h"
+
+#include <Audio/MBoxTuner.h>
 
 namespace
 {
     constexpr double inTuneCents = 3.0;      // the needle turns green within this
-    constexpr double holdMs = 600.0;         // a reading stays this long after the pitch is lost
     const juce::Colour inTuneColour { 0xff5fd39a };
 }
 
@@ -20,164 +20,87 @@ TunerPanel::TunerPanel (Session& session)
     refreshInputMenu();
     updateFooter();
     setSize (460, 340);
+    m_session.addListener (this);
 }
 
 TunerPanel::~TunerPanel()
 {
-    stop();
-}
-
-void TunerPanel::start()
-{
-    if (m_input < 0)
-    {
-        // First time: the selected track's input when it is a physical one.
-        const auto* track = m_session.getSelectedTrack();
-        m_input = track != nullptr && track->getTrackType() == TrackType::Physical ? juce::jmax (1, track->getPhysicalInput()) - 1 : 0;
-    }
-
-    if (const auto result = m_session.getApp().initialiseAudio(); result.failed())
-    {
-        m_session.setStatus ("Tuner: " + result.getErrorMessage(), true);
-        return;
-    }
-
-    m_running = true;
-    refreshInputMenu();
-    applyInput();
-    startTimerHz (30);
-}
-
-void TunerPanel::stop()
-{
-    stopTimer();
-
-    if (! m_running)
-        return;
-
-    m_running = false;
-
-    if (auto* engine = m_session.getApp().getAudioEngine())
-        engine->stopTuner();
-
-    showReading (std::nullopt);
-    m_session.setStatus ("Tuner closed: input " + juce::String (m_input + 1) + " is back on its outputs");
-}
-
-void TunerPanel::applyInput()
-{
-    auto* engine = m_session.getApp().getAudioEngine();
-
-    if (engine == nullptr)
-        return;
-
-    if (m_input >= engine->getInputChannelNames().size())
-        m_input = 0;
-
-    if (const auto result = engine->startTuner (m_input); result.failed())
-    {
-        m_session.setStatus ("Tuner: " + result.getErrorMessage(), true);
-        return;
-    }
-
-    m_detector.prepare (engine->getCurrentSampleRate());
-    m_recent.clear();
-    showReading (std::nullopt);
-    m_inputMenu.setSelectedId (m_input + 1, juce::dontSendNotification);
-    updateFooter();
-    m_session.setStatus ("Tuner on input " + juce::String (m_input + 1) + ": it is muted on every output until the tuner closes");
+    m_session.removeListener (this);
 }
 
 void TunerPanel::refreshInputMenu()
 {
-    // The device's inputs once it is open; until then a generic list (the device opens with start()).
-    const auto* engine = std::as_const (m_session.getApp()).getAudioEngine();
-    const auto open = engine != nullptr && engine->isInitialised();
-    const auto names = open ? engine->getInputChannelNames() : juce::StringArray();
-    const auto count = names.isEmpty() ? 8 : names.size();
+    const auto device = m_session.getCore().getCurrentDevice();
+    juce::StringArray names;
 
-    m_inputMenu.clear (juce::dontSendNotification);
+    for (const auto& name : device.m_inputNames)
+        names.add (juce::String (name));
 
-    for (int channel = 0; channel < count; ++channel)
-        m_inputMenu.addItem ("Input " + juce::String (channel + 1) + (channel < names.size() ? "   " + names[channel] : juce::String()), channel + 1);
+    if (names != m_inputNames)
+    {
+        m_inputNames = names;
+        m_inputMenu.clear (juce::dontSendNotification);
 
-    m_inputMenu.setSelectedId (juce::jmax (0, m_input) + 1, juce::dontSendNotification);
-    m_menuGeneration = open ? engine->getDeviceGeneration() : -1;
+        for (int channel = 0; channel < names.size(); ++channel)
+            m_inputMenu.addItem ("Input " + juce::String (channel + 1) + "   " + names[channel], channel + 1);
+    }
+
+    m_inputMenu.setSelectedId (m_session.getTunerInput(), juce::dontSendNotification);
 }
 
 void TunerPanel::inputChosen()
 {
-    m_input = m_inputMenu.getSelectedId() - 1;
+    const auto input = m_inputMenu.getSelectedId();
 
-    if (m_running)
-        applyInput();
-    else
-        updateFooter();
+    if (input > 0 && input != m_session.getTunerInput() && m_session.selectTunerInput (input).failed())
+        m_inputMenu.setSelectedId (m_session.getTunerInput(), juce::dontSendNotification);
 }
 
 void TunerPanel::updateFooter()
 {
-    m_footer.setText ("Input " + juce::String (juce::jmax (0, m_input) + 1) + " is muted on every output while the tuner is open",
+    m_footer.setText ("Input " + juce::String (m_session.getTunerInput()) + " is muted on every output while the tuner is open",
                       juce::dontSendNotification);
 }
 
-void TunerPanel::timerCallback()
+//==============================================================================
+void TunerPanel::sessionChanged()
 {
-    auto* engine = m_session.getApp().getAudioEngine();
+    // The device may have changed
+    refreshInputMenu();
+}
 
-    if (engine == nullptr)
-        return;
+void TunerPanel::sessionTunerChanged()
+{
+    refreshInputMenu();
+    updateFooter();
+    showReading (std::nullopt);
+}
 
-    // The device restarted (maybe another one, or another rate): rebuild the menu, take the input again.
-    if (engine->getDeviceGeneration() != m_menuGeneration)
+void TunerPanel::sessionTunerReading (std::optional<double> frequency)
+{
+    if (! frequency.has_value())
     {
-        refreshInputMenu();
-        applyInput();
-        return;
-    }
-
-    engine->drainTuner ([this] (const float* samples, int count) { m_detector.push (samples, count); });
-
-    const auto now = juce::Time::getMillisecondCounterHiRes();
-
-    if (const auto detected = m_detector.detect())
-    {
-        // A median of the last few readings drops the odd octave slip at a note's attack.
-        m_recent.push_back (*detected);
-
-        if (m_recent.size() > 5)
-            m_recent.pop_front();
-
-        auto sorted = std::vector<double> (m_recent.begin(), m_recent.end());
-        std::nth_element (sorted.begin(), sorted.begin() + (std::ptrdiff_t) (sorted.size() / 2), sorted.end());
-        const auto median = sorted[sorted.size() / 2];
-
-        const auto previous = m_frequency;
-        m_frequency = median;
-        m_lastDetection = now;
-
-        const auto note = PitchDetector::noteFor (median);
-
-        // Glide the needle within a note; jump to a new one.
-        if (previous.has_value() && PitchDetector::noteFor (*previous).midi == note.midi)
-            m_shownCents += 0.35 * (note.cents - m_shownCents);
-        else
-            m_shownCents = note.cents;
-
-        repaint (m_display);
-    }
-    else if (m_frequency.has_value() && now - m_lastDetection > holdMs)
-    {
-        m_recent.clear();
         showReading (std::nullopt);
+        return;
     }
+
+    const auto previous = m_frequency;
+    const auto note = MBoxPitchDetector::noteFor (*frequency);
+    m_frequency = frequency;
+
+    // Glide the needle within a note; jump to a new one
+    if (previous.has_value() && MBoxPitchDetector::noteFor (*previous).m_midi == note.m_midi)
+        m_shownCents += 0.5 * (note.m_cents - m_shownCents);
+    else
+        m_shownCents = note.m_cents;
+
+    repaint (m_display);
 }
 
 void TunerPanel::showReading (std::optional<double> frequency)
 {
     m_frequency = frequency;
-    m_shownCents = frequency.has_value() ? PitchDetector::noteFor (*frequency).cents : 0.0;
-    m_lastDetection = juce::Time::getMillisecondCounterHiRes();
+    m_shownCents = frequency.has_value() ? MBoxPitchDetector::noteFor (*frequency).m_cents : 0.0;
     repaint();
 }
 
@@ -208,7 +131,7 @@ void TunerPanel::paint (juce::Graphics& g)
 
     auto area = box.reduced (18.0f, 12.0f);
     const auto has = m_frequency.has_value();
-    const auto note = has ? PitchDetector::noteFor (*m_frequency) : PitchDetector::Note {};
+    const auto note = has ? MBoxPitchDetector::noteFor (*m_frequency) : MBoxPitchDetector::Note {};
     const auto cents = juce::jlimit (-50.0, 50.0, m_shownCents);
     const auto inTune = has && std::abs (cents) <= inTuneCents;
     const auto needleColour = ! has ? palette.textDim : inTune ? inTuneColour : std::abs (cents) > 15.0 ? palette.accentWarm : palette.solo;
@@ -216,10 +139,10 @@ void TunerPanel::paint (juce::Graphics& g)
     // The note, its octave as a subscript.
     auto noteArea = area.removeFromTop (area.getHeight() * 0.52f);
     {
-        const auto name = has ? note.name : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x93"));
+        const auto name = has ? note.m_name : juce::String (juce::CharPointer_UTF8 ("\xe2\x80\x93"));
         const auto bigFont = ui::LookAndFeel::makeFont (noteArea.getHeight() * 0.8f, true);
         const auto smallFont = ui::LookAndFeel::makeFont (noteArea.getHeight() * 0.3f, true);
-        const auto octave = has ? juce::String (note.octave) : juce::String();
+        const auto octave = has ? juce::String (note.m_octave) : juce::String();
         const auto nameWidth = juce::GlyphArrangement::getStringWidth (bigFont, name);
         const auto octaveWidth = octave.isEmpty() ? 0.0f : juce::GlyphArrangement::getStringWidth (smallFont, octave) + 4.0f;
         auto line = noteArea.withSizeKeepingCentre (nameWidth + octaveWidth, noteArea.getHeight());

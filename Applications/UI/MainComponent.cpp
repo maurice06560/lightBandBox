@@ -1,6 +1,7 @@
 #include "MainComponent.h"
 #include "AudioDevicePanel.h"
 #include "BanksEditor.h"
+#include "TunerPanel.h"
 
 namespace
 {
@@ -22,6 +23,7 @@ MainComponent::MainComponent (Session& session)
 
     m_transport.onShowAudioDevice = [this] { showAudioDevice(); };
     m_transport.onShowBanks = [this] { showBanks(); };
+    m_transport.onToggleTuner = [this] { toggleTuner(); };
     m_transport.onToggleBrowser = [this] { setBrowserShown (! m_browserShown); };
     m_transport.onToggleEditor = [this] { setEditorShown (! m_editorShown); };
     m_transport.setPanelsShown (m_browserShown, m_editorShown);
@@ -227,4 +229,31 @@ void MainComponent::showAudioDevice()
 
     m_audioWindow->setVisible (true);
     m_audioWindow->toFront (true);
+}
+
+void MainComponent::toggleTuner()
+{
+    m_session.setTunerOn (! m_session.isTunerOn());
+}
+
+void MainComponent::sessionTunerChanged()
+{
+    const auto on = m_session.isTunerOn();
+
+    if (on && m_tunerWindow == nullptr)
+    {
+        m_tunerWindow = std::make_unique<ui::Window> ("Tuner", false, true);
+        m_tunerWindow->setContent (std::make_unique<TunerPanel> (m_session), 460, 340);
+        m_tunerWindow->onCloseButtonPressed = [this] { m_session.setTunerOn (false); };
+    }
+
+    if (m_tunerWindow != nullptr && on != m_tunerWindow->isVisible())
+    {
+        m_tunerWindow->setVisible (on);
+
+        if (on)
+            m_tunerWindow->toFront (true);
+    }
+
+    m_transport.setTunerShown (on);
 }

@@ -328,3 +328,5 @@ struct MBoxSongPlayer
 - The metronome clicks every beat-unit, beat 1 accented; the count-in is 4 beat-units at the
   left locator's tempo and signature. Info clicks sound different from the metronome.
 - Live inputs only sound while playing.
+- While the tuner is on (`setTunerOn()`, not saved), its device input is captured for pitch
+  detection (`MBoxTuner`, on the message thread) and silent for every track, playing or not.

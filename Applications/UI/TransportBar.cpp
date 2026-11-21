@@ -7,7 +7,7 @@ TransportBar::TransportBar (Session& session)
     for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption,
                                                               &m_position, &m_time, &m_tempo, &m_signature,
                                                               &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption,
-                                                              &m_save, &m_banks, &m_audio })
+                                                              &m_save, &m_banks, &m_audio, &m_tuner })
         addAndMakeVisible (c);
 
     for (auto* caption : { &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption })
@@ -24,6 +24,7 @@ TransportBar::TransportBar (Session& session)
     m_save.setTooltip ("Changes are saved automatically about a second later; this saves at once (Cmd-S)");
     m_banks.setTooltip ("Edit the banks and their effect chains");
     m_audio.setTooltip ("Choose the audio device");
+    m_tuner.setTooltip ("Tuner: the chosen input goes to the tuner only while it is open");
 
     m_play.onClick = [this] { togglePlayPause(); };
     m_stop.onClick = [this] { stop(); };
@@ -38,6 +39,13 @@ TransportBar::TransportBar (Session& session)
     m_save.onClick  = [this] { m_session.saveAll(); };
     m_banks.onClick = [this] { if (onShowBanks != nullptr) onShowBanks(); };
     m_audio.onClick = [this] { if (onShowAudioDevice != nullptr) onShowAudioDevice(); };
+    m_tuner.onClick = [this]
+    {
+        m_tuner.setToggleState (! m_tuner.getToggleState(), juce::dontSendNotification);   // the tuner sets it
+
+        if (onToggleTuner != nullptr)
+            onToggleTuner();
+    };
 
     m_session.addListener (this);
     sessionChanged();
@@ -53,6 +61,11 @@ void TransportBar::setPanelsShown (bool browser, bool editor)
 {
     m_browserToggle.setToggleState (browser, juce::dontSendNotification);
     m_editorToggle.setToggleState (editor, juce::dontSendNotification);
+}
+
+void TransportBar::setTunerShown (bool shown)
+{
+    m_tuner.setToggleState (shown, juce::dontSendNotification);
 }
 
 void TransportBar::togglePlayPause()
@@ -95,7 +108,7 @@ void TransportBar::resized()
     area.removeFromLeft (16);
 
     auto actions = area.removeFromRight (4 * 78 + 3 * 6);
-    for (auto* b : { &m_save, &m_banks, &m_audio })
+    for (auto* b : { &m_save, &m_banks, &m_audio, &m_tuner })
     {
         b->setBounds (actions.removeFromLeft (78));
         actions.removeFromLeft (6);

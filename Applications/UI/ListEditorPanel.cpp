@@ -374,7 +374,7 @@ public:
         m_caption.setText (getCaption(), juce::dontSendNotification);
         m_hint.setText (getHint(), juce::dontSendNotification);
         m_add.setEnabled (canAdd() && ! m_session.isEditLocked());
-        // Same rule as adding (no song, or a WAV track for the bankslots: nothing to edit), and something to delete.
+        // Same rule as adding (no song, or an audio track for the bankslots: nothing to edit), and something to delete.
         m_remove.setEnabled (canAdd() && getNumRows() > 0 && ! m_session.isEditLocked());
     }
 
@@ -1149,7 +1149,7 @@ public:
                                      auto* audio = dynamic_cast<MBoxAudioTrack*> (&t);
 
                                      if (audio == nullptr)
-                                         return juce::Result::fail ("Not a WAV track");
+                                         return juce::Result::fail ("Not an audio track");
 
                                      audio->setFilename ({}, 0);
                                      return juce::Result::ok();

@@ -81,6 +81,14 @@ namespace MBoxComAPI
         constexpr const char* setEffectParameter = "setEffectParameter";
         // params: target, effect, bypassed: bool
         constexpr const char* setEffectBypass = "setEffectBypass";
+        // result: on: bool, input: int. Switches the tuner on, on its last input (1 at first).
+        // While on, that input is silent everywhere else; tuner events report its pitch
+        constexpr const char* setTunerOn = "setTunerOn";
+        // result: on: bool, input: int
+        constexpr const char* setTunerOff = "setTunerOff";
+        // params: input (1-based, a physical input of the device). result: on: bool, input: int.
+        // Rejected while the tuner is off
+        constexpr const char* selectTunerInput = "selectTunerInput";
     }
 
     //==========================================================================
@@ -101,6 +109,12 @@ namespace MBoxComAPI
         constexpr const char* mixChanged = "mixChanged";
         // the device's type, input, output, bufferSize, sampleRate
         constexpr const char* deviceChanged = "deviceChanged";
+        // on: bool, input: int (1-based). The tuner was switched on or off, or its input changed
+        constexpr const char* tunerChanged = "tunerChanged";
+        // input: int, frequency: Hz (0 when the pitch is lost), and with a pitch: note ("E",
+        // "F#"...), octave (middle C is C4), cents (-50..+50 from the note, A4 = 440 Hz), midi.
+        // About 20 per second while the tuner hears a pitch, then one with frequency 0
+        constexpr const char* tuner = "tuner";
         // message
         constexpr const char* error = "error";
     }

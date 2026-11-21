@@ -346,12 +346,42 @@ void MBoxRenderer::handleSongEnd() noexcept
 }
 
 //==============================================================================
+// Tuner (message thread)
+//==============================================================================
+void MBoxRenderer::setTunerInput (int input) noexcept
+{
+    // Whatever another input left in the FIFO isn't this one's. The audio thread may still
+    // write a block of the previous input after this; the detector shrugs it off.
+    if (m_tunerInput.exchange (input) != input)
+        drainTuner ([] (const float*, int) {});
+}
+
+//==============================================================================
 // Audio thread: rendering
 //==============================================================================
 void MBoxRenderer::process (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs, int numFrames) noexcept
 {
     takePublishedPlayer();
     handleCommands();
+
+    // The tuner takes its input for itself: everyone else reads that channel as silence (nullptr)
+    if (const auto tuner = m_tunerInput.load(); juce::isPositiveAndBelow (tuner, numInputs) && numInputs <= maxTunerInputs)
+    {
+        if (const auto* input = inputs[tuner])
+        {
+            const auto scope = m_tunerFifo.write (juce::jmin (numFrames, m_tunerFifo.getFreeSpace()));
+
+            if (scope.blockSize1 > 0)
+                std::copy (input, input + scope.blockSize1, m_tunerSamples.data() + scope.startIndex1);
+
+            if (scope.blockSize2 > 0)
+                std::copy (input + scope.blockSize1, input + scope.blockSize1 + scope.blockSize2, m_tunerSamples.data() + scope.startIndex2);
+        }
+
+        std::copy (inputs, inputs + numInputs, m_tunerInputPointers.begin());
+        m_tunerInputPointers[(size_t) tuner] = nullptr;
+        inputs = m_tunerInputPointers.data();
+    }
 
     for (int ch = 0; ch < numOutputs; ++ch)
         if (outputs[ch] != nullptr)

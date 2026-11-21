@@ -132,10 +132,10 @@ namespace UIHelpers
     /** "Audio", "Physical" or "Info". */
     inline juce::String trackTypeName (TrackType type)
     {
-        return type == TrackType::Audio ? "WAV" : type == TrackType::Physical ? "Physical" : "Info";
+        return type == TrackType::Audio ? "Audio" : type == TrackType::Physical ? "Physical" : "Info";
     }
 
-    /** One colour per bank (1-based), used for bankslot regions and list badges. None is blue: blue is for audio (WAV) regions. */
+    /** One colour per bank (1-based), used for bankslot regions and list badges. None is blue: blue is for audio regions. */
     inline juce::Colour bankColour (int bank)
     {
         static const juce::Colour colours[] { juce::Colour (0xffd9a441), juce::Colour (0xff3fb39a), juce::Colour (0xff9b7be0),

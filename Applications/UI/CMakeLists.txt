@@ -3,8 +3,8 @@
 # so the process holds a single copy of JUCE and the UI can use the model classes and
 # host plugin editors. See Docs/UIPortPlan.md.
 #
-# Not built (UIPortPlan step 5): LoudnessMeterView and TunerPanel still use the previous
-# implementation's MBoxApplication.
+# Not built (UIPortPlan step 5): LoudnessMeterView still uses the previous implementation's
+# MBoxApplication.
 #===============================================================================
 juce_add_module("${PROJECT_SOURCE_DIR}/Modules/onebox_ui")
 
@@ -31,6 +31,7 @@ target_sources(OneBoxBand
         MixerPanel.cpp
         SubmixPanel.cpp
         AudioDevicePanel.cpp
+        TunerPanel.cpp
         BanksEditor.cpp
         PluginMenu.cpp
         PluginWindows.cpp

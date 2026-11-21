@@ -209,4 +209,4 @@ Known limitations:
 
 Port the previous implementation's UI (`Applications/UI`, `Modules/onebox_ui`) to `MBoxCoreAudio`,
 linking `MBoxCoreEmbedded`. Analysis, decisions and order: `Docs/UIPortPlan.md`. Steps 1 to 4
-done (the tuner and the bank-slot loudness are postponed).
+done, and the tuner (step 5); the bank-slot loudness is postponed.

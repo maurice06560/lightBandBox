@@ -33,6 +33,8 @@
 //   latency, so this happens once the right locator has been heard, latency included.
 // - A start or a song change empties the compensation delays, so no stale audio sounds.
 // - Live inputs only sound while playing.
+// - The tuner's input (setTunerInput()) is copied to a FIFO for the message thread and is
+//   silent for everything else (tracks, live inputs, DI) while the tuner is on.
 //
 // Signal path, per block, for the current song:
 //   track source (WAV / live input through its slot chain / info clicks)
@@ -90,6 +92,25 @@ public:
     // its master) and of the metronome in it. Any thread. Tracks: MBoxMixState::takePeak().
     float takeMasterPeak (int bus) noexcept;
     float takeMetronomePeak (int bus) noexcept;
+
+    // The tuner: a device input (0-based) whose audio is captured for pitch detection, -1 for
+    // none. While set, that input is silent for every track, playing or not. Message thread.
+    void setTunerInput (int input) noexcept;
+    int getTunerInput() const noexcept  { return m_tunerInput.load(); }
+
+    // Message thread: hands the tuner input's samples captured since the last call to
+    // consume (const float*, int), oldest first. What didn't fit between two calls is dropped.
+    template <typename Consumer>
+    void drainTuner (Consumer&& consume)
+    {
+        const auto scope = m_tunerFifo.read (m_tunerFifo.getNumReady());
+
+        if (scope.blockSize1 > 0)
+            consume (m_tunerSamples.data() + scope.startIndex1, scope.blockSize1);
+
+        if (scope.blockSize2 > 0)
+            consume (m_tunerSamples.data() + scope.startIndex2, scope.blockSize2);
+    }
 
     struct Status
     {
@@ -171,6 +192,15 @@ private:
     std::atomic<std::int64_t> m_reportedPosition { 0 };
 
     std::array<Bus, numberOfMixBus> m_buses;
+
+    // The tuner: the audio thread copies its input into the FIFO and hands everything else the
+    // inputs with that one replaced by nullptr (silence)
+    static constexpr int tunerFifoSize = 1 << 15;  // 0.74 s at 44.1 kHz; drained every 50 ms
+    static constexpr int maxTunerInputs = 256;     // devices with more inputs can't use the tuner
+    std::atomic<int> m_tunerInput { -1 };
+    juce::AbstractFifo m_tunerFifo { tunerFifoSize };
+    std::vector<float> m_tunerSamples = std::vector<float> ((size_t) tunerFifoSize);
+    std::array<const float*, maxTunerInputs> m_tunerInputPointers {};  // audio thread
 
     // Scratch buffers and sounds, allocated by prepare()
     double m_sampleRate { supportedSampleRate };

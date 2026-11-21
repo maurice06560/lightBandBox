@@ -4,7 +4,7 @@
 #include "UIHelpers.h"
 
 /** Top bar: transport buttons, position readouts (bar, time, tempo and signature at the playhead),
-    metronome toggle, and the app actions (Save, Banks, Audio device).
+    metronome toggle, and the app actions (Save, Banks, Audio device, Tuner).
 */
 class TransportBar final : public juce::Component,
                            private Session::Listener,
@@ -14,11 +14,13 @@ public:
     explicit TransportBar (Session& session);
     ~TransportBar() override;
 
-    std::function<void()> onShowBanks, onShowAudioDevice;
+    std::function<void()> onShowBanks, onShowAudioDevice, onToggleTuner;
     std::function<void()> onToggleBrowser, onToggleEditor;
 
     /** Lights the panel toggles to match what is shown. */
     void setPanelsShown (bool browser, bool editor);
+    /** Lights the Tuner button while the tuner is on. */
+    void setTunerShown (bool shown);
 
     void togglePlayPause();
     void stop();
@@ -71,6 +73,7 @@ private:
     ui::Button m_save { "Save" };
     ui::Button m_banks { "Banks" };
     ui::Button m_audio { "Audio" };
+    ui::Button m_tuner { "Tuner", ui::Button::Variant::Standard, true };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TransportBar)
 };

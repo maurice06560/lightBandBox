@@ -1,5 +1,6 @@
 #include "MBoxCoreAudio.h"
 #include "Audio/MBoxAudioEngine.h"
+#include "Audio/MBoxTuner.h"
 #include "Persistence/MBoxStorage.h"
 #include "Plugins/MBoxPluginHost.h"
 #include "TCPServer/MBoxServer.h"
@@ -91,6 +92,8 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     juce::Result doSave();
     void captureTouchedEffectStates();
     void emit (const char* name, const juce::var& data);
+    void updateTuner();
+    void emitTunerChanged();
 
     MBoxPlaylist* findPlaylist (const juce::String& name) const;
     MBoxSong* getSelectedSong() const;
@@ -147,6 +150,11 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     bool m_dirty { false };
     juce::uint32 m_lastChangeMs { 0 };
     std::vector<TouchedEffect> m_touchedEffects;
+
+    // Tuner (its input 1-based)
+    MBoxTuner m_tuner;
+    bool m_tunerOn { false };
+    int m_tunerInput { 1 };
 
     // Events
     std::map<int, std::function<void (const MBoxEvent&)>> m_listeners;
@@ -275,6 +283,7 @@ void MBoxCoreAudio::Impl::timerCallback()
 {
     getRenderer().collectGarbage();
     reportStatus();
+    updateTuner();
 
     if (m_dirty && ! m_readOnly && juce::Time::getMillisecondCounter() - m_lastChangeMs >= (juce::uint32) saveDelayMs)
         doSave();
@@ -325,6 +334,51 @@ void MBoxCoreAudio::Impl::reportStatus()
         set (data, "denominator", info.m_denominator);
         emit (MBoxComAPI::Event::transport, data);
     }
+}
+
+// Detects the pitch of what the renderer captured since the last tick, and reports it
+void MBoxCoreAudio::Impl::updateTuner()
+{
+    if (! m_tunerOn)
+        return;
+
+    // The device may have restarted at another rate
+    if (const auto sampleRate = m_audioEngine->getSampleRate(); ! juce::exactlyEqual (sampleRate, m_tuner.getSampleRate()))
+        m_tuner.reset (sampleRate);
+
+    getRenderer().drainTuner ([this] (const float* samples, int count) { m_tuner.push (samples, count); });
+
+    const auto update = m_tuner.update (juce::Time::getMillisecondCounterHiRes());
+
+    if (update == MBoxTuner::Update::None)
+        return;
+
+    auto data = makeObject();
+    set (data, "input", m_tunerInput);
+
+    if (const auto frequency = m_tuner.getFrequency())
+    {
+        const auto note = MBoxPitchDetector::noteFor (*frequency);
+        set (data, "frequency", std::round (*frequency * 100.0) / 100.0);
+        set (data, "note", note.m_name);
+        set (data, "octave", note.m_octave);
+        set (data, "cents", std::round (note.m_cents * 10.0) / 10.0);
+        set (data, "midi", note.m_midi);
+    }
+    else
+    {
+        set (data, "frequency", 0.0);
+    }
+
+    emit (MBoxComAPI::Event::tuner, data);
+}
+
+void MBoxCoreAudio::Impl::emitTunerChanged()
+{
+    auto data = makeObject();
+    set (data, "on", m_tunerOn);
+    set (data, "input", m_tunerInput);
+    emit (MBoxComAPI::Event::tunerChanged, data);
 }
 
 void MBoxCoreAudio::Impl::emit (const char* name, const juce::var& data)
@@ -1526,6 +1580,66 @@ MBoxResult MBoxCoreAudio::setBufferSize (int bufferSize)
     m_impl->markDirty();
     return MBoxResult::ok();
 }
+
+//==============================================================================
+// Tuner
+//==============================================================================
+MBoxResult MBoxCoreAudio::setTunerOn()
+{
+    auto& impl = *m_impl;
+
+    if (impl.m_tunerInput > impl.m_audioEngine->getChannelNames (true).size())
+        impl.m_tunerInput = 1;
+
+    if (impl.m_tunerOn)
+        return MBoxResult::ok();
+
+    impl.m_tunerOn = true;
+    impl.m_tuner.reset (impl.m_audioEngine->getSampleRate());
+    impl.getRenderer().setTunerInput (impl.m_tunerInput - 1);
+    juce::Logger::writeToLog ("MBoxCoreAudio: tuner on, input " + juce::String (impl.m_tunerInput));
+    impl.emitTunerChanged();
+    return MBoxResult::ok();
+}
+
+MBoxResult MBoxCoreAudio::setTunerOff()
+{
+    auto& impl = *m_impl;
+
+    if (! impl.m_tunerOn)
+        return MBoxResult::ok();
+
+    impl.m_tunerOn = false;
+    impl.getRenderer().setTunerInput (-1);
+    juce::Logger::writeToLog ("MBoxCoreAudio: tuner off");
+    impl.emitTunerChanged();
+    return MBoxResult::ok();
+}
+
+MBoxResult MBoxCoreAudio::selectTunerInput (int input)
+{
+    auto& impl = *m_impl;
+
+    if (! impl.m_tunerOn)
+        return MBoxResult::fail ("The tuner is off");
+
+    const auto numInputs = impl.m_audioEngine->getChannelNames (true).size();
+
+    if (input < 1 || input > numInputs)
+        return MBoxResult::fail ("No input " + std::to_string (input) + " (the device has " + std::to_string (numInputs) + ")");
+
+    if (input == impl.m_tunerInput)
+        return MBoxResult::ok();
+
+    impl.m_tunerInput = input;
+    impl.m_tuner.reset (impl.m_audioEngine->getSampleRate());
+    impl.getRenderer().setTunerInput (input - 1);
+    impl.emitTunerChanged();
+    return MBoxResult::ok();
+}
+
+bool MBoxCoreAudio::isTunerOn() const    { return m_impl->m_tunerOn; }
+int MBoxCoreAudio::getTunerInput() const { return m_impl->m_tunerInput; }
 
 //==============================================================================
 // Events

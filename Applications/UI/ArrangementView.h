@@ -141,7 +141,7 @@ private:
     bool followPlayhead();
     /** The playhead in beats while playing or paused, past any count-in; -1 otherwise (no region is highlighted then). */
     double activePlayBeats() const;
-    /** For each track, the index of the bankslot region the playhead is in (-1 for none / WAV tracks). */
+    /** For each track, the index of the bankslot region the playhead is in (-1 for none / audio tracks). */
     std::vector<int> activeRegions() const;
     /** Where the edit cursor is drawn: every zoom pivots on it, so it (and its beat) stays put. */
     float cursorX() const;

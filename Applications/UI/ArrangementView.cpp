@@ -25,7 +25,7 @@ namespace
         return p;
     }
 
-    /** Waveform bars for WAV tracks. */
+    /** Waveform bars for audio tracks. */
     juce::Path makeWaveIcon()
     {
         juce::Path p;
@@ -816,16 +816,16 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
 
     // Type tile
     const auto type = track.getType();
-    const auto isWav = type == TrackType::Audio;
+    const auto isAudio = type == TrackType::Audio;
     const auto tile = content.removeFromLeft (40.0f).withSizeKeepingCentre (40.0f, 40.0f);
     g.setGradientFill (juce::ColourGradient (palette.capTop, tile.getX(), tile.getY(), palette.capBottom, tile.getX(), tile.getBottom(), false));
     g.fillRoundedRectangle (tile, 6.0f);
     g.setColour (juce::Colours::black.withAlpha (0.5f));
     g.drawRoundedRectangle (tile, 6.0f, 1.0f);
 
-    auto icon = isWav ? makeWaveIcon() : type == TrackType::Physical ? makeInputIcon() : makeInfoIcon();
+    auto icon = isAudio ? makeWaveIcon() : type == TrackType::Physical ? makeInputIcon() : makeInfoIcon();
     icon.applyTransform (icon.getTransformToScaleToFit (tile.reduced (10.0f), true));
-    g.setColour (isWav ? palette.accent : type == TrackType::Physical ? palette.accentWarm : palette.textDim.brighter (0.5f));
+    g.setColour (isAudio ? palette.accent : type == TrackType::Physical ? palette.accentWarm : palette.textDim.brighter (0.5f));
     g.fillPath (icon);
 
     content.removeFromLeft (10.0f);
@@ -1531,7 +1531,7 @@ void ArrangementView::addTrack()
     };
 
     menu.addItem ("Physical input", [add] { add ([] { return std::make_unique<MBoxPhysicalTrack> (0, "Input"); }, "Physical track added"); });
-    menu.addItem ("WAV", [add] { add ([] { return std::make_unique<MBoxAudioTrack> (0, "Audio"); }, "WAV track added"); });
+    menu.addItem ("Audio", [add] { add ([] { return std::make_unique<MBoxAudioTrack> (0, "Audio"); }, "Audio track added"); });
     menu.addItem ("Cue clicks", [add] { add ([] { return std::make_unique<MBoxInfoTrack> (0, "Cues"); }, "Cue click track added"); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&m_addTrack));
 }

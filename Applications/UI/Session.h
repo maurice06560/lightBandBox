@@ -62,6 +62,14 @@ public:
         // refresh for the new song, so a progress display can show at once.
         virtual void sessionLoadStarted() {}
 
+        // The tuner was switched on or off, or its input changed (from this UI or a TCP client).
+        // Its reading is cleared.
+        virtual void sessionTunerChanged() {}
+
+        // The tuner's pitch in Hz, about 20 times per second while it hears one; nullopt once
+        // it's lost
+        virtual void sessionTunerReading (std::optional<double>) {}
+
         // A panel asks the list editor to show a tab and select the entry at a position
         virtual void showInList (ListTab, const Bar&) {}
     };
@@ -220,6 +228,14 @@ public:
     // bar 1 (before the left locator during the count-in). Read live from the renderer, so it
     // moves smoothly between transport events.
     std::optional<std::int64_t> getPlayheadFrames() const;
+
+    //==========================================================================
+    // Tuner. While it's on, its input (1-based) is heard nowhere else.
+    juce::Result setTunerOn (bool on);
+    // Only while the tuner is on
+    juce::Result selectTunerInput (int input);
+    bool isTunerOn() const;
+    int getTunerInput() const;
 
     // The data folder the library uses (ONE_BOX_DATA_DIR, or <user home>/OneBox)
     juce::File getDataDirectory() const;

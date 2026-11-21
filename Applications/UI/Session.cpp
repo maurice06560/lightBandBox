@@ -120,6 +120,16 @@ void Session::handleEvent (const MBoxEvent& event)
     {
         changed();
     }
+    else if (name == MBoxComAPI::Event::tunerChanged)
+    {
+        m_listeners.call ([] (Listener& l) { l.sessionTunerChanged(); });
+    }
+    else if (name == MBoxComAPI::Event::tuner)
+    {
+        const auto frequency = (double) data["frequency"];
+        const auto reading = frequency > 0.0 ? std::optional<double> (frequency) : std::nullopt;
+        m_listeners.call ([&] (Listener& l) { l.sessionTunerReading (reading); });
+    }
     else if (name == MBoxComAPI::Event::error)
     {
         setStatus (data["message"].toString(), true);
@@ -807,6 +817,33 @@ std::optional<std::int64_t> Session::getPlayheadFrames() const
 
     return status.m_position;
 }
+
+//==============================================================================
+// Tuner
+//==============================================================================
+juce::Result Session::setTunerOn (bool on)
+{
+    const auto result = toResult (on ? m_core.setTunerOn() : m_core.setTunerOff());
+
+    if (result.failed())
+        report (result);
+    else if (on)
+        setStatus ("Tuner on input " + juce::String (getTunerInput()) + ": it is muted on every output until the tuner closes");
+    else
+        setStatus ("Tuner closed: input " + juce::String (getTunerInput()) + " is back on its outputs");
+
+    return result;
+}
+
+juce::Result Session::selectTunerInput (int input)
+{
+    const auto result = toResult (m_core.selectTunerInput (input));
+    report (result, "Tuner on input " + juce::String (input) + ": it is muted on every output until the tuner closes");
+    return result;
+}
+
+bool Session::isTunerOn() const    { return m_core.isTunerOn(); }
+int Session::getTunerInput() const { return m_core.getTunerInput(); }
 
 juce::File Session::getDataDirectory() const
 {
