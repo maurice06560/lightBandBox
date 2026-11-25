@@ -44,6 +44,7 @@ target_sources(MBoxCoreSources
         Sources/Plugins/MBoxEffectChain.cpp
         Sources/Plugins/MBoxLiveInput.cpp
         Sources/Plugins/MBoxPluginHost.cpp
+        Sources/Plugins/MBoxPluginScanner.cpp
         Sources/TCPServer/MBoxServer.cpp)
 
 target_include_directories(MBoxCoreSources
@@ -130,6 +131,7 @@ if(MBOX_BUILD_TESTS)
             Tests/MBoxCoreFeatureTests.cpp
             Tests/MBoxMidiDmxTests.cpp
             Tests/MBoxModelTests.cpp
+            Tests/MBoxPluginScannerTests.cpp
             Tests/MBoxRendererTests.cpp
             Tests/MBoxServerTests.cpp
             Tests/MBoxStorageTests.cpp

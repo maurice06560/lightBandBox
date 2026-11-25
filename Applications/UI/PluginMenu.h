@@ -17,8 +17,8 @@ namespace PluginMenu
     */
     void show (Session& session, juce::Component& target, std::function<void (const juce::PluginDescription&)> onChosen);
 
-    /** Scans the installed plugins and saves the list. Slow (seconds to minutes) and the app
-        doesn't respond meanwhile: the status bar says so first.
+    /** Scans the installed plugins in the background and saves the list, reporting progress in
+        the status bar. Slow (seconds to minutes); the plugins load in a separate process.
     */
     void scan (Session& session);
 }

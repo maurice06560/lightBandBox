@@ -36,7 +36,7 @@ Threads: the **message thread** (the thread that created `MBoxCoreAudio`) runs t
 - `Sources/Model/`: plain data, edited on the message thread. `MBoxTypes.h` (constants, `Bar`, `Signature`, enums), `MBoxTimeline` (Bar ↔ ticks ↔ seconds ↔ frames), `MBoxSong` (grids, locators, tracks, per-bus `MBoxTrackMix`), `MBoxTrack` (+ audio, physical, info), `MBoxPlaylist`, `MBoxRig` (`MBoxMixBus`, device settings), `MBoxBank` (`MBoxEffect`, slots).
 - `Sources/Persistence/MBoxStorage`: the JSON data folder (layout in its header), written through temporary files.
 - `Sources/Audio/`: `MBoxAudioEngine` (device, null device, device API), `MBoxRenderer` (transport, fades, mixing, routing; device-independent), `MBoxSongPlayer` (runtime players and `buildPlaylistPlayer`), `MBoxAudioClipCache` (WAVs decoded to 16-bit), `MBoxClickSynth`.
-- `Sources/Plugins/`: `MBoxPluginHost` (plugin list, creation on the message thread), `MBoxEffectChain` (channel adaptation, latency padding, warm-up), `MBoxLiveInput` (slot chains with crossfaded switching and tails).
+- `Sources/Plugins/`: `MBoxPluginHost` (plugin list, creation on the message thread), `MBoxPluginScanner` (scanning in a worker process: the UI app and the test runner start themselves again as the worker), `MBoxEffectChain` (channel adaptation, latency padding, warm-up), `MBoxLiveInput` (slot chains with crossfaded switching and tails).
 - `Sources/TCPServer/`: `MBoxComAPI.h` (the newline-delimited JSON protocol: methods, events, error codes) and `MBoxServer`.
 
 ### Design references

@@ -221,7 +221,8 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setEffectParameter (const MBoxEffectTarget& target, int effectIndex, const std::string& parameterId, float value);
     MBoxResult setEffectBypass (const MBoxEffectTarget& target, int effectIndex, bool bypassed);
 
-    // Scans the installed plugins and saves the list (slow, UI only)
+    // Scans the installed plugins and saves the list (slow, blocking, UI only). The plugins load
+    // in a worker process, so the app must run one: see Plugins/MBoxPluginScanner.h.
     MBoxResult scanForPlugins();
 
     // For plugin editors (embedded apps only): the running instances of an effect, the one to

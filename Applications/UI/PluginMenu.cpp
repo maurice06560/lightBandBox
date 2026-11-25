@@ -55,11 +55,13 @@ namespace PluginMenu
 
         constexpr int scanId = -1;
 
+        const auto scanning = host != nullptr && host->isScanning();
+
         if (plugins.isEmpty())
-            menu.addItem (-2, "No plugins known yet: scan for them first", false, false);
+            menu.addItem (-2, scanning ? "Scanning..." : "No plugins known yet: scan for them first", false, false);
 
         menu.addSeparator();
-        menu.addItem (scanId, plugins.isEmpty() ? "Scan for plugins" : "Rescan plugins (finds newly installed ones)");
+        menu.addItem (scanId, plugins.isEmpty() ? "Scan for plugins" : "Rescan plugins (finds newly installed ones)", ! scanning);
 
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&target),
                             [&session, plugins, chosen = std::move (onChosen), safe = juce::Component::SafePointer<juce::Component> (&target)] (int result)
@@ -76,22 +78,36 @@ namespace PluginMenu
 
     void scan (Session& session)
     {
-        session.setStatus ("Scanning plugins: this can take a few minutes, and the app won't respond meanwhile...");
+        auto* host = session.getCore().getPluginHost();
 
-        // After the status bar has painted
-        juce::Timer::callAfterDelay (200, [&session]
+        if (host == nullptr)
+            return;
+
+        // The callbacks run from the message loop, which has stopped when the app deletes the session
+        const auto result = host->startScan ([&session] (const juce::String& plugin, float progress)
         {
-            juce::MouseCursor::showWaitCursor();
-            const auto result = session.getCore().scanForPlugins();
-            juce::MouseCursor::hideWaitCursor();
+            session.setStatus ("Scanning plugins (" + juce::String (juce::roundToInt (progress * 100.0f)) + "%): " + plugin);
+        },
+        [&session, host] (const juce::Result& scanResult, const juce::StringArray& crashed)
+        {
+            if (scanResult.failed())
+            {
+                session.setStatus ("Plugin scan failed: " + scanResult.getErrorMessage(), true);
+                return;
+            }
 
-            auto* host = session.getCore().getPluginHost();
-            const auto count = host != nullptr ? host->getKnownPlugins().size() : 0;
+            auto summary = juce::String (host->getKnownPlugins().size()) + " plugin(s) found";
 
-            if (result.wasOk())
-                session.setStatus ("Plugin scan done: " + juce::String (count) + " plugin(s) found");
-            else
-                session.setStatus ("Plugin scan failed: " + juce::String (result.m_message), true);
+            if (! crashed.isEmpty())
+                summary << ", " << crashed.size() << " crashed and skipped: "
+                        << crashed.joinIntoString (", ", 0, 3) << (crashed.size() > 3 ? "..." : "");
+
+            session.setStatus ("Plugin scan done: " + summary, ! crashed.isEmpty());
         });
+
+        if (result.failed())
+            session.setStatus ("Plugin scan failed: " + result.getErrorMessage(), true);
+        else
+            session.setStatus ("Scanning plugins (each one is loaded in a separate process)...");
     }
 }

@@ -5,6 +5,7 @@
 #include "StartupSplash.h"
 
 #include <MBoxCoreAudio.h>
+#include <Plugins/MBoxPluginScanner.h>
 
 //==============================================================================
 OneBoxBandApplication::OneBoxBandApplication()  = default;
@@ -13,9 +14,20 @@ OneBoxBandApplication::~OneBoxBandApplication() = default;
 const juce::String OneBoxBandApplication::getApplicationName()    { return JUCE_APPLICATION_NAME_STRING; }
 const juce::String OneBoxBandApplication::getApplicationVersion() { return JUCE_APPLICATION_VERSION_STRING; }
 
+// A scanner worker runs next to the app that started it
+bool OneBoxBandApplication::moreThanOneInstanceAllowed()
+{
+    return MBoxPluginScannerWorker::isWorkerCommandLine (getCommandLineParameters());
+}
+
 //==============================================================================
 void OneBoxBandApplication::initialise (const juce::String& commandLine)
 {
+    m_scannerWorker = MBoxPluginScannerWorker::startIfWorker (commandLine);
+
+    if (m_scannerWorker != nullptr)
+        return;
+
     const auto arguments = juce::StringArray::fromTokens (commandLine, true);
 
     if (const auto index = arguments.indexOf ("--snapshot"); index >= 0 && index + 1 < arguments.size())
@@ -149,6 +161,7 @@ void OneBoxBandApplication::shutdown()
         m_core.reset();
     }
 
+    m_scannerWorker.reset();
     juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
 }
 

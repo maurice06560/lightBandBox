@@ -1,5 +1,59 @@
 #include "MBoxPluginHost.h"
 
+#include "MBoxPluginScanner.h"
+
+//==============================================================================
+// Runs one scan, then posts its result to the message thread
+//==============================================================================
+class MBoxPluginHost::ScanThread final : public juce::Thread
+{
+public:
+    ScanThread (MBoxPluginHost& host, ScanProgress onProgress, ScanFinished onFinished)
+        : juce::Thread ("MBox plugin scan"),
+          m_host (host),
+          m_onProgress (std::move (onProgress)),
+          m_onFinished (std::move (onFinished))
+    {
+    }
+
+    void run() override
+    {
+        const juce::WeakReference<MBoxPluginHost> host (&m_host);
+
+        juce::StringArray crashed;
+        const auto result = m_host.scan ([this, host] (const juce::String& pluginName, float progress)
+        {
+            juce::MessageManager::callAsync ([host, onProgress = m_onProgress, pluginName, progress]
+            {
+                if (host != nullptr && onProgress != nullptr)
+                    onProgress (pluginName, progress);
+            });
+        }, crashed);
+
+        if (threadShouldExit())
+            return;
+
+        juce::MessageManager::callAsync ([host, onFinished = m_onFinished, result, crashed]
+        {
+            if (host == nullptr)
+                return;
+
+            host->m_scanThread->waitForThreadToExit (-1);  // run() has nothing left to do
+            host->m_scanThread.reset();
+
+            if (onFinished != nullptr)
+                onFinished (result, crashed);
+        });
+    }
+
+private:
+    MBoxPluginHost& m_host;
+    ScanProgress m_onProgress;
+    ScanFinished m_onFinished;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ScanThread)
+};
+
 //==============================================================================
 MBoxPluginHost::MBoxPluginHost (const juce::File& pluginListFile)
     : m_pluginListFile (pluginListFile)
@@ -7,6 +61,17 @@ MBoxPluginHost::MBoxPluginHost (const juce::File& pluginListFile)
     // The formats with editors (not the headless ones), so the UI app can show plugin windows.
     // The rack app never opens one.
     juce::addDefaultFormatsToManager (m_formats);
+
+    auto scanner = std::make_unique<MBoxOutOfProcessScanner>();
+    m_scanner = scanner.get();
+    m_knownPlugins.setCustomScanner (std::move (scanner));
+}
+
+MBoxPluginHost::~MBoxPluginHost()
+{
+    // The scanner gives up within 50 ms of being asked, even while a plugin loads in the worker
+    if (m_scanThread != nullptr)
+        m_scanThread->stopThread (10000);
 }
 
 juce::Result MBoxPluginHost::loadPluginList()
@@ -25,18 +90,74 @@ juce::Result MBoxPluginHost::loadPluginList()
     return juce::Result::fail ("Can't read " + m_pluginListFile.getFullPathName());
 }
 
+//==============================================================================
+// Scanning
+//==============================================================================
 juce::Result MBoxPluginHost::scanForPlugins()
+{
+    if (isScanning())
+        return juce::Result::fail ("A plugin scan is already running");
+
+    juce::StringArray crashed;
+    return scan ([] (const juce::String&, float) {}, crashed);
+}
+
+juce::Result MBoxPluginHost::startScan (ScanProgress onProgress, ScanFinished onFinished)
 {
     JUCE_ASSERT_MESSAGE_THREAD
 
-    for (auto* format : m_formats.getFormats())
+    if (isScanning())
+        return juce::Result::fail ("A plugin scan is already running");
+
+    m_scanThread = std::make_unique<ScanThread> (*this, std::move (onProgress), std::move (onFinished));
+    m_scanThread->startThread();
+    return juce::Result::ok();
+}
+
+bool MBoxPluginHost::isScanning() const
+{
+    return m_scanThread != nullptr;
+}
+
+juce::Result MBoxPluginHost::scan (const ScanProgress& onProgress, juce::StringArray& crashedPlugins)
+{
+    if (! MBoxPluginScannerWorker::isSupported())
+        return juce::Result::fail ("This app can't scan plugins (it doesn't run the scanner process)");
+
+    // A rescan gives the plugins that crashed last time another chance (they may have been updated)
+    m_knownPlugins.clearBlacklistedFiles();
+
+    const auto formats = m_formats.getFormats();
+    const auto deadMansPedal = m_pluginListFile.getSiblingFile ("plugins-dead-mans-pedal.txt");
+
+    for (int i = 0; i < formats.size(); ++i)
     {
-        juce::PluginDirectoryScanner scanner (m_knownPlugins, *format, format->getDefaultLocationsToSearch(),
-                                              true, m_pluginListFile.getSiblingFile ("plugins-dead-mans-pedal.txt"));
+        auto& format = *formats[i];
+        juce::PluginDirectoryScanner scanner (m_knownPlugins, format, format.getDefaultLocationsToSearch(), true, deadMansPedal);
         juce::String pluginName;
 
-        while (scanner.scanNextFile (true, pluginName))
-            juce::Logger::writeToLog ("MBoxPluginHost: scanned " + pluginName);
+        for (bool more = true; more;)
+        {
+            onProgress (scanner.getNextPluginFileThatWillBeScanned(), ((float) i + scanner.getProgress()) / (float) formats.size());
+            more = scanner.scanNextFile (true, pluginName);
+
+            if (pluginName.isNotEmpty())
+                juce::Logger::writeToLog ("MBoxPluginHost: scanned " + pluginName);
+
+            pluginName.clear();
+
+            if (m_scanner->failedToStartWorker())
+                return juce::Result::fail ("Can't start the plugin scanner process");
+
+            if (juce::Thread::currentThreadShouldExit())
+                return juce::Result::fail ("The plugin scan was cancelled");
+        }
+    }
+
+    for (const auto& file : m_knownPlugins.getBlacklistedFiles())
+    {
+        juce::Logger::writeToLog ("MBoxPluginHost: crashed while scanning " + file);
+        crashedPlugins.add (file);
     }
 
     if (auto xml = m_knownPlugins.createXml(); xml == nullptr || ! xml->writeTo (m_pluginListFile))

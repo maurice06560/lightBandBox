@@ -99,6 +99,8 @@ UI app already runs it.
 
 - The plugin list: the UI scans and saves it, and the rack reads it. VST3 on every OS, AU on
   macOS only. Plugins are identified by format, name, manufacturer and ID, never by path.
+  The scan loads each plugin in a worker process (the UI app started again), since some
+  plugins crash the process that loaded them; a plugin that crashes there is blacklisted.
 - Bank-slot chains, mono in and mono out, one instance per (physical input, slot) pair the
   playlist uses. Effect inserts per track and bus for each song. Stereo master chains per bus.
 - Every chain is created, prepared and warmed up (a few seconds of silence processed off the
@@ -185,7 +187,7 @@ was also run against the real default CoreAudio device (44100 Hz, 32-sample buff
 | 2 Model and storage | Done | |
 | 3 Engine core | Done | Device API, null device, renderer, clicks. |
 | 4 Playback | Done | |
-| 5 Plugins | Done, partly verified | Tested with Apple's AUDelay and with empty chains. Not yet tried: VST3s, Neural DSP plugins, real latency values, the plugin scanner. |
+| 5 Plugins | Done, partly verified | Tested with Apple's AUDelay and with empty chains. The plugin scanner (out of process) scanned 131 real AUs and VST3s, Neural DSP's included. Not yet tried: hosting VST3s and Neural DSP plugins, real latency values. |
 | 6 Mixer controls | Done | |
 | 7 TCP server | Done | Tested through a real socket on localhost. |
 | 8 Hardening | Not started | Needs the rack hardware. |
