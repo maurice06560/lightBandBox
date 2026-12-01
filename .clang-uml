@@ -1,0 +1,27 @@
+# clang-uml configuration: class diagrams of the MBox library (JUCE excluded).
+# Needs build/compile_commands.json: configure with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON.
+# Run: clang-uml -g mermaid
+compilation_database_dir: build
+output_directory: Docs/diagrams
+# The compile commands use Apple's clang: take its system include paths
+query_driver: .
+diagrams:
+  mbox_classes:
+    type: class
+    title: MBox core classes
+    glob:
+      - Sources/**/*.cpp
+    include:
+      paths:
+        - Sources
+    exclude:
+      # Implementation details defined in .cpp files
+      paths:
+        - Sources/**/*.cpp
+      # Standard and JUCE types, including their instantiations used in members
+      namespaces:
+        - std
+        - juce
+      access:
+        - private
+    generate_method_arguments: none

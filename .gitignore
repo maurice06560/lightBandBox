@@ -67,3 +67,4 @@ desktop.ini
 .env
 .env.*
 *.local
+*.zip
