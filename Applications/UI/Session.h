@@ -6,6 +6,8 @@
 
 #include <juce_events/juce_events.h>
 
+#include <array>
+#include <optional>
 #include <span>
 
 //==============================================================================
@@ -203,6 +205,18 @@ public:
     void copyPlaylist (const juce::String& name);
     bool canPastePlaylist() const;
     juce::Result pastePlaylist();
+
+    // Copy / paste a song's mix. Copy takes, for every bus, each track's volume, balance and
+    // inserts (with their plugin states) by track name, and the bus's master volume, balance
+    // and master chain. Mute, solo and the metronome aren't copied. The copy stays until the
+    // next one, so it can be pasted on several songs. Paste applies it to the chosen buses
+    // (1-based flags) of a song: to each of its tracks whose name matches a copied track (the
+    // first one of that name), and to those buses' masters, which are rack-wide (every song
+    // shares them). Refused during playback.
+    juce::Result copyMix (const juce::String& playlist, const juce::String& song);
+    bool canPasteMix() const;
+    juce::Result pasteMix (const juce::String& playlist, const juce::String& song, const std::array<bool, numberOfMixBus>& buses);
+
     juce::Result createSong (const juce::String& playlist, const juce::String& name);
     juce::Result renameSong (const juce::String& playlist, const juce::String& oldName, const juce::String& newName);
     juce::Result deleteSong (const juce::String& playlist, const juce::String& name);
@@ -264,6 +278,23 @@ private:
     // events about another song (the previous playlist moving on) don't move the selection.
     juce::String m_pendingPlaylist, m_pendingSong;
     juce::String m_copiedPlaylist;  // what pastePlaylist() copies
+
+    // What pasteMix() applies: one strip's volume, balance and chain
+    struct CopiedStrip
+    {
+        double m_volume { 0.0 };
+        double m_balance { 0.0 };
+        std::vector<MBoxEffect> m_inserts;
+    };
+
+    struct CopiedBusMix
+    {
+        std::vector<std::pair<juce::String, CopiedStrip>> m_tracks;  // by track name, in track order
+        CopiedStrip m_master;
+    };
+
+    std::optional<std::array<CopiedBusMix, numberOfMixBus>> m_copiedMix;
+    juce::String m_copiedMixSong;  // for messages
 
     MBoxTransportInfo m_transport;
 

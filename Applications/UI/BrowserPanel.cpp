@@ -359,6 +359,27 @@ void BrowserPanel::deleteRow (const Row& row)
                     });
 }
 
+void BrowserPanel::pasteMix (const Row& row)
+{
+    juce::StringArray busNames;
+
+    for (const auto& bus : m_session.getRig().m_mixBuses)
+        busNames.add (bus.getName());
+
+    UIHelpers::askForChoices ("Paste mix", "Paste the copied mix on \"" + row.song + "\" in these mix buses:\n"
+                                           "(track faders, balances and inserts, and the bus master, which every song shares)",
+                              busNames, "Paste",
+                              [this, row] (std::vector<bool> flags)
+                              {
+                                  std::array<bool, numberOfMixBus> buses {};
+
+                                  for (size_t i = 0; i < buses.size() && i < flags.size(); ++i)
+                                      buses[i] = flags[i];
+
+                                  m_session.pasteMix (row.playlist, row.song, buses);
+                              });
+}
+
 void BrowserPanel::showMenu (const Row& row)
 {
     juce::PopupMenu menu;
@@ -381,6 +402,13 @@ void BrowserPanel::showMenu (const Row& row)
     paste.setEnabled (m_session.canPastePlaylist()).setAction ([this] { m_session.pastePlaylist(); });
     menu.addItem (std::move (paste));
     menu.addSeparator();
+
+    if (! isPlaylist)
+    {
+        menu.addItem ("Copy mix", [this, row] { m_session.copyMix (row.playlist, row.song); });
+        menu.addItem ("Paste mix", m_session.canPasteMix(), false, [this, row] { pasteMix (row); });
+        menu.addSeparator();
+    }
 
     menu.addItem ("Rename...", unlocked, false, [this, row] { renameRow (row); });
     menu.addItem ("Delete...", unlocked, false, [this, row] { deleteRow (row); });

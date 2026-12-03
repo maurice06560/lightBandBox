@@ -361,6 +361,42 @@ namespace UIHelpers
         }), true);
     }
 
+    /** Asks for a set of choices with checkboxes (all unchecked); onDone receives one flag per
+        choice, only when confirmed.
+    */
+    inline void askForChoices (const juce::String& title, const juce::String& message, const juce::StringArray& choices,
+                               const juce::String& confirmText, std::function<void (std::vector<bool>)> onDone)
+    {
+        auto* window = new juce::AlertWindow (title, message, juce::MessageBoxIconType::NoIcon);
+
+        // The checkboxes outlive the window's use of them: a deleted component leaves its parent
+        auto boxes = std::make_shared<std::vector<std::unique_ptr<juce::ToggleButton>>>();
+
+        for (const auto& choice : choices)
+        {
+            auto box = std::make_unique<juce::ToggleButton> (choice);
+            box->setSize (260, 26);
+            window->addCustomComponent (box.get());
+            boxes->push_back (std::move (box));
+        }
+
+        window->addButton (confirmText, 1, juce::KeyPress (juce::KeyPress::returnKey));
+        window->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+        window->enterModalState (true, juce::ModalCallbackFunction::create ([boxes, callback = std::move (onDone)] (int result)
+        {
+            if (result != 1)
+                return;
+
+            std::vector<bool> flags;
+
+            for (const auto& box : *boxes)
+                flags.push_back (box->getToggleState());
+
+            callback (std::move (flags));
+        }), true);
+    }
+
     /** Asks a question with up to three buttons; onDone receives the 0-based index of the button pressed. */
     inline void ask (const juce::String& title, const juce::String& message, const juce::StringArray& buttons,
                      std::function<void (int)> onDone)

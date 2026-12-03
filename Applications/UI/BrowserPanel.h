@@ -36,6 +36,8 @@ private:
     void renameRow (const Row& row);
     void deleteRow (const Row& row);
     void showMenu (const Row& row);
+    // Asks which mix buses to paste the copied mix in, then pastes it on the row's song
+    void pasteMix (const Row& row);
 
     Session& m_session;
     std::vector<Row> m_rows;

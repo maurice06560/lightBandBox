@@ -668,6 +668,112 @@ juce::Result Session::pastePlaylist()
     return result;
 }
 
+//==============================================================================
+juce::Result Session::copyMix (const juce::String& playlist, const juce::String& song)
+{
+    const auto* source = m_core.getSongInstance (str (playlist), str (song));
+
+    if (source == nullptr)
+        return fail ("No song " + song + " in playlist " + playlist);
+
+    // Plugin settings changed in an editor are only copied into the model at the next save:
+    // save now, so the copied inserts carry their current settings.
+    m_core.save();
+
+    const auto& rig = getRig();
+    std::array<CopiedBusMix, numberOfMixBus> copied;
+
+    for (int bus = 1; bus <= numberOfMixBus; ++bus)
+    {
+        auto& busMix = copied[(size_t) bus - 1];
+
+        for (const auto& track : source->getTracks())
+            if (const auto* mix = source->getTrackMix (bus, track->getId()))
+                busMix.m_tracks.push_back ({ track->getName(), { mix->m_volume, mix->m_balance, mix->m_inserts } });
+
+        const auto& mixBus = rig.m_mixBuses[(size_t) bus - 1];
+        busMix.m_master = { mixBus.getMasterVolume(), mixBus.getMasterBalance(), mixBus.getMasterEffectChain() };
+    }
+
+    m_copiedMix = std::move (copied);
+    m_copiedMixSong = song;
+    setStatus ("Mix of " + song + " copied: paste it on other songs");
+    changed();
+    return juce::Result::ok();
+}
+
+bool Session::canPasteMix() const
+{
+    return m_copiedMix.has_value() && ! isEditLocked();
+}
+
+juce::Result Session::pasteMix (const juce::String& playlist, const juce::String& song, const std::array<bool, numberOfMixBus>& buses)
+{
+    if (! m_copiedMix.has_value())
+        return fail ("Copy a mix first");
+
+    if (std::none_of (buses.begin(), buses.end(), [] (bool b) { return b; }))
+        return fail ("No mix bus chosen: nothing pasted");
+
+    if (! canEdit())
+        return juce::Result::fail ("Playback is active");
+
+    auto* target = m_core.getSongInstance (str (playlist), str (song));
+
+    if (target == nullptr)
+        return fail ("No song " + song + " in playlist " + playlist);
+
+    // Captures the running plugins' edited settings into the model first: otherwise the next
+    // save would write them over the pasted inserts.
+    m_core.save();
+
+    auto& rig = getRig();
+    int matched = 0;
+
+    for (int bus = 1; bus <= numberOfMixBus; ++bus)
+    {
+        if (! buses[(size_t) bus - 1])
+            continue;
+
+        const auto& copied = (*m_copiedMix)[(size_t) bus - 1];
+
+        for (const auto& track : target->getTracks())
+        {
+            const auto source = std::find_if (copied.m_tracks.begin(), copied.m_tracks.end(),
+                                              [&] (const auto& entry) { return entry.first == track->getName(); });
+            auto* mix = target->getTrackMix (bus, track->getId());
+
+            if (source == copied.m_tracks.end() || mix == nullptr)
+                continue;
+
+            mix->m_volume = source->second.m_volume;
+            mix->m_balance = source->second.m_balance;
+            mix->m_inserts = source->second.m_inserts;
+            ++matched;
+        }
+
+        auto& mixBus = rig.m_mixBuses[(size_t) bus - 1];
+        mixBus.setMasterVolume (copied.m_master.m_volume);
+        mixBus.setMasterBalance (copied.m_master.m_balance);
+        mixBus.getMasterEffectChain() = copied.m_master.m_inserts;
+    }
+
+    // The masters are in the rig: rigChanged() saves and rebuilds the whole loaded playlist,
+    // which picks up this song's new track mixes too (songChanged would only rebuild it twice)
+    const auto result = toResult (m_core.rigChanged());
+
+    juce::StringArray busNames;
+
+    for (int bus = 1; bus <= numberOfMixBus; ++bus)
+        if (buses[(size_t) bus - 1])
+            busNames.add (rig.m_mixBuses[(size_t) bus - 1].getName());
+
+    reportQuietly (result, "Mix of " + m_copiedMixSong + " pasted on " + song + " (" + busNames.joinIntoString (", ") + "): "
+                               + juce::String (matched) + " track strip(s) and the master");
+    changed();
+    return result;
+}
+
 juce::Result Session::createSong (const juce::String& playlist, const juce::String& name)
 {
     const auto result = toResult (m_core.addSong (str (playlist), str (name)));
