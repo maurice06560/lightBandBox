@@ -56,13 +56,17 @@ namespace MBoxComAPI
         constexpr const char* stop = "stop";
         // params: position ("bar.beat.division.tick"). Plays the selected song from there
         constexpr const char* playFrom = "playFrom";
-        // params: bus. result: tracks: [{trackId, name, type, volume, balance, mute, solo}]
+        // params: bus. result: tracks: [{trackId, name, type, volume, balance, mute, solo}],
+        // physical tracks also with monitor (bool)
         constexpr const char* getMix = "getMix";
         // params: bus, track, and volume (dB) / balance (-1..1) / mute (bool) / solo (bool)
         constexpr const char* setTrackVolume = "setTrackVolume";
         constexpr const char* setTrackBalance = "setTrackBalance";
         constexpr const char* setTrackMute = "setTrackMute";
         constexpr const char* setTrackSolo = "setTrackSolo";
+        // params: track, on (bool). Input monitoring of a physical track of the selected song
+        // (every bus): its input is also heard while stopped or paused
+        constexpr const char* setTrackMonitor = "setTrackMonitor";
         // params: bus, and volume (dB) / balance (-1..1)
         constexpr const char* setBusVolume = "setBusVolume";
         constexpr const char* setBusBalance = "setBusBalance";
@@ -105,7 +109,8 @@ namespace MBoxComAPI
         constexpr const char* playlistLoaded = "playlistLoaded";
         // playlist, song
         constexpr const char* songChanged = "songChanged";
-        // bus, and the changed track or bus values
+        // bus, and the changed track or bus values; or track and monitor (no bus) after
+        // setTrackMonitor
         constexpr const char* mixChanged = "mixChanged";
         // the device's type, input, output, bufferSize, sampleRate
         constexpr const char* deviceChanged = "deviceChanged";

@@ -864,7 +864,7 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
     content.removeFromLeft (10.0f);
 
     // Name, type and source
-    auto nameArea = content.removeFromTop (content.getHeight() * 0.5f).withTrimmedRight (56.0f);
+    auto nameArea = content.removeFromTop (content.getHeight() * 0.5f).withTrimmedRight (type == TrackType::Physical ? 82.0f : 56.0f);
     // Volume and mute / solo in the bus the mixer shows
     auto* song = m_session.getSelectedSong();
     const auto* trackMix = m_session.getTrackMix (track.getId());
@@ -899,6 +899,10 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
 
     paintHeaderButton (g, headerButtonBounds (area, HeaderButton::mute), "M", trackMix->m_mute, palette.accent);
     paintHeaderButton (g, headerButtonBounds (area, HeaderButton::solo), "S", trackMix->m_solo, palette.solo);
+
+    // Like a DAW's input monitoring button: the input is heard while stopped too
+    if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (&track))
+        paintHeaderButton (g, headerButtonBounds (area, HeaderButton::monitor), "I", physical->isMonitored(), palette.accentWarm);
 }
 
 juce::Rectangle<float> ArrangementView::headerButtonBounds (juce::Rectangle<int> row, HeaderButton button) const
@@ -909,10 +913,14 @@ juce::Rectangle<float> ArrangementView::headerButtonBounds (juce::Rectangle<int>
     return buttons.withX (buttons.getRight() - size - index * (size + gap)).withWidth (size);
 }
 
-std::optional<ArrangementView::HeaderButton> ArrangementView::headerButtonAt (juce::Rectangle<int> row, juce::Point<float> position) const
+std::optional<ArrangementView::HeaderButton> ArrangementView::headerButtonAt (juce::Rectangle<int> row, const MBoxTrack& track,
+                                                                                juce::Point<float> position) const
 {
-    for (auto button : { HeaderButton::solo, HeaderButton::mute })
+    for (auto button : { HeaderButton::solo, HeaderButton::mute, HeaderButton::monitor })
     {
+        if (button == HeaderButton::monitor && track.getType() != TrackType::Physical)
+            continue;
+
         if (headerButtonBounds (row, button).contains (position))
             return button;
     }
@@ -1576,17 +1584,21 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
         case Zone::TrackHeader:
         {
             const auto row = trackRowBounds (hit.trackIndex);
-            const auto trackId = song->getTracks()[(size_t) hit.trackIndex]->getId();
+            const auto& track = *song->getTracks()[(size_t) hit.trackIndex];
+            const auto trackId = track.getId();
 
-            // Mute / solo (in the selected bus) work any time, like the mixer's
+            // Mute / solo (in the selected bus) and input monitoring work any time, like the mixer's
             const auto* trackMix = m_session.getTrackMix (trackId);
-            const auto hasMix = UIHelpers::hasMix (song->getTracks()[(size_t) hit.trackIndex]->getType());
-            const auto button = hasMix ? headerButtonAt (row, e.position) : std::nullopt;
+            const auto hasMix = UIHelpers::hasMix (track.getType());
+            const auto button = hasMix && trackMix != nullptr ? headerButtonAt (row, track, e.position) : std::nullopt;
+            const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (&track);
 
-            if (button == HeaderButton::mute && trackMix != nullptr)
+            if (button == HeaderButton::mute)
                 m_session.setTrackMute (trackId, ! trackMix->m_mute);
-            else if (button == HeaderButton::solo && trackMix != nullptr)
+            else if (button == HeaderButton::solo)
                 m_session.setTrackSolo (trackId, ! trackMix->m_solo);
+            else if (button == HeaderButton::monitor && physical != nullptr)
+                m_session.setTrackMonitor (trackId, ! physical->isMonitored());
             else
                 m_session.selectTrack (trackId);
 
@@ -1782,8 +1794,8 @@ void ArrangementView::mouseDoubleClick (const juce::MouseEvent& e)
             const auto row = trackRowBounds (hit.trackIndex);
             const auto& track = *song->getTracks()[(size_t) hit.trackIndex];
 
-            // A quick double click on M or S just toggles twice; it doesn't rename
-            if (UIHelpers::hasMix (track.getType()) && headerButtonAt (row, e.position).has_value())
+            // A quick double click on M, S or I just toggles twice; it doesn't rename
+            if (UIHelpers::hasMix (track.getType()) && headerButtonAt (row, track, e.position).has_value())
                 break;
 
             const auto trackId = track.getId();

@@ -55,6 +55,7 @@ void MBoxRenderer::prepare (double sampleRate)
     m_trackBuffer.setSize (2, maxChunkSize);
     m_insertBuffer.setSize (2, maxChunkSize);
     m_clickBuffer.setSize (1, maxChunkSize);
+    m_gainBuffer.setSize (2, maxChunkSize);
     m_clickSounds = std::make_unique<MBoxClickSounds> (sampleRate);
 }
 
@@ -283,10 +284,14 @@ std::int64_t MBoxRenderer::getSongEndFrame (const MBoxSongPlayer& song) const no
 
 // After the playhead jumped, the compensation delays hold audio from elsewhere (the song's
 // last stop, or its previous play); they would sound before the new audio comes through.
+// A monitored input kept running, so its delays are current: clearing them would cut it.
 void MBoxRenderer::clearDelays (const MBoxSongPlayer& song, bool tracks, bool liveInputs) noexcept
 {
     for (const auto& track : song.m_tracks)
     {
+        if (track.m_monitor != nullptr && track.m_monitor->m_currentGain > 0.0f)
+            continue;
+
         if (tracks)
             for (const auto& inserts : track.m_inserts)
                 inserts->clearDelay();
@@ -413,10 +418,17 @@ void MBoxRenderer::processChunk (const float* const* inputs, int numInputs, floa
 {
     while (numFrames > 0)
     {
-        if (m_state != TransportState::Playing || m_active == nullptr || m_active->m_songs.empty())
+        if (m_active == nullptr || m_active->m_songs.empty())
             return;
 
         auto& song = *m_active->m_songs[(size_t) m_songIndex];
+
+        // Stopped or paused: the position holds, and only the monitored inputs sound
+        if (m_state != TransportState::Playing)
+        {
+            renderSegment (song, inputs, numInputs, outputs, numOutputs, offset, numFrames);
+            return;
+        }
 
         const auto endFrame = getSongEndFrame (song);
 
@@ -432,7 +444,6 @@ void MBoxRenderer::processChunk (const float* const* inputs, int numInputs, floa
             segment = (int) juce::jmin ((std::int64_t) numFrames, endFrame - m_position);
 
         renderSegment (song, inputs, numInputs, outputs, numOutputs, offset, segment);
-        applyTransportGain (outputs, numOutputs, offset, segment);
         m_position += segment;
         offset += segment;
         numFrames -= segment;
@@ -447,6 +458,11 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
 {
     m_busBuffers.clear (0, numFrames);
 
+    // Not playing, only the monitored inputs are processed (the transport gain is 0 then)
+    const bool playing = m_state == TransportState::Playing;
+    auto* transportGain = m_gainBuffer.getWritePointer (0);
+    fillTransportGain (transportGain, numFrames);
+
     std::array<bool, numberOfMixBus> soloActive {};
 
     for (const auto& track : song.m_tracks)
@@ -456,7 +472,7 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
     // MIDI goes out as it is heard, like the clicks
     const auto heard = m_position - m_active->m_totalLatency;
 
-    if (m_midiChasePending)
+    if (playing && m_midiChasePending)
     {
         m_midiChasePending = false;
         chaseMidi (song, heard);
@@ -465,11 +481,25 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
     for (auto& track : song.m_tracks)
     {
         // No audio: MIDI is queued, DMX is evaluated by updateDmx()
-        if (track.m_type == TrackType::Midi)
+        if (playing && track.m_type == TrackType::Midi)
             queueMidiEvents (track, heard, numFrames);
 
         if (track.m_type == TrackType::Midi || track.m_type == TrackType::Dmx)
             continue;
+
+        if (! playing && (track.m_monitor == nullptr || ! track.m_monitor->isRunning()))
+            continue;
+
+        // The transport fade, applied after the inserts. A monitored input ignores it: it
+        // sounds whether playing or not, so its gain is the larger of the two.
+        const float* gain = transportGain;
+
+        if (track.m_monitor != nullptr)
+        {
+            auto* trackGain = m_gainBuffer.getWritePointer (1);
+            fillMonitorGain (*track.m_monitor, transportGain, trackGain, numFrames);
+            gain = trackGain;
+        }
 
         m_trackBuffer.clear (0, numFrames);
         auto* mono = m_trackBuffer.getWritePointer (0);
@@ -488,7 +518,7 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
                     track.m_liveInput->process (mono, numFrames, track.getSlotAt (m_position));
 
                 if (juce::isPositiveAndBelow (track.m_diOutput, numOutputs) && outputs[track.m_diOutput] != nullptr)
-                    juce::FloatVectorOperations::add (outputs[track.m_diOutput] + offset, mono, numFrames);
+                    juce::FloatVectorOperations::addWithMultiply (outputs[track.m_diOutput] + offset, mono, gain, numFrames);
                 break;
 
             case TrackType::Info:
@@ -502,13 +532,13 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         }
 
         for (int bus = 0; bus < numberOfMixBus; ++bus)
-            mixIntoBus (track, bus, soloActive[(size_t) bus], numFrames);
+            mixIntoBus (track, bus, soloActive[(size_t) bus], gain, numFrames);
     }
 
     // Metronome, delayed by the playlist latency like every other path
     m_clickBuffer.clear (0, numFrames);
     auto* click = m_clickBuffer.getWritePointer (0);
-    const auto metronomeState = song.m_metronomeState.load (std::memory_order_relaxed);
+    const auto metronomeState = playing ? song.m_metronomeState.load (std::memory_order_relaxed) : MetronomeState::Off;
 
     if (metronomeState != MetronomeState::Off)
         MBoxClickSounds::render (song.m_countInClicks, m_clickSounds->getMetronome (false), m_clickSounds->getMetronome (true),
@@ -518,6 +548,11 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         MBoxClickSounds::render (song.m_metronomeClicks, m_clickSounds->getMetronome (false), m_clickSounds->getMetronome (true),
                                  m_position - m_active->m_totalLatency, numFrames, click);
 
+    if (metronomeState != MetronomeState::Off)
+        juce::FloatVectorOperations::multiply (click, transportGain, numFrames);
+
+    // The master chains run while stopped too: for the monitored inputs, and so their tails
+    // ring out after a stop instead of being cut
     const auto maxStep = (float) numFrames / (float) m_fadeFrames;
 
     for (int bus = 0; bus < numberOfMixBus; ++bus)
@@ -610,9 +645,10 @@ void MBoxRenderer::renderClip (const MBoxSongPlayer& song, const MBoxSongPlayer:
     }
 }
 
-// Runs a track through one bus's inserts, then adds it to the bus with its smoothed volume and
-// its pan (mono sources) or balance (stereo sources)
-void MBoxRenderer::mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, int numFrames) noexcept
+// Runs a track through one bus's inserts, then adds it to the bus with its smoothed volume, its
+// pan (mono sources) or balance (stereo sources), and a per-frame gain (the transport fade)
+void MBoxRenderer::mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, const float* gainRamp,
+                               int numFrames) noexcept
 {
     auto& mix = *track.m_mix[(size_t) busIndex];
     auto& inserts = *track.m_inserts[(size_t) busIndex];
@@ -651,7 +687,7 @@ void MBoxRenderer::mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool 
     for (int i = 0; i < numFrames; ++i)
     {
         const auto t = (float) i / (float) numFrames;
-        const auto gain = startGain + (endGain - startGain) * t;
+        const auto gain = (startGain + (endGain - startGain) * t) * gainRamp[i];
         const auto l = sourceLeft[i]  * gain * (startLeft + (endLeft - startLeft) * t);
         const auto r = sourceRight[i] * gain * (startRight + (endRight - startRight) * t);
         busLeft[i]  += l;
@@ -662,25 +698,33 @@ void MBoxRenderer::mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool 
     raisePeak (mix.m_peak, peak);
 }
 
-// The play/pause/stop fade, applied to everything this segment wrote
-void MBoxRenderer::applyTransportGain (float* const* outputs, int numOutputs, int offset, int numFrames) noexcept
+// The play/pause/stop fade, one gain per frame, moving m_gain towards m_targetGain
+void MBoxRenderer::fillTransportGain (float* gains, int numFrames) noexcept
 {
-    if (m_gain == 1.0f && m_targetGain == 1.0f)
+    if (juce::exactlyEqual (m_gain, m_targetGain))
+    {
+        juce::FloatVectorOperations::fill (gains, m_gain, numFrames);
         return;
+    }
 
     const auto step = 1.0f / (float) m_fadeFrames;
-    float gain = m_gain;
+
+    for (int i = 0; i < numFrames; ++i)
+        gains[i] = m_gain = approach (m_gain, m_targetGain, step);
+}
+
+// A physical track's gain: its monitor fade (moved towards on or off), or the transport fade
+// when that's higher
+void MBoxRenderer::fillMonitorGain (MBoxMonitorState& monitor, const float* transportGain, float* gains, int numFrames) noexcept
+{
+    const auto target = monitor.m_on.load (std::memory_order_relaxed) ? 1.0f : 0.0f;
+    const auto step = 1.0f / (float) m_fadeFrames;
 
     for (int i = 0; i < numFrames; ++i)
     {
-        gain = approach (gain, m_targetGain, step);
-
-        for (int ch = 0; ch < numOutputs; ++ch)
-            if (outputs[ch] != nullptr)
-                outputs[ch][offset + i] *= gain;
+        monitor.m_currentGain = approach (monitor.m_currentGain, target, step);
+        gains[i] = juce::jmax (transportGain[i], monitor.m_currentGain);
     }
-
-    m_gain = gain;
 }
 
 //==============================================================================

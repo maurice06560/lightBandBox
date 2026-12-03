@@ -144,6 +144,7 @@ class MBoxPhysicalTrack : public MBoxTrack     // a live mono input
 {
     int m_physicalInput { 0 };                 // 0-based input channel
     int m_DIOutput { -1 };                     // 0-based output channel, -1 for none
+    bool m_monitored { false };                // input monitoring: heard while stopped too
     std::vector<std::pair<Bar, MBoxSlotRef>> m_bankSlots;   // slot automation, sorted
 };
 
@@ -176,6 +177,9 @@ struct MBoxDmxCue                              // one channel of one universe
 - A physical track's input goes through the bank slot active at the playhead: the last entry
   at or before it, or the first entry before any. Then to its DI output (if any), then to the
   mixes.
+- Input monitoring (`m_monitored`, saved as `monitor`, the "I" button of the arrangement): the
+  input is also heard while the transport is stopped or paused, through the slot at the
+  transport position. It's a track setting, not per bus; `setTrackMonitor()` applies it live.
 - An info cue clicks once per beat-unit, as many times as the numerator of its bar's signature,
   the first click accented. Cue clicks outside the locators don't sound.
 - MIDI events are short channel messages only (notes, controllers, programs, pitch bend: no
@@ -334,7 +338,8 @@ struct MBoxSongPlayer
     std::vector<Track> m_tracks;   // per track: the decoded clip or live input and slot changes,
                                    // the info clicks, the MIDI events (frames, port index), the
                                    // DMX cues per channel, and per bus its inserts
-                                   // (MBoxEffectChain) and mix state (atomics)
+                                   // (MBoxEffectChain) and mix state (atomics); physical
+                                   // tracks also a monitor state (MBoxMonitorState, live)
     int m_dmxUniverses;            // the highest universe its DMX tracks drive
 };
 ```
@@ -372,7 +377,10 @@ struct MBoxSongPlayer
   After the last song, playback stops. Between songs, only the count-in clicks sound.
 - The metronome clicks every beat-unit, beat 1 accented; the count-in is 4 beat-units at the
   left locator's tempo and signature. Info clicks sound different from the metronome.
-- Live inputs only sound while playing.
+- Live inputs sound while playing. Monitored ones also sound while stopped or paused, and ignore
+  the transport fade, so play, pause and stop don't interrupt them; switching monitoring fades
+  over 10 ms. The transport fade is applied to each source after its inserts (and to the DI
+  and clicks), and the master chains keep running while stopped, so their tails ring out.
 - MIDI follows the transport (see Tracks). The lights are evaluated at the position while
   playing or paused; when stopped they hold, or black out (`MBoxDmxSettings`).
 - While the tuner is on (`setTunerOn()`, not saved), its device input is captured for pitch

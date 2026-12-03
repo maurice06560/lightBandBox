@@ -82,7 +82,8 @@ private:
 // A live mono input. Its signal goes through the effect chain of a bank slot, then to the
 // optional DI output and to the mixes. m_bankSlots is the slot automation: each entry
 // switches the chain at a position. Before the first entry, the first entry's slot is used.
-// Channel numbers are 0-based; an output of -1 means none.
+// Channel numbers are 0-based; an output of -1 means none. The input sounds while playing;
+// when monitored (like a DAW's input monitoring button) it also sounds while stopped or paused.
 //==============================================================================
 class MBoxPhysicalTrack final : public MBoxTrack
 {
@@ -97,6 +98,12 @@ public:
     void setDIOutput (const int DIOutput);
     int getDIOutput() const;
 
+    // Input monitoring: whether the input is also heard while the transport is stopped or
+    // paused, through the slot at the transport position. Apply it live with
+    // MBoxCoreAudio::setTrackMonitor.
+    void setMonitored (bool monitored) noexcept  { m_monitored = monitored; }
+    bool isMonitored() const noexcept            { return m_monitored; }
+
     // Adds a slot change, replacing any change already at that position. Keeps the list sorted.
     void setBankSlotChange (const Bar& position, const MBoxSlotRef& slot);
     bool removeBankSlotChange (const Bar& position);
@@ -110,6 +117,7 @@ private:
 
     int m_physicalInput { 0 };
     int m_DIOutput { -1 };
+    bool m_monitored { false };
     std::vector<std::pair<Bar, MBoxSlotRef>> m_bankSlots;
 };
 

@@ -1332,6 +1332,32 @@ MBoxResult MBoxCoreAudio::setTrackSolo (int bus, int trackId, bool solo)
     return m_impl->changeTrackMix (bus, trackId, [&] (MBoxTrackMix& mix) { mix.m_solo = solo; });
 }
 
+MBoxResult MBoxCoreAudio::setTrackMonitor (int trackId, bool on)
+{
+    auto* song = m_impl->getSelectedSong();
+
+    if (song == nullptr)
+        return MBoxResult::fail ("No song selected");
+
+    auto* physical = dynamic_cast<MBoxPhysicalTrack*> (song->getTrack (trackId));
+
+    if (physical == nullptr)
+        return MBoxResult::fail ("Track " + std::to_string (trackId) + " is not a physical track");
+
+    physical->setMonitored (on);
+    m_impl->markDirty();
+
+    if (auto* runtimeSong = m_impl->getRuntimeSong (m_impl->m_selectedSong))
+        if (auto* track = runtimeSong->findTrack (trackId); track != nullptr && track->m_monitor != nullptr)
+            track->m_monitor->m_on = on;
+
+    auto data = makeObject();
+    set (data, "track", trackId);
+    set (data, "monitor", on);
+    m_impl->emit (MBoxComAPI::Event::mixChanged, data);
+    return MBoxResult::ok();
+}
+
 MBoxResult MBoxCoreAudio::setBusVolume (int bus, double volumeDb)
 {
     return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setMasterVolume (volumeDb); });
@@ -1403,6 +1429,10 @@ std::string MBoxCoreAudio::getMixJson (int bus) const
             set (entry, "balance", trackMix.m_balance);
             set (entry, "mute", trackMix.m_mute);
             set (entry, "solo", trackMix.m_solo);
+
+            if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (track))
+                set (entry, "monitor", physical->isMonitored());
+
             tracks.add (entry);
         }
     }

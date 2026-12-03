@@ -216,6 +216,9 @@ def build_registry():
                     {"bus": BUS, "track": TRACK, "mute": boolean("true to mute")}, ["bus", "track", "mute"]))
     r.add(rack_tool("setTrackSolo", "Solos or unsolos a track in one bus, for the selected song.",
                     {"bus": BUS, "track": TRACK, "solo": boolean("true to solo")}, ["bus", "track", "solo"]))
+    r.add(rack_tool("setTrackMonitor", "Switches input monitoring of a physical track (every bus), for the selected song: "
+                    "when on, its input is also heard while the transport is stopped or paused.",
+                    {"track": TRACK, "on": boolean("true to monitor")}, ["track", "on"]))
     r.add(rack_tool("setBusVolume", "Sets a bus's master volume.",
                     {"bus": BUS, "volume": VOLUME_DB}, ["bus", "volume"]))
     r.add(rack_tool("setBusBalance", "Sets a bus's master balance.",

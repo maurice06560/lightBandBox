@@ -548,6 +548,17 @@ namespace
             return getBool (params, "solo", flag) ? Outcome::from (core.setTrackSolo (bus, track, flag)) : badParameters ("solo");
         }
 
+        if (method == M::setTrackMonitor)
+        {
+            int track = 0;
+            bool on = false;
+
+            if (! getInt (params, "track", track) || ! getBool (params, "on", on))
+                return badParameters ("track and on");
+
+            return Outcome::from (core.setTrackMonitor (track, on));
+        }
+
         if (method == M::setBusVolume || method == M::setBusBalance || method == M::setMetronomeVolume)
         {
             int bus = 0;

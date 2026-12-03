@@ -177,6 +177,8 @@ public:
     juce::Result setTrackBalance (int trackId, double balance);
     juce::Result setTrackMute (int trackId, bool mute);
     juce::Result setTrackSolo (int trackId, bool solo);
+    // Input monitoring of a physical track (every bus): heard while stopped or paused too
+    juce::Result setTrackMonitor (int trackId, bool on);
     juce::Result setMasterVolume (double volumeDb);
     juce::Result setMasterBalance (double balance);
     juce::Result setMetronomeVolume (double volumeDb);

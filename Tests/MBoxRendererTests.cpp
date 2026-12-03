@@ -435,6 +435,61 @@ public:
             expectEquals (output.getSample (6, 1000), 0.5f);                          // DI
         }
 
+        beginTest ("Input monitoring: heard while stopped and paused, unbroken by play and stop, switched live");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto& song = *playlist.getSongInstance ("Song");
+            auto physical = std::make_unique<MBoxPhysicalTrack> (0, "Guitar");
+            physical->setPhysicalInput (1);
+            physical->setDIOutput (6);
+            physical->setMonitored (true);
+            song.addTrack (std::move (physical));
+
+            MBoxRenderer renderer;
+            load (renderer, playlist);
+            const auto centre = 0.5f * 0.70710678f;
+
+            // Stopped: it fades in over 10 ms, then sounds on the bus and the DI
+            auto output = MBoxTest::render (renderer, 1024, 8, 0.5f);
+            expectWithinAbsoluteError (output.getSample (0, 1000), centre, 1.0e-5f);
+            expectWithinAbsoluteError (output.getSample (6, 1000), 0.5f, 1.0e-5f);
+
+            // No dip through play, pause, play and stop: the transport fade doesn't apply
+            auto expectSteady = [&] (const juce::String& what)
+            {
+                const auto steady = MBoxTest::render (renderer, 2048, 8, 0.5f);
+                const auto range = steady.findMinMax (0, 0, steady.getNumSamples());
+                expectWithinAbsoluteError (range.getStart(), centre, 1.0e-5f, what);
+                expectWithinAbsoluteError (range.getEnd(), centre, 1.0e-5f, what);
+            };
+
+            renderer.play();   expectSteady ("play");
+            renderer.pause();  expectSteady ("pause");
+            renderer.play();   expectSteady ("resume");
+            renderer.stop();   expectSteady ("stop");
+
+            // Switched off live: it fades out, and the stopped transport is silent again
+            auto& monitor = *renderer.getPublishedPlayer()->m_songs[0]->m_tracks[0].m_monitor;
+            monitor.m_on = false;
+            output = MBoxTest::render (renderer, 1024, 8, 0.5f);
+            expectGreaterThan (output.getSample (0, 0), 0.0f);
+            expectEquals (peak (output, 600, 424), 0.0f);
+            expectEquals (output.getMagnitude (6, 600, 424), 0.0f);
+
+            // Off, it still sounds while playing, faded with the transport
+            renderer.play();
+            output = MBoxTest::render (renderer, 1024, 8, 0.5f);
+            expectWithinAbsoluteError (output.getSample (0, 1000), centre, 1.0e-5f);
+
+            // The tuner takes the input from monitoring too
+            renderer.stop();
+            monitor.m_on = true;
+            renderer.setTunerInput (1);
+            MBoxTest::render (renderer, 1024, 8, 0.5f);
+            expectEquals (peak (MBoxTest::render (renderer, 1024, 8, 0.5f), 0, 1024), 0.0f);
+        }
+
         beginTest ("Unloading while playing stops and silences");
         {
             MBoxPlaylist playlist ("P");

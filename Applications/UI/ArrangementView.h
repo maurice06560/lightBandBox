@@ -119,11 +119,11 @@ private:
     void paintDmxCues (juce::Graphics&, juce::Rectangle<int> lane, const MBoxDMXTrack&);
     void paintEmptyLane (juce::Graphics&, juce::Rectangle<int> lane, const juce::String& text);
 
-    /** The track header's buttons, right to left: S (solo) and M (mute). */
-    enum class HeaderButton { solo, mute };
+    /** The track header's buttons, right to left: S (solo), M (mute), and I (input monitoring, physical tracks only). */
+    enum class HeaderButton { solo, mute, monitor };
     juce::Rectangle<float> headerButtonBounds (juce::Rectangle<int> row, HeaderButton button) const;
     /** The header button at a position, if any. */
-    std::optional<HeaderButton> headerButtonAt (juce::Rectangle<int> row, juce::Point<float> position) const;
+    std::optional<HeaderButton> headerButtonAt (juce::Rectangle<int> row, const MBoxTrack&, juce::Point<float> position) const;
     void paintHeaderButton (juce::Graphics&, juce::Rectangle<float>, const juce::String& text, bool on, juce::Colour onColour);
     void paintGrid (juce::Graphics&, juce::Rectangle<int> area, bool strong);
     void paintPastEnd (juce::Graphics&, juce::Rectangle<int> area);

@@ -124,6 +124,7 @@ private:
         auto& guitar = *dynamic_cast<MBoxPhysicalTrack*> (song.getTrack (guitarId));
         guitar.setPhysicalInput (1);
         guitar.setDIOutput (6);
+        guitar.setMonitored (true);
         guitar.setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 2 });
         guitar.setBankSlotChange ({ 17, 3, 1, 0 }, { 5, 5 });
         dynamic_cast<MBoxInfoTrack*> (song.getTrack (infoId))->addInfoClick ({ 8, 1, 1, 0 });

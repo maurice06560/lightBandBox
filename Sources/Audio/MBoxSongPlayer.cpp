@@ -358,6 +358,16 @@ namespace
                 mix->m_currentBalance = mix->m_balance;
             }
 
+            // Input monitoring: a running state keeps its fade, so the input isn't cut by the swap.
+            // The flag is an atomic, so writing it from here is safe; it already holds this value
+            // unless the model was changed without MBoxCoreAudio::setTrackMonitor.
+            if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (modelTrack.get()))
+            {
+                track.m_monitor = previousTrack != nullptr && previousTrack->m_monitor != nullptr
+                                      ? previousTrack->m_monitor : std::make_shared<MBoxMonitorState>();
+                track.m_monitor->m_on = physical->isMonitored();
+            }
+
             player->m_tracks.push_back (std::move (track));
         }
 

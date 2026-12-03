@@ -36,9 +36,25 @@ struct MBoxMixState
 };
 
 //==============================================================================
+// Input monitoring of a physical track: whether its input is heard while the transport is
+// stopped or paused. The message thread writes m_on; the audio thread fades m_currentGain
+// towards it, and processes the track while stopped as long as that gain isn't 0.
+//==============================================================================
+struct MBoxMonitorState
+{
+    std::atomic<bool> m_on { false };
+
+    // Audio thread only
+    float m_currentGain { 0.0f };
+
+    // Whether the audio thread is still processing the input for monitoring
+    bool isRunning() const noexcept  { return m_currentGain > 0.0f || m_on.load (std::memory_order_relaxed); }
+};
+
+//==============================================================================
 // Everything the audio thread needs to play one song, built from a snapshot of the model by
 // buildPlaylistPlayer(). All positions are frames from the start of bar 1 (44100 Hz).
-// Apart from the mix states and the metronome state, nothing in it changes once it's handed
+// Apart from the mix, monitor and metronome states, nothing in it changes once it's handed
 // to the audio thread.
 //==============================================================================
 struct MBoxSongPlayer
@@ -57,6 +73,8 @@ struct MBoxSongPlayer
         int m_diOutput { -1 };
         MBoxLiveInput* m_liveInput { nullptr };                          // shared by the playlist player
         std::vector<std::pair<std::int64_t, MBoxSlotRef>> m_slotChanges;  // sorted by frame
+        // Shared with the players a single-song rebuild makes, like the mix states
+        std::shared_ptr<MBoxMonitorState> m_monitor;
 
         // Info tracks
         std::vector<MBoxClickEvent> m_infoClicks;

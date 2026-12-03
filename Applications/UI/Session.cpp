@@ -514,6 +514,20 @@ juce::Result Session::setTrackSolo (int trackId, bool solo)
     return liveMix (m_core.setTrackSolo (m_bus, trackId, solo));
 }
 
+juce::Result Session::setTrackMonitor (int trackId, bool on)
+{
+    if (! isSelectionLoaded())
+        return liveMix (MBoxResult::fail ("Wait for " + str (m_song) + " to finish loading"));
+
+    const auto result = liveMix (m_core.setTrackMonitor (trackId, on));
+
+    if (result.wasOk())
+        setStatus (on ? "Input monitoring on: the input is heard while stopped too"
+                      : "Input monitoring off: the input is heard only while playing");
+
+    return result;
+}
+
 juce::Result Session::setMetronomeInMix (bool on)
 {
     const auto result = liveMix (m_core.setMetronomeInMix (m_bus, on));

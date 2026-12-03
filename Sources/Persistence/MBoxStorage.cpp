@@ -516,6 +516,7 @@ juce::var MBoxStorage::tracksToJson (const MBoxSong& song, const juce::File& tra
         {
             set (entry, "physicalInput", physical->getPhysicalInput());
             set (entry, "diOutput", physical->getDIOutput());
+            set (entry, "monitor", physical->isMonitored());
             juce::Array<juce::var> changes;
 
             for (const auto& [position, slot] : physical->getBankSlotChanges())
@@ -621,6 +622,7 @@ juce::Result MBoxStorage::tracksFromJson (const juce::var& json, MBoxSong& song,
             auto physical = std::make_unique<MBoxPhysicalTrack> (id, name);
             physical->setPhysicalInput (get (entry, "physicalInput", 0));
             physical->setDIOutput (get (entry, "diOutput", -1));
+            physical->setMonitored (get (entry, "monitor", false));
 
             if (const auto changes = get (entry, "bankSlots"); changes.isArray())
             {

@@ -195,6 +195,10 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setTrackBalance (int bus, int trackId, double balance);
     MBoxResult setTrackMute (int bus, int trackId, bool mute);
     MBoxResult setTrackSolo (int bus, int trackId, bool solo);
+    // Input monitoring of a physical track (in every bus): its input is also heard while the
+    // transport is stopped or paused, through the slot at the transport position. Saved, and
+    // applied live. Fails for a track that isn't a physical track.
+    MBoxResult setTrackMonitor (int trackId, bool on);
     MBoxResult setBusVolume (int bus, double volumeDb);
     MBoxResult setBusBalance (int bus, double balance);
     MBoxResult setMetronomeVolume (int bus, double volumeDb);
@@ -203,12 +207,12 @@ class MBOX_EXPORT MBoxCoreAudio {
     // "off", "fourCountdownOnly" or "on", for the selected song
     MBoxResult setMetronomeState (const std::string& state);
     // The selected song's mix of one bus, as a JSON array of
-    // {trackId, name, type, volume, balance, mute, solo}
+    // {trackId, name, type, volume, balance, mute, solo}, plus monitor for physical tracks
     std::string getMixJson (int bus) const;
 
     // Meters: the highest sample level (linear, 1.0 = full scale) since the previous call, of a
     // track of the selected song in a bus, of a bus's output, and of the metronome in a bus.
-    // 0 when stopped or unknown. Call regularly (a UI timer): each call resets the peak.
+    // 0 when silent or unknown. Call regularly (a UI timer): each call resets the peak.
     float takeTrackPeak (int bus, int trackId);
     float takeMasterPeak (int bus);
     float takeMetronomePeak (int bus);

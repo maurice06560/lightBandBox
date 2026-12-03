@@ -32,7 +32,9 @@
 //   silent except for the count-in clicks. What is heard lags the position by the playlist
 //   latency, so this happens once the right locator has been heard, latency included.
 // - A start or a song change empties the compensation delays, so no stale audio sounds.
-// - Live inputs only sound while playing.
+// - Live inputs sound while playing. A monitored one (MBoxMonitorState) also sounds while
+//   stopped or paused, through the slot at the (held) position; it ignores the transport
+//   fade, so it isn't interrupted by play, pause or stop. Switching monitoring fades 10 ms.
 // - MIDI and DMX follow the same clock, as heard (latency included). MIDI events are queued
 //   (drainMidi()) as their frame is heard while playing. A stop, pause, jump or song change
 //   queues a release of the held notes; a start or jump first queues the last program,
@@ -48,7 +50,10 @@
 //   metronome clicks -> each bus at its metronome volume
 //   bus -> master chain -> master volume and balance -> bus outputs
 //   live input after its slot chain -> DI output
-//   everything x transport fade gain
+//   each track (after its inserts), DI and the clicks x the transport fade gain, except a
+//   monitored live input, which takes the larger of that and its monitor gain
+// While stopped or paused, only the monitored live inputs are rendered; the master chains
+// keep running (so their tails ring out after a stop).
 // All paths are aligned to the playlist's total plugin latency: clicks are rendered that
 // many frames late, and every track's inserts are padded to it.
 //==============================================================================
@@ -205,8 +210,9 @@ private:
     void renderSegment (MBoxSongPlayer& song, const float* const* inputs, int numInputs,
                         float* const* outputs, int numOutputs, int offset, int numFrames) noexcept;
     void renderClip (const MBoxSongPlayer& song, const MBoxSongPlayer::Track& track, int numFrames) noexcept;
-    void mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, int numFrames) noexcept;
-    void applyTransportGain (float* const* outputs, int numOutputs, int offset, int numFrames) noexcept;
+    void mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, const float* gainRamp, int numFrames) noexcept;
+    void fillTransportGain (float* gains, int numFrames) noexcept;
+    void fillMonitorGain (MBoxMonitorState& monitor, const float* transportGain, float* gains, int numFrames) noexcept;
 
     void queueMidi (int port, const std::uint8_t* bytes, int size) noexcept;
     void queueMidiEvents (const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames) noexcept;
@@ -284,6 +290,7 @@ private:
     juce::AudioBuffer<float> m_trackBuffer;   // the current track's source
     juce::AudioBuffer<float> m_insertBuffer;  // the source after one bus's inserts
     juce::AudioBuffer<float> m_clickBuffer;
+    juce::AudioBuffer<float> m_gainBuffer;    // per frame: the transport fade, the current track's gain
     std::unique_ptr<MBoxClickSounds> m_clickSounds;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MBoxRenderer)
