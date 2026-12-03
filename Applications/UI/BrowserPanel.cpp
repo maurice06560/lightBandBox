@@ -384,5 +384,6 @@ void BrowserPanel::showMenu (const Row& row)
 
     menu.addItem ("Rename...", unlocked, false, [this, row] { renameRow (row); });
     menu.addItem ("Delete...", unlocked, false, [this, row] { deleteRow (row); });
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this));
+    // Open at the click, not around the whole panel (which pushes the menu to the window's top).
+    menu.showMenuAsync (juce::PopupMenu::Options().withMousePosition());
 }
