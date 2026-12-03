@@ -421,6 +421,11 @@ public:
 
     void paintCell (juce::Graphics& g, int row, int columnId, int width, int height, bool) override
     {
+        // The list can paint before refresh() catches up with a new song or track selection (the loading
+        // overlay forces a repaint inside Session::selectSong), so its row count may be stale.
+        if (row >= getNumRows())
+            return;
+
         if (isCellEditable (row, columnId) || hasCustomCell (columnId))
             return;   // a component draws it
 
@@ -433,6 +438,12 @@ public:
 
     juce::Component* refreshComponentForCell (int row, int columnId, bool, juce::Component* existing) override
     {
+        if (row >= getNumRows())   // stale row count, as in paintCell()
+        {
+            delete existing;
+            return nullptr;
+        }
+
         if (hasCustomCell (columnId))
             return createCustomCell (row, columnId, existing);
 
