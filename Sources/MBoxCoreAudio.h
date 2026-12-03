@@ -1,11 +1,14 @@
 #pragma once
 
 #include "mbox_export.h"
+#include "Analysis/MBoxAnalysisTypes.h"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Forward declarations keep JUCE out of the library's public header. These classes are only
@@ -33,7 +36,8 @@ struct MBOX_EXPORT MBoxResult
 //==============================================================================
 // Something that happened, for the UI and the TCP clients. m_name is the event name of the
 // protocol (transport, playlistLoading, playlistLoaded, songChanged, mixChanged,
-// deviceChanged, tunerChanged, tuner, error) and m_json its data as a JSON object.
+// deviceChanged, tunerChanged, tuner, analysisState, analysisProgress, analysisCompleted,
+// error) and m_json its data as a JSON object.
 //==============================================================================
 struct MBOX_EXPORT MBoxEvent
 {
@@ -85,13 +89,48 @@ struct MBOX_EXPORT MBoxEffectInfo
     std::string m_name;
     std::string m_manufacturer;
     bool m_bypassed { false };
+    std::string m_instanceId;   // stable: it follows the effect when it moves in its chain
+    std::string m_format;       // "VST3" or "AudioUnit"
+    std::string m_category;     // the plugin's category ("EQ", "Dynamics"...), empty when unknown
+    int m_position { 0 };       // 0-based, in processing order
 };
 
+// A plugin parameter. Plugins only reliably expose a normalised value; m_physicalValue is set
+// only when the plugin's text for the value is a number in a known unit (Hz, kHz, dB, ms, s,
+// %, ratio), and is otherwise empty: never guessed.
 struct MBOX_EXPORT MBoxParameterInfo
 {
     std::string m_id;
     std::string m_name;
-    float m_value { 0.0f };  // normalised, 0 to 1
+    float m_value { 0.0f };          // normalised, 0 to 1
+    std::string m_text;              // the plugin's display of the value, e.g. "-3.0 dB"
+    std::string m_label;             // the plugin's unit label, may be empty
+    float m_defaultValue { 0.0f };   // normalised
+    int m_numSteps { 0 };            // 0x7fffffff (or more) for continuous parameters
+    bool m_discrete { false };
+    bool m_boolean { false };
+    bool m_automatable { true };
+    std::vector<std::string> m_valueStrings;   // the choices of a discrete parameter, when listed
+    std::optional<double> m_physicalValue;
+    std::string m_physicalUnit;      // "Hz", "dB", "ms", "s", "%" or "ratio", with m_physicalValue
+};
+
+// An installed plugin that can be added to a chain (from the scanned plugin list)
+struct MBOX_EXPORT MBoxAvailableEffect
+{
+    std::string m_name;
+    std::string m_manufacturer;
+    std::string m_format;
+    std::string m_category;
+    std::string m_identifier;
+    int m_uniqueId { 0 };
+    int m_numInputs { 0 }, m_numOutputs { 0 };
+};
+
+struct MBOX_EXPORT MBoxEffectPreset
+{
+    int m_index { 0 };
+    std::string m_name;
 };
 
 struct MBOX_EXPORT MBoxCoreOptions
@@ -224,6 +263,26 @@ class MBOX_EXPORT MBoxCoreAudio {
     std::vector<MBoxParameterInfo> getEffectParameters (const MBoxEffectTarget& target, int effectIndex) const;
     MBoxResult setEffectParameter (const MBoxEffectTarget& target, int effectIndex, const std::string& parameterId, float value);
     MBoxResult setEffectBypass (const MBoxEffectTarget& target, int effectIndex, bool bypassed);
+    // Several parameters of one effect at once, saved once
+    MBoxResult setEffectParameters (const MBoxEffectTarget& target, int effectIndex,
+                                    const std::vector<std::pair<std::string, float>>& values);
+    // The index of the effect with an instance id in a chain, -1 when it isn't there
+    int findEffect (const MBoxEffectTarget& target, const std::string& instanceId) const;
+
+    // The installed plugins (the scanned list), for adding effects
+    std::vector<MBoxAvailableEffect> getAvailableEffects() const;
+    // Structural changes of a chain (the selected song's inserts, a master chain or a bank
+    // slot). They rebuild what plays the chain, so they are refused while the transport plays
+    // or an analysis captures (spec §18.4). addEffect finds the plugin by format, name and
+    // manufacturer (and unique id when not 0) in the scanned list; position -1 appends.
+    // instanceId receives the new effect's id.
+    MBoxResult addEffect (const MBoxEffectTarget& target, const MBoxAvailableEffect& plugin, int position = -1,
+                          std::string* instanceId = nullptr);
+    MBoxResult removeEffect (const MBoxEffectTarget& target, int effectIndex);
+    MBoxResult moveEffect (const MBoxEffectTarget& target, int effectIndex, int newPosition);
+    // The plugin's own programs (many VST3s have none: the list is then empty)
+    std::vector<MBoxEffectPreset> getEffectPresets (const MBoxEffectTarget& target, int effectIndex) const;
+    MBoxResult loadEffectPreset (const MBoxEffectTarget& target, int effectIndex, int presetIndex);
 
     // Scans the installed plugins and saves the list (slow, blocking, UI only). The plugins load
     // in a worker process, so the app must run one: see Plugins/MBoxPluginScanner.h.
@@ -276,6 +335,65 @@ class MBOX_EXPORT MBoxCoreAudio {
     bool isTunerOn() const;
     // 1-based. While the tuner is off: the input setTunerOn() will use.
     int getTunerInput() const;
+
+    //==========================================================================
+    // Audio analysis (Docs/AnalysisEnginePlan.md). Measurements of the live signal at chosen
+    // capture points, over a range of a song, saved in <data folder>/analysis.db with every
+    // past session. Audio is never recorded: only the measurements are kept.
+    //
+    // Workflow: configure the song (range, taps and their profiles), arm it with
+    // setAnalysisEnabled(true), then play() (or startAnalysis()): playback starts at the range
+    // start (after a count-in when the metronome plays one), stops by itself at the range end
+    // and waits paused at its start, while the measurements are computed and saved.
+    // analysisState, analysisProgress and analysisCompleted events follow the session. Any
+    // transport command during the capture cancels it.
+    //
+    // While a session prepares or captures, changes to what is heard (rebuilds, devices,
+    // effects, the tuner) are refused, and so are configuration changes until it completes.
+    // When analysis.db couldn't be opened, every method here fails (and the rest works).
+
+    // Profiles: built-in ones for common instruments, and user ones. Updating one adds a
+    // version: sessions keep pointing at the version they used.
+    std::vector<MBoxAnalysisProfile> getAnalysisProfiles() const;
+    std::optional<MBoxAnalysisProfile> getAnalysisProfile (std::int64_t profileId, int version = 0) const;
+    std::vector<MBoxAnalysisProfile> getApplicableAnalysisProfiles (MBoxInstrumentType instrument, MBoxAnalysisPoint point) const;
+    MBoxResult createAnalysisProfile (MBoxAnalysisProfile& profile);
+    MBoxResult updateAnalysisProfile (MBoxAnalysisProfile& profile);
+
+    // A song's configuration; a default one (not saved yet, id 0) when it has none
+    MBoxAnalysisConfiguration getAnalysisConfiguration (const std::string& playlistName, const std::string& songName) const;
+    // Saves it (validated against the song: tracks, points, buses, profiles, positions)
+    MBoxResult setAnalysisConfiguration (MBoxAnalysisConfiguration& configuration);
+    MBoxResult setAnalysisRange (const std::string& playlistName, const std::string& songName,
+                                 const std::string& start, const std::string& end);
+    // Every capture point the song offers, with default profiles (not a configuration)
+    std::vector<MBoxAnalysisTapConfiguration> getAvailableAnalysisTaps (const std::string& playlistName, const std::string& songName) const;
+    // Sets a tap's instrument and profile (profileId 0: the instrument's built-in profile for
+    // that point). The configuration is saved first if it wasn't.
+    MBoxResult setAnalysisTapProfile (const std::string& playlistName, const std::string& songName, std::int64_t tapId,
+                                      MBoxInstrumentType instrument, std::int64_t profileId = 0, int profileVersion = 0);
+    MBoxResult setAnalysisTapEnabled (const std::string& playlistName, const std::string& songName, std::int64_t tapId, bool enabled);
+    // Arms (or disarms) the selected song: its next play() runs the analysis
+    MBoxResult setAnalysisEnabled (bool enabled);
+    bool isAnalysisEnabled() const;
+
+    // Starts the selected song's analysis now (the same path as play() when armed)
+    MBoxResult startAnalysis();
+    MBoxResult cancelAnalysis();
+    MBoxAnalysisProgress getAnalysisProgress() const;
+
+    // History and results, newest session first
+    std::vector<MBoxAnalysisSessionInfo> getAnalysisSessions (const std::string& playlistName, const std::string& songName) const;
+    std::optional<MBoxAnalysisSessionInfo> getAnalysisSession (std::int64_t sessionId) const;
+    // The tap results of a session, with their complete-range summaries (no frames)
+    std::vector<MBoxAnalysisResult> getAnalysisResults (std::int64_t sessionId, const MBoxAnalysisResultFilter& filter = {}) const;
+    std::optional<MBoxAnalysisResult> getAnalysisResult (std::int64_t resultId, const MBoxAnalysisResultFilter& filter = {}) const;
+    // A result's frames in time order, paged (total: how many match without paging)
+    std::vector<MBoxAnalysisFrame> getAnalysisFrames (std::int64_t resultId, const MBoxAnalysisFrameQuery& query = {},
+                                                      int* total = nullptr) const;
+    std::optional<MBoxSpectrumMeasurement> getAnalysisSpectrum (std::int64_t spectrumId) const;
+    std::vector<MBoxCrossTrackAnalysisResult> getCrossTrackResults (std::int64_t sessionId) const;
+    MBoxResult deleteAnalysisSession (std::int64_t sessionId);
 
     //==========================================================================
     // Events, called on the message thread. Returns an id for removeEventListener.

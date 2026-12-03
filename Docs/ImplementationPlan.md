@@ -225,3 +225,16 @@ note or a fade), the Track tab (MIDI output and events table, DMX cues table), a
 address and blackout on stop in the Audio window; they have no mixer strip or mute / solo. Not
 done yet: editing them over TCP, MIDI to hosted plugins, fixture profiles, the rack's own DMX
 controller.
+
+## Phase 11: Audio analysis engine
+
+From `MBox_Audio_Analysis_Engine_Specification.pdf` (kept outside the repo); the plan, the
+decisions and the deviations from the spec are in `Docs/AnalysisEnginePlan.md`. Done (2026-12-03)
+in the library: capture taps in the renderer (DI input, after the bank slot, WAV source, after the
+inserts per bus, after each master chain), an analysis worker thread, 12 measurement algorithms,
+time / tick / beat / measure / whole-range aggregation, cross-track overlap, the SQLite database
+`analysis.db` (created and migrated by the library, 20 built-in instrument profiles), the public
+API, the TCP methods and events, and the effects management API (instance ids, add / remove /
+move, batched parameters, metadata, presets). Tested in `Tests/MBoxAnalysis*Tests.cpp`. Not done
+yet: the UI, per-bank-slot profile switching within a session, song-section aggregation, the
+post-fader capture point.

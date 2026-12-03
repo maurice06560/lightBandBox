@@ -15,12 +15,19 @@
 //
 // Session rules:
 // - The first request must be "hello" with the client's protocolVersion. Any other request
-//   before it fails with ErrorCode::helloRequired.
+//   before it fails with ErrorCode::helloRequired. hello may list optional "features": with
+//   "analysis", the client also receives the analysis events (others never see them).
 // - Clients send "ping" at least every second. A client silent for clientTimeoutMs is
 //   disconnected, so a dropped controller is noticed quickly.
 // - Several clients can be connected at once; events go to all of them.
 // - Numbers are JSON numbers (never strings), so no locale issue. Bus, bank, slot and track
 //   numbers are 1-based. Positions are "bar.beat.division.tick" strings.
+// - No response exceeds maxMessageBytes: lists are paged (offset, limit -> total, nextOffset,
+//   null at the end), spectra are sent one per request with their bins in base64
+//   (little-endian float32), and a response that would still be too long fails with
+//   ErrorCode::responseTooLarge.
+// - Measurements without a value (silence, not enough data, not applicable) have value null
+//   and a quality saying why; NaN and infinities never appear.
 //==============================================================================
 namespace MBoxComAPI
 {
@@ -33,7 +40,8 @@ namespace MBoxComAPI
     // Methods. Params and results are listed as name: type.
     namespace Method
     {
-        // params: protocolVersion: int, client: string. result: protocolVersion: int, server: string
+        // params: protocolVersion: int, client: string, features: [string] (optional: "analysis").
+        // result: protocolVersion: int, server: string, features: [string] (those accepted)
         constexpr const char* hello = "hello";
         // no params, empty result
         constexpr const char* ping = "ping";
@@ -76,15 +84,88 @@ namespace MBoxComAPI
         constexpr const char* setMetronomeState = "setMetronomeState";
         // params: bus, on (bool). Whether the click plays in that mix at all (rack-wide)
         constexpr const char* setMetronomeInMix = "setMetronomeInMix";
-        // params: target. result: effects: [{name, manufacturer, bypassed}]
+        // params: target. result: effects: [{instanceId, name, manufacturer, format, category,
+        // position, bypassed}]
         // target: {"slot": {"bank": b, "slot": s}}, {"insert": {"bus": b, "track": t}} or {"master": {"bus": b}}
         constexpr const char* getEffects = "getEffects";
-        // params: target, effect (0-based index). result: parameters: [{id, name, value}]
+        // In every effect method, "effect" is the 0-based index or the instanceId (a string).
+        // params: target, effect. result: parameters: [{id, name, value (0..1), text, label,
+        // default, numSteps, discrete, boolean, automatable, valueStrings, physicalValue
+        // (null unless the plugin shows a number in a known unit), physicalUnit}]
         constexpr const char* getEffectParameters = "getEffectParameters";
         // params: target, effect, parameterId: string, value: 0..1
         constexpr const char* setEffectParameter = "setEffectParameter";
+        // params: target, effect, values: [{parameterId, value}]. All or nothing.
+        constexpr const char* setEffectParameters = "setEffectParameters";
         // params: target, effect, bypassed: bool
         constexpr const char* setEffectBypass = "setEffectBypass";
+        // result: effects: [{name, manufacturer, format, category, identifier, uniqueId, numInputs, numOutputs}]
+        constexpr const char* getAvailableEffects = "getAvailableEffects";
+        // params: target, plugin: {name, manufacturer, format, uniqueId?}, position? (-1: last).
+        // result: instanceId. Rejected while playing or during an analysis capture.
+        constexpr const char* addEffect = "addEffect";
+        // params: target, effect. Rejected while playing or during an analysis capture.
+        constexpr const char* removeEffect = "removeEffect";
+        // params: target, effect, position (0-based). Rejected while playing or capturing.
+        constexpr const char* moveEffect = "moveEffect";
+        // params: target, effect. result: presets: [{index, name}] (the plugin's programs)
+        constexpr const char* getEffectPresets = "getEffectPresets";
+        // params: target, effect, preset: int
+        constexpr const char* loadEffectPreset = "loadEffectPreset";
+
+        // Analysis (Docs/AnalysisEnginePlan.md). Profiles, configurations, sessions and
+        // results use the JSON of Analysis/MBoxAnalysisJson.h; enums are lowerCamel names.
+        // params: offset?, limit?, instrumentType?, analysisPoint?, withAlgorithms? (false).
+        // result: profiles: [profile], total, nextOffset
+        constexpr const char* getAnalysisProfiles = "getAnalysisProfiles";
+        // params: profileId, version? (0: latest). result: profile
+        constexpr const char* getAnalysisProfile = "getAnalysisProfile";
+        // params: instrumentType, analysisPoint. result: profiles (those for the instrument first)
+        constexpr const char* getApplicableAnalysisProfiles = "getApplicableAnalysisProfiles";
+        // params: profile. result: profile (with its new id and version 1)
+        constexpr const char* createAnalysisProfile = "createAnalysisProfile";
+        // params: profileId, profile. result: profile (a new version)
+        constexpr const char* updateAnalysisProfile = "updateAnalysisProfile";
+        // params: playlist, song. result: configuration (a default one is saved on first use)
+        constexpr const char* getAnalysisConfiguration = "getAnalysisConfiguration";
+        // params: configuration. result: configuration (ids filled in)
+        constexpr const char* setAnalysisConfiguration = "setAnalysisConfiguration";
+        // params: playlist, song, start, end (positions)
+        constexpr const char* setAnalysisRange = "setAnalysisRange";
+        // params: playlist, song. result: taps: every capture point the song offers
+        constexpr const char* getAnalysisTaps = "getAnalysisTaps";
+        // params: playlist, song, tapId, instrumentType, profileId? (0: the instrument's), profileVersion?
+        constexpr const char* setAnalysisTapProfile = "setAnalysisTapProfile";
+        // params: playlist, song, tapId, enabled: bool
+        constexpr const char* enableAnalysisTap = "enableAnalysisTap";
+        // params: enabled: bool. Arms the selected song: its next play runs the analysis
+        constexpr const char* enableAnalysis = "enableAnalysis";
+        // Starts the selected song's analysis now (as play when armed)
+        constexpr const char* startAnalysis = "startAnalysis";
+        constexpr const char* cancelAnalysis = "cancelAnalysis";
+        // result: the analysisProgress event's data (state included)
+        constexpr const char* getAnalysisState = "getAnalysisState";
+        constexpr const char* getAnalysisProgress = "getAnalysisProgress";
+        // params: playlist, song, offset?, limit?. result: sessions (newest first), total, nextOffset
+        constexpr const char* getAnalysisSessions = "getAnalysisSessions";
+        // params: sessionId. result: session
+        constexpr const char* getAnalysisSession = "getAnalysisSession";
+        // params: sessionId, trackId?, bus?, analysisPoint?, sourceType?, includeSummary? (false),
+        // measurementTypes?, includeFrequencyBands? (true). result: results (tap, point, profile,
+        // quality, sample counts), with their summaries' measurements only when includeSummary
+        // (spectra without bins: get them with getAnalysisSpectrum)
+        constexpr const char* getAnalysisResults = "getAnalysisResults";
+        // params: resultId, measurementTypes?, includeFrequencyBands?. result: result
+        constexpr const char* getAnalysisSummary = "getAnalysisSummary";
+        // params: resultId, aggregationMode?, measurementTypes?, fromSample?, toSample?,
+        // includeFrequencyBands? (true), offset?, limit? (50). result: frames, total, nextOffset
+        constexpr const char* getAnalysisFrames = "getAnalysisFrames";
+        // params: spectrumId. result: spectrum, with bins (encoding "f32le-base64")
+        constexpr const char* getAnalysisSpectrum = "getAnalysisSpectrum";
+        // params: sessionId. result: results (cross-track, with summaries)
+        constexpr const char* getCrossTrackResults = "getCrossTrackResults";
+        // params: sessionId
+        constexpr const char* deleteAnalysisSession = "deleteAnalysisSession";
         // result: on: bool, input: int. Switches the tuner on, on its last input (1 at first).
         // While on, that input is silent everywhere else; tuner events report its pitch
         constexpr const char* setTunerOn = "setTunerOn";
@@ -122,6 +203,14 @@ namespace MBoxComAPI
         constexpr const char* tuner = "tuner";
         // message
         constexpr const char* error = "error";
+
+        // Analysis events, only to clients whose hello listed the "analysis" feature.
+        // sessionId, state, playlist, song, error. On every state change of a session.
+        constexpr const char* analysisState = "analysisState";
+        // the getAnalysisProgress result, at most 5 times per second while a session runs
+        constexpr const char* analysisProgress = "analysisProgress";
+        // sessionId, playlist, song, quality. The results are saved and can be read.
+        constexpr const char* analysisCompleted = "analysisCompleted";
     }
 
     //==========================================================================
@@ -133,6 +222,13 @@ namespace MBoxComAPI
         rejected           = 4,  // the request was valid but refused (see the message): unknown name, wrong state...
         helloRequired      = 5,
         unsupportedVersion = 6,
-        internalError      = 7
+        internalError      = 7,
+        responseTooLarge   = 8   // ask for less: a smaller limit, fewer measurement types
     };
+
+    // The optional features a client can ask for in hello
+    namespace Feature
+    {
+        constexpr const char* analysis = "analysis";
+    }
 }

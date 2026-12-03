@@ -30,9 +30,16 @@ public:
     // Message thread. Sends an event to every client that has said hello.
     void broadcast (const MBoxEvent& event);
 
+    // A client's session state, updated by "hello"
+    struct Session
+    {
+        bool m_helloDone { false };
+        bool m_analysisEvents { false };   // asked for the "analysis" feature
+    };
+
     // Message thread. Handles one request line and returns the response line (without the
-    // '\n'). helloDone is the client's session state and is updated by "hello".
-    // Public so the protocol can be tested without sockets.
+    // '\n'). Public so the protocol can be tested without sockets.
+    juce::String handleRequestLine (const juce::String& line, Session& session);
     juce::String handleRequestLine (const juce::String& line, bool& helloDone);
 
 private:

@@ -17,7 +17,7 @@ build/MBoxCoreTests_artefacts/Debug/MBoxCoreTests       # all tests; or pass a t
 (cd build && ctest)                                     # the same, through CTest
 ```
 
-`CMakeLists.txt` has three library targets, because JUCE has no `juce_add_*` helper for dynamic libraries:
+`CMakeLists.txt` has three library targets, because JUCE has no `juce_add_*` helper for dynamic libraries (plus `MBoxSqlite3`, the vendored SQLite amalgamation in `ThirdParty/sqlite`, a static library with hidden symbols that `MBoxCoreSources` links):
 - `MBoxCoreSources` (INTERFACE): every source, the JUCE modules and the `JUCE_*` config flags. Whatever links it compiles all of it, so one binary never holds two copies of JUCE.
 - `MBoxCore` (SHARED): for the headless rack app. JUCE is compiled in, and symbols are hidden: only `MBOX_EXPORT` classes are exported (the macro comes from the generated `build/mbox_export.h`). A few bundled C libraries (WebP, Opus, FLAC) still export their own symbols.
 - `MBoxCoreEmbedded` (INTERFACE, defines `MBOX_STATIC_DEFINE`): for the JUCE UI app and the tests, which compile the library into themselves next to their own JUCE modules.
@@ -30,19 +30,21 @@ Points to know:
 
 ## Architecture
 
-Threads: the **message thread** (the thread that created `MBoxCoreAudio`) runs the API, storage, TCP request handling and events; a **loader thread** builds playlist players; the **audio thread** only renders. Nothing crosses into the audio thread except through a lock-free FIFO (transport commands), atomics (mix values) or an atomic pointer swap (a whole new playlist player). See the comment at the top of `MBoxRenderer.h`.
+Threads: the **message thread** (the thread that created `MBoxCoreAudio`) runs the API, storage, TCP request handling and events; a **loader thread** builds playlist players; the **audio thread** only renders (and copies analysis captures into preallocated ring buffers); an **analysis worker** runs the measurement DSP and a **persistence thread** writes analysis results to SQLite. Nothing crosses into the audio thread except through a lock-free FIFO (transport commands), atomics (mix values) or an atomic pointer swap (a whole new playlist player, an analysis capture plan). See the comment at the top of `MBoxRenderer.h`.
 
-- `Sources/MBoxCoreAudio.{h,cpp}`: the exported entry point. Its `Impl` owns, in order: `ScopedJuceInitialiser_GUI` (must outlive everything), the single-instance lock, `MBoxStorage`, the model (playlists, `MBoxRig`, banks), `MBoxPluginHost`, `MBoxAudioClipCache`, `MBoxAudioEngine`, `MBoxServer` and the loader pool. A 50 ms timer reports status as events and saves 1 s after the last change.
+- `Sources/MBoxCoreAudio.{h,cpp}`: the exported entry point. Its `Impl` owns, in order: `ScopedJuceInitialiser_GUI` (must outlive everything), the single-instance lock, `MBoxStorage`, `MBoxAnalysisDatabase`, the model (playlists, `MBoxRig`, banks), `MBoxPluginHost`, `MBoxAudioClipCache`, `MBoxAudioEngine`, `MBoxAnalyzer` (shut down before the engine stops, freed after), `MBoxServer` and the loader pool. A 50 ms timer reports status as events and saves 1 s after the last change.
 - `Sources/Model/`: plain data, edited on the message thread. `MBoxTypes.h` (constants, `Bar`, `Signature`, enums), `MBoxTimeline` (Bar ↔ ticks ↔ seconds ↔ frames), `MBoxSong` (grids, locators, tracks, per-bus `MBoxTrackMix`), `MBoxTrack` (+ audio, physical, info), `MBoxPlaylist`, `MBoxRig` (`MBoxMixBus`, device settings), `MBoxBank` (`MBoxEffect`, slots).
 - `Sources/Persistence/MBoxStorage`: the JSON data folder (layout in its header), written through temporary files.
 - `Sources/Audio/`: `MBoxAudioEngine` (device, null device, device API), `MBoxRenderer` (transport, fades, mixing, routing; device-independent), `MBoxSongPlayer` (runtime players and `buildPlaylistPlayer`), `MBoxAudioClipCache` (WAVs decoded to 16-bit), `MBoxClickSynth`.
 - `Sources/Plugins/`: `MBoxPluginHost` (plugin list, creation on the message thread), `MBoxPluginScanner` (scanning in a worker process: the UI app and the test runner start themselves again as the worker), `MBoxEffectChain` (channel adaptation, latency padding, warm-up), `MBoxLiveInput` (slot chains with crossfaded switching and tails).
 - `Sources/TCPServer/`: `MBoxComAPI.h` (the newline-delimited JSON protocol: methods, events, error codes) and `MBoxServer`.
+- `Sources/Analysis/`: the audio analysis engine (`Docs/AnalysisEnginePlan.md`). `MBoxAnalysisTypes.h` (public, std-only types included by `MBoxCoreAudio.h`), `MBoxAnalysisCapture` (SPSC capture buffers, taps, the capture plan the renderer reads), `MBoxAnalysisAlgorithms` + `MBoxAnalysisAccumulator` (DSP and aggregation, worker thread), `MBoxAnalysisSession` (contexts, worker, cross-track), `MBoxAnalyzer` (the orchestrator, message thread), `MBoxAnalysisJson` (JSON for snapshots and TCP), `MBoxAnalysisBuiltInProfiles.cpp` (the seed). `Sources/Persistence/MBoxSqlite` and `MBoxAnalysisDatabase` hold the SQLite layer, schema, migrations and repositories.
 
 ### Design references
 
 - `Docs/DataModel.md`: the data model as implemented (model classes, invariants, storage layout, the runtime players built from it, transport rules). Keep it in sync when the model changes.
 - `Docs/ImplementationPlan.md`: the phased plan and its status.
+- `Docs/AnalysisEnginePlan.md`: the analysis engine: decisions, schema, built-in profiles, and how it maps the specification (`MBox_Audio_Analysis_Engine_Specification.pdf`, outside the repo).
 - The design document (`OneBox-Full-designV1.docx`, kept outside the repo) defines the timing model: 960 PPQ, positions as `{bar, beat-unit, division, tick}`, and an authoritative `int64` sample-frame transport.
 
 ### Decided constraints

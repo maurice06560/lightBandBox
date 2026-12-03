@@ -1,8 +1,11 @@
 #include "MBoxCoreAudio.h"
+#include "Analysis/MBoxAnalysisJson.h"
+#include "Analysis/MBoxAnalyzer.h"
 #include "Audio/MBoxAudioEngine.h"
 #include "Audio/MBoxDmxSender.h"
 #include "Audio/MBoxMidiSender.h"
 #include "Audio/MBoxTuner.h"
+#include "Persistence/MBoxAnalysisDatabase.h"
 #include "Persistence/MBoxStorage.h"
 #include "Plugins/MBoxPluginHost.h"
 #include "TCPServer/MBoxServer.h"
@@ -53,6 +56,67 @@ namespace
             result.push_back (string.toStdString());
 
         return result;
+    }
+
+    constexpr const char* analysisBlocksChanges = "An analysis is capturing: wait for it to finish, or cancel it";
+
+    // A fingerprint of a plugin state (FNV-1a, 64 bits), to tell whether two sessions used the
+    // same settings without storing the state itself
+    juce::String stateHash (const juce::MemoryBlock& state)
+    {
+        std::uint64_t hash = 14695981039346656037ull;
+
+        for (size_t i = 0; i < state.getSize(); ++i)
+            hash = (hash ^ (std::uint8_t) state[i]) * 1099511628211ull;
+
+        return "fnv1a64:" + juce::String::toHexString ((juce::int64) hash);
+    }
+
+    // An effect as recorded in an analysis session: its identity and a fingerprint of its state
+    juce::var effectsSnapshot (const std::vector<MBoxEffect>& effects)
+    {
+        juce::Array<juce::var> list;
+
+        for (const auto& effect : effects)
+        {
+            auto entry = makeObject();
+            set (entry, "instanceId", effect.m_instanceId);
+            set (entry, "name", effect.m_name);
+            set (entry, "manufacturer", effect.m_manufacturer);
+            set (entry, "format", effect.m_format);
+            set (entry, "version", effect.m_version);
+            set (entry, "uniqueId", effect.m_uniqueId);
+            set (entry, "bypassed", effect.m_bypassed);
+            set (entry, "stateHash", stateHash (effect.m_state));
+            list.add (entry);
+        }
+
+        return list;
+    }
+
+    // A physical value from a plugin's text for a parameter, when it is a number in a known unit
+    std::pair<std::optional<double>, std::string> physicalValueOf (const juce::String& text, const juce::String& label)
+    {
+        const auto trimmed = text.trim();
+        const auto unitText = (label.isNotEmpty() ? label : trimmed.fromLastOccurrenceOf (" ", false, false)).trim().toLowerCase();
+        const auto numberText = trimmed.upToFirstOccurrenceOf (" ", false, false).retainCharacters ("+-.0123456789eE");
+
+        if (numberText.isEmpty() || ! numberText.containsAnyOf ("0123456789") || ! std::isfinite (numberText.getDoubleValue()))
+            return {};
+
+        auto value = numberText.getDoubleValue();
+        std::string unit;
+
+        if (unitText == "hz")                         unit = "Hz";
+        else if (unitText == "khz")                   { unit = "Hz"; value *= 1000.0; }
+        else if (unitText == "db")                    unit = "dB";
+        else if (unitText == "ms")                    unit = "ms";
+        else if (unitText == "s" || unitText == "sec") unit = "s";
+        else if (unitText == "%")                     unit = "%";
+        else if (unitText == ":1")                    unit = "ratio";
+        else                                          return {};
+
+        return { value, unit };
     }
 
     // After a song or playlist folder is renamed, moves the WAV paths inside it along
@@ -118,6 +182,18 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     MBoxResult changeTrackMix (int bus, int trackId, const std::function<void (MBoxTrackMix&)>& change);
     MBoxResult changeBus (int bus, const std::function<void (MBoxMixBus&)>& change);
 
+    // Analysis
+    bool audioChangesBlocked() const  { return m_analyzer != nullptr && m_analyzer->blocksAudioChanges(); }
+    bool analysisAvailable() const    { return m_analysisDatabase != nullptr && m_analysisDatabase->isOpen() && m_analyzer != nullptr; }
+    MBoxResult analysisUnavailable() const;
+    void syncAnalysisNames (const juce::Result& result, const juce::String& what);
+    MBoxResult validateAnalysisConfiguration (MBoxAnalysisConfiguration& configuration);
+    std::optional<MBoxAnalysisConfiguration> loadAnalysisConfiguration (const juce::String& playlist, const juce::String& song,
+                                                                       bool createDefault);
+    bool isSelectedSongArmed();
+    juce::String makeProcessingSnapshot (const MBoxSong& song) const;
+    MBoxResult structuralEffectChange (const MBoxEffectTarget& target, const std::function<MBoxResult (std::vector<MBoxEffect>&)>& change);
+
     //==========================================================================
     MBoxCoreAudio& m_owner;
 
@@ -129,6 +205,8 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     bool m_readOnly { false };  // set when the data folder failed to load, so it's never overwritten
 
     std::unique_ptr<MBoxStorage> m_storage;
+    std::unique_ptr<MBoxAnalysisDatabase> m_analysisDatabase;   // null or closed: analysis disabled
+    juce::String m_analysisError;
     std::vector<std::unique_ptr<MBoxPlaylist>> m_playlists;
     MBoxRig m_rig;
     MBoxBanks m_banks;
@@ -139,6 +217,7 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     std::unique_ptr<MBoxAudioEngine> m_audioEngine;
     std::unique_ptr<MBoxMidiSender> m_midiSender;  // after the engine: they read its renderer
     std::unique_ptr<MBoxDmxSender> m_dmxSender;
+    std::unique_ptr<MBoxAnalyzer> m_analyzer;    // shut down before the engine stops, freed after
     std::unique_ptr<MBoxServer> m_server;
     juce::ThreadPool m_loader { juce::ThreadPoolOptions {}.withNumberOfThreads (1).withThreadName ("MBox loader") };
 
@@ -224,6 +303,19 @@ MBoxCoreAudio::Impl::Impl (MBoxCoreAudio& owner, const MBoxCoreOptions& options)
     if (const auto result = m_pluginHost->loadPluginList(); result.failed())
         m_initialisationErrors.add (result.getErrorMessage());
 
+    // The analysis database: created or migrated here. Without it only analysis is disabled.
+    m_analysisDatabase = std::make_unique<MBoxAnalysisDatabase>();
+
+    if (const auto result = m_analysisDatabase->open (dataDirectory.getChildFile (MBoxAnalysisDatabase::fileName)); result.failed())
+    {
+        m_analysisError = result.getErrorMessage();
+        m_initialisationErrors.add ("Analysis: " + m_analysisError);
+        juce::Logger::writeToLog ("MBoxCoreAudio: analysis disabled: " + m_analysisError);
+    }
+
+    m_analyzer = std::make_unique<MBoxAnalyzer> (*m_analysisDatabase, m_audioEngine->getRenderer(),
+                                                 [this] (const char* name, const juce::var& data) { emit (name, data); });
+
     if (options.m_openAudioDevice)
     {
         if (const auto result = m_audioEngine->initialise (m_rig.m_device); result.failed())
@@ -273,9 +365,16 @@ MBoxCoreAudio::Impl::~Impl()
     if (m_dirty && ! m_readOnly && m_storage != nullptr)
         doSave();
 
-    // Stop the engine (and the plugins it runs) before shutting JUCE down
+    // Stop the engine (and the plugins it runs) before shutting JUCE down. The analyzer stops
+    // its capture first, and is freed once the audio thread can no longer use its plans.
     m_server.reset();
+
+    if (m_analyzer != nullptr)
+        m_analyzer->shutdown();
+
     m_audioEngine.reset();
+    m_analyzer.reset();
+    m_analysisDatabase.reset();
     m_pluginHost.reset();
 
     if (m_instanceLock != nullptr)
@@ -291,6 +390,10 @@ MBoxCoreAudio::Impl::~Impl()
 void MBoxCoreAudio::Impl::timerCallback()
 {
     getRenderer().collectGarbage();
+
+    if (m_analyzer != nullptr)
+        m_analyzer->update();
+
     reportStatus();
     updateTuner();
 
@@ -802,6 +905,282 @@ MBoxResult MBoxCoreAudio::Impl::changeBus (int bus, const std::function<void (MB
 }
 
 //==============================================================================
+// Analysis helpers
+//==============================================================================
+MBoxResult MBoxCoreAudio::Impl::analysisUnavailable() const
+{
+    return MBoxResult::fail ("Analysis is disabled: " + (m_analysisError.isNotEmpty() ? m_analysisError : juce::String ("no analysis database"))
+                                                        .toStdString());
+}
+
+// Songs are named in the analysis database: it follows renames, copies and removals. A failure
+// there is reported but doesn't undo the change (the JSON data is the reference).
+void MBoxCoreAudio::Impl::syncAnalysisNames (const juce::Result& result, const juce::String& what)
+{
+    if (result.wasOk())
+        return;
+
+    juce::Logger::writeToLog ("MBoxCoreAudio: analysis database not updated after " + what + ": " + result.getErrorMessage());
+    auto data = makeObject();
+    set (data, "message", "Analysis data not updated after " + what + ": " + result.getErrorMessage());
+    emit (MBoxComAPI::Event::error, data);
+}
+
+std::optional<MBoxAnalysisConfiguration> MBoxCoreAudio::Impl::loadAnalysisConfiguration (const juce::String& playlistName,
+                                                                                        const juce::String& songName, bool createDefault)
+{
+    auto* playlist = findPlaylist (playlistName);
+    auto* song = playlist != nullptr ? playlist->getSongInstance (songName) : nullptr;
+
+    if (song == nullptr || ! analysisAvailable())
+        return std::nullopt;
+
+    MBoxAnalysisConfigurationRepository repository (m_analysisDatabase->getConnection());
+    auto configurations = repository.getConfigurations (playlist->getName(), song->getName());
+    MBoxAnalysisConfiguration configuration;
+
+    if (! configurations.empty())
+    {
+        configuration = std::move (configurations.front());
+    }
+    else
+    {
+        configuration = m_analyzer->makeDefaultConfiguration (playlist->getName(), *song);
+
+        // Saved at once, so its taps have stable ids to refer to
+        if (createDefault && ! m_analyzer->isBusy())
+            if (const auto result = repository.saveConfiguration (configuration); result.failed())
+                juce::Logger::writeToLog ("MBoxCoreAudio: default analysis configuration not saved: " + result.getErrorMessage());
+    }
+
+    // The source names, for display (they aren't stored: tracks can be renamed)
+    for (auto& tap : configuration.m_taps)
+    {
+        if (tap.m_analysisPoint == MBoxAnalysisPoint::PostMasterInserts)
+            tap.m_sourceName = "Master " + std::to_string (tap.m_bus);
+        else if (auto* track = song->getTrack (tap.m_trackId))
+            tap.m_sourceName = track->getName().toStdString();
+        else
+            tap.m_sourceName.clear();   // the track was removed: analysing this tap fails
+    }
+
+    return configuration;
+}
+
+MBoxResult MBoxCoreAudio::Impl::validateAnalysisConfiguration (MBoxAnalysisConfiguration& c)
+{
+    auto* playlist = findPlaylist (c.m_playlistName);
+    auto* song = playlist != nullptr ? playlist->getSongInstance (c.m_songName) : nullptr;
+
+    if (song == nullptr)
+        return MBoxResult::fail ("No song " + c.m_songName + " in playlist " + c.m_playlistName);
+
+    c.m_playlistName = playlist->getName().toStdString();
+    c.m_songName = song->getName().toStdString();
+
+    if (c.m_name.empty())
+        c.m_name = "Default";
+
+    const auto timeline = song->getTimeline();
+
+    if (c.m_start.empty())  c.m_start = song->getLeftLocator().toString();
+    if (c.m_end.empty())    c.m_end = song->getRightLocator().toString();
+
+    Bar start, end;
+
+    if (! Bar::fromString (c.m_start, start) || ! timeline.isValidPosition (start))
+        return MBoxResult::fail ("Invalid analysis start " + c.m_start);
+
+    if (! Bar::fromString (c.m_end, end) || ! timeline.isValidPosition (end))
+        return MBoxResult::fail ("Invalid analysis end " + c.m_end);
+
+    if (timeline.barToTicks (start) >= timeline.barToTicks (end))
+        return MBoxResult::fail ("The analysis start must be before its end");
+
+    for (const auto& a : c.m_aggregations)
+    {
+        const auto tooSmall = (a.m_mode == MBoxAnalysisAggregationMode::TimeInterval && a.m_interval < 0.01)
+                           || (a.m_mode == MBoxAnalysisAggregationMode::TickInterval && a.m_interval < 1.0)
+                           || ((a.m_mode == MBoxAnalysisAggregationMode::Beat || a.m_mode == MBoxAnalysisAggregationMode::Measure)
+                               && a.m_interval < 1.0);
+
+        if (a.m_mode == MBoxAnalysisAggregationMode::SongSection)
+            return MBoxResult::fail ("Song-section aggregation isn't supported yet");
+
+        if (tooSmall)
+            return MBoxResult::fail (std::string ("The ") + toString (a.m_mode) + " interval is too small");
+    }
+
+    MBoxAnalysisProfileRepository profiles (m_analysisDatabase->getConnection());
+
+    for (auto& tap : c.m_taps)
+    {
+        if (tap.m_bus < 1 || tap.m_bus > numberOfMixBus)
+            return MBoxResult::fail ("Mix bus " + std::to_string (tap.m_bus) + " doesn't exist");
+
+        if (tap.m_analysisPoint == MBoxAnalysisPoint::PostMasterInserts)
+        {
+            tap.m_sourceType = MBoxAnalysisSourceType::Master;
+            tap.m_trackId = 0;
+        }
+        else
+        {
+            auto* track = song->getTrack (tap.m_trackId);
+
+            if (track == nullptr)
+                return MBoxResult::fail ("No track " + std::to_string (tap.m_trackId) + " in " + c.m_songName);
+
+            const auto physical = track->getType() == TrackType::Physical;
+            const auto audio = track->getType() == TrackType::Audio;
+            const auto point = tap.m_analysisPoint;
+            const auto suits = (physical && (point == MBoxAnalysisPoint::DIInput || point == MBoxAnalysisPoint::PostBankSlot
+                                             || point == MBoxAnalysisPoint::PostTrackInserts))
+                            || (audio && (point == MBoxAnalysisPoint::WAVSource || point == MBoxAnalysisPoint::PostTrackInserts));
+
+            if (! suits)
+                return MBoxResult::fail ("Track " + track->getName().toStdString() + " can't be analysed at " + toString (point));
+
+            tap.m_sourceType = physical ? MBoxAnalysisSourceType::PhysicalTrack : MBoxAnalysisSourceType::AudioTrack;
+        }
+
+        if (tap.m_profileId == 0)
+            tap.m_profileId = profiles.findDefaultProfileId (tap.m_instrumentType, tap.m_analysisPoint);
+
+        if (! profiles.getProfile (tap.m_profileId, tap.m_profileVersion).has_value())
+            return MBoxResult::fail ("No analysis profile " + std::to_string (tap.m_profileId)
+                                     + (tap.m_profileVersion > 0 ? " version " + std::to_string (tap.m_profileVersion) : std::string()));
+    }
+
+    // A configuration id must be this song's
+    if (c.m_configurationId != 0)
+    {
+        const auto existing = MBoxAnalysisConfigurationRepository (m_analysisDatabase->getConnection()).getConfiguration (c.m_configurationId);
+
+        if (! existing.has_value() || ! juce::String (existing->m_playlistName).equalsIgnoreCase (juce::String (c.m_playlistName))
+            || ! juce::String (existing->m_songName).equalsIgnoreCase (juce::String (c.m_songName)))
+            return MBoxResult::fail ("Analysis configuration " + std::to_string (c.m_configurationId) + " isn't one of " + c.m_songName);
+    }
+
+    return MBoxResult::ok();
+}
+
+bool MBoxCoreAudio::Impl::isSelectedSongArmed()
+{
+    if (! analysisAvailable() || m_loadedPlaylist.isEmpty() || m_selectedSong.isEmpty())
+        return false;
+
+    const auto configurations = MBoxAnalysisConfigurationRepository (m_analysisDatabase->getConnection())
+                                    .getConfigurations (m_loadedPlaylist, m_selectedSong);
+    return ! configurations.empty() && configurations.front().m_enabled;
+}
+
+// What an analysis measured through: the player's latencies, every bus's master chain and
+// volumes, the song's mixes and inserts, and the bank slots of its physical tracks
+juce::String MBoxCoreAudio::Impl::makeProcessingSnapshot (const MBoxSong& song) const
+{
+    auto json = makeObject();
+
+    if (auto* player = getRenderer().getPublishedPlayer())
+    {
+        set (json, "playerGeneration", (juce::int64) player->m_generation);
+        set (json, "totalLatency", player->m_totalLatency);
+        set (json, "maxSlotLatency", player->m_maxSlotLatency);
+    }
+
+    juce::Array<juce::var> buses;
+
+    for (int bus = 1; bus <= numberOfMixBus; ++bus)
+    {
+        const auto& settings = m_rig.m_mixBuses[(size_t) bus - 1];
+        auto entry = makeObject();
+        set (entry, "bus", bus);
+        set (entry, "masterVolume", settings.getMasterVolume());
+        set (entry, "masterBalance", settings.getMasterBalance());
+        set (entry, "masterChain", effectsSnapshot (settings.getMasterEffectChain()));
+
+        juce::Array<juce::var> tracks;
+
+        for (const auto& mix : song.getMix (bus))
+        {
+            auto track = makeObject();
+            set (track, "trackId", mix.m_trackId);
+            set (track, "volume", mix.m_volume);
+            set (track, "balance", mix.m_balance);
+            set (track, "mute", mix.m_mute);
+            set (track, "solo", mix.m_solo);
+            set (track, "inserts", effectsSnapshot (mix.m_inserts));
+            tracks.add (track);
+        }
+
+        set (entry, "tracks", tracks);
+        buses.add (entry);
+    }
+
+    set (json, "buses", buses);
+
+    juce::Array<juce::var> slots;
+
+    for (const auto& track : song.getTracks())
+    {
+        if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (track.get()))
+        {
+            for (const auto& [position, ref] : physical->getBankSlotChanges())
+            {
+                auto entry = makeObject();
+                set (entry, "trackId", physical->getId());
+                set (entry, "position", juce::String (position.toString()));
+                set (entry, "bank", ref.m_bank);
+                set (entry, "slot", ref.m_slot);
+
+                if (ref.isValid())
+                {
+                    const auto& bankSlot = m_banks[(size_t) ref.m_bank - 1].m_bankSlots[(size_t) ref.m_slot - 1];
+                    set (entry, "name", bankSlot.m_name);
+                    set (entry, "effects", effectsSnapshot (bankSlot.m_effectChain));
+                }
+
+                slots.add (entry);
+            }
+        }
+    }
+
+    set (json, "bankSlots", slots);
+    return MBoxAnalysisJson::toCompactString (json);
+}
+
+// A change to the effects of a chain: model, then a rebuild of what plays it
+MBoxResult MBoxCoreAudio::Impl::structuralEffectChange (const MBoxEffectTarget& target,
+                                                        const std::function<MBoxResult (std::vector<MBoxEffect>&)>& change)
+{
+    if (audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
+    if (getRenderer().getStatus().m_state == TransportState::Playing)
+        return MBoxResult::fail ("Stop the transport before changing a chain's plugins");
+
+    auto* effects = getModelEffects (target, m_loadedPlaylist, m_selectedSong);
+
+    if (effects == nullptr)
+        return MBoxResult::fail ("No such effect chain");
+
+    captureTouchedEffectStates();   // edited settings first, before positions change
+
+    if (const auto result = change (*effects); ! result.wasOk())
+        return result;
+
+    markDirty();
+
+    switch (target.m_kind)
+    {
+        case MBoxEffectTarget::Kind::Insert: rebuildSongIfLoaded (m_loadedPlaylist, m_selectedSong); break;
+        case MBoxEffectTarget::Kind::Master:
+        case MBoxEffectTarget::Kind::Slot:   rebuildIfLoaded (m_loadedPlaylist); break;
+    }
+
+    return MBoxResult::ok();
+}
+
+//==============================================================================
 //==============================================================================
 // MBoxCoreAudio constructor: initialize JUCE, then the engine, storage and server
 //==============================================================================
@@ -856,6 +1235,9 @@ MBoxResult MBoxCoreAudio::addPlaylist (const std::string& name)
 
 MBoxResult MBoxCoreAudio::removePlaylist (const std::string& name)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto& playlists = m_impl->m_playlists;
     auto it = std::find_if (playlists.begin(), playlists.end(),
                             [&] (const auto& playlist) { return playlist->getName().equalsIgnoreCase (juce::String (name)); });
@@ -869,8 +1251,13 @@ MBoxResult MBoxCoreAudio::removePlaylist (const std::string& name)
     if (const auto result = m_impl->m_storage->trashPlaylistDirectory ((*it)->getName()); result.failed())
         return toResult (result);
 
+    const auto removedName = (*it)->getName();
     playlists.erase (it);
     m_impl->markDirty();
+
+    if (m_impl->analysisAvailable())
+        m_impl->syncAnalysisNames (m_impl->m_analysisDatabase->deletePlaylist (removedName), "removing " + removedName);
+
     return MBoxResult::ok();
 }
 
@@ -927,6 +1314,9 @@ MBoxResult MBoxCoreAudio::renamePlaylist (const std::string& playlistName, const
     for (const auto& song : playlist->getSongs())
         rebaseAudioFiles (*song, oldDirectory, m_impl->m_storage->getPlaylistDirectory (newName));
 
+    if (m_impl->analysisAvailable())
+        m_impl->syncAnalysisNames (m_impl->m_analysisDatabase->renamePlaylist (oldName, newName), "renaming " + oldName);
+
     if (m_impl->m_loadedPlaylist == oldName)
     {
         m_impl->m_loadedPlaylist = newName;
@@ -981,11 +1371,18 @@ MBoxResult MBoxCoreAudio::copyPlaylist (const std::string& playlistName, const s
     const auto position = std::find_if (playlists.begin(), playlists.end(), [&] (const auto& p) { return p.get() == playlist; });
     playlists.insert (std::next (position), std::move (copy));
     m_impl->markDirty();
+
+    if (m_impl->analysisAvailable())
+        m_impl->syncAnalysisNames (m_impl->m_analysisDatabase->copyPlaylist (playlist->getName(), newName), "copying " + playlist->getName());
+
     return MBoxResult::ok();
 }
 
 MBoxResult MBoxCoreAudio::addSong (const std::string& playlistName, const std::string& songName)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1001,6 +1398,9 @@ MBoxResult MBoxCoreAudio::addSong (const std::string& playlistName, const std::s
 
 MBoxResult MBoxCoreAudio::removeSong (const std::string& playlistName, const std::string& songName)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1022,8 +1422,12 @@ MBoxResult MBoxCoreAudio::removeSong (const std::string& playlistName, const std
     if (const auto result = m_impl->m_storage->trashSongDirectory (playlist->getName(), song->getName()); result.failed())
         return toResult (result);
 
-    playlist->removeSong (song->getName());
+    const auto removedName = song->getName();
+    playlist->removeSong (removedName);
     m_impl->markDirty();
+
+    if (m_impl->analysisAvailable())
+        m_impl->syncAnalysisNames (m_impl->m_analysisDatabase->deleteSong (playlist->getName(), removedName), "removing " + removedName);
 
     if (isLoaded && playlist->getSongs().empty())
         m_impl->unloadPlaylist();
@@ -1043,6 +1447,9 @@ std::vector<std::string> MBoxCoreAudio::getSongNames (const std::string& playlis
 
 MBoxResult MBoxCoreAudio::moveSong (const std::string& playlistName, const std::string& songName, int to)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1058,6 +1465,9 @@ MBoxResult MBoxCoreAudio::moveSong (const std::string& playlistName, const std::
 
 MBoxResult MBoxCoreAudio::renameSong (const std::string& playlistName, const std::string& songName, const std::string& newName)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1084,6 +1494,9 @@ MBoxResult MBoxCoreAudio::renameSong (const std::string& playlistName, const std
     rebaseAudioFiles (*song, storage.getSongDirectory (playlist->getName(), oldName),
                       storage.getSongDirectory (playlist->getName(), newName));
 
+    if (m_impl->analysisAvailable())
+        m_impl->syncAnalysisNames (m_impl->m_analysisDatabase->renameSong (playlist->getName(), oldName, newName), "renaming " + oldName);
+
     if (m_impl->m_selectedSong == oldName && m_impl->m_loadedPlaylist.equalsIgnoreCase (playlist->getName()))
         m_impl->m_selectedSong = newName;
 
@@ -1094,6 +1507,9 @@ MBoxResult MBoxCoreAudio::renameSong (const std::string& playlistName, const std
 
 MBoxResult MBoxCoreAudio::selectSong (const std::string& playlistName, const std::string& songName)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1141,6 +1557,9 @@ MBoxPluginHost* MBoxCoreAudio::getPluginHost()      { return m_impl->m_pluginHos
 
 MBoxResult MBoxCoreAudio::songChanged (const std::string& playlistName, const std::string& songName)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     if (getSongInstance (playlistName, songName) == nullptr)
         return MBoxResult::fail ("No song " + songName + " in playlist " + playlistName);
 
@@ -1162,6 +1581,9 @@ MBoxResult MBoxCoreAudio::metronomeChanged (const std::string& playlistName, con
 MBoxResult MBoxCoreAudio::importAudioFile (const std::string& playlistName, const std::string& songName, int trackId,
                                            const std::string& filePath)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* playlist = m_impl->findPlaylist (playlistName);
     auto* song = playlist != nullptr ? playlist->getSongInstance (songName) : nullptr;
 
@@ -1211,6 +1633,9 @@ MBoxResult MBoxCoreAudio::importAudioFile (const std::string& playlistName, cons
 
 MBoxResult MBoxCoreAudio::rigChanged()
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     for (int bus = 1; bus <= numberOfMixBus; ++bus)
         m_impl->pushBusToRenderer (bus);
 
@@ -1222,6 +1647,9 @@ MBoxResult MBoxCoreAudio::rigChanged()
 
 MBoxResult MBoxCoreAudio::banksChanged()
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     m_impl->markDirty();
     m_impl->rebuildIfLoaded (m_impl->m_loadedPlaylist);
     return MBoxResult::ok();
@@ -1242,6 +1670,10 @@ MBoxResult MBoxCoreAudio::play()
 
     if (m_impl->m_loadedPlaylist.isEmpty())
         return MBoxResult::fail ("No playlist loaded: select a song first");
+
+    // An armed song plays its analysis range instead (spec §6.1)
+    if (m_impl->isSelectedSongArmed())
+        return startAnalysis();
 
     m_impl->getRenderer().play();
     return MBoxResult::ok();
@@ -1448,8 +1880,21 @@ std::vector<MBoxEffectInfo> MBoxCoreAudio::getEffects (const MBoxEffectTarget& t
     std::vector<MBoxEffectInfo> result;
 
     if (auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong))
-        for (const auto& effect : *effects)
-            result.push_back ({ effect.m_name.toStdString(), effect.m_manufacturer.toStdString(), effect.m_bypassed });
+    {
+        for (size_t i = 0; i < effects->size(); ++i)
+        {
+            const auto& effect = (*effects)[i];
+            MBoxEffectInfo info;
+            info.m_name = effect.m_name.toStdString();
+            info.m_manufacturer = effect.m_manufacturer.toStdString();
+            info.m_bypassed = effect.m_bypassed;
+            info.m_instanceId = effect.m_instanceId.toStdString();
+            info.m_format = effect.m_format.toStdString();
+            info.m_category = m_impl->m_pluginHost->findDescription (effect).category.toStdString();
+            info.m_position = (int) i;
+            result.push_back (info);
+        }
+    }
 
     return result;
 }
@@ -1463,15 +1908,45 @@ std::vector<MBoxParameterInfo> MBoxCoreAudio::getEffectParameters (const MBoxEff
         return result;
 
     if (auto* plugin = chains.front()->getPlugin (effectIndex))
+    {
         for (auto* parameter : plugin->getParameters())
-            if (auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*> (parameter))
-                result.push_back ({ hosted->getParameterID().toStdString(), parameter->getName (64).toStdString(), parameter->getValue() });
+        {
+            auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*> (parameter);
+
+            if (hosted == nullptr)
+                continue;
+
+            MBoxParameterInfo info;
+            info.m_id = hosted->getParameterID().toStdString();
+            info.m_name = parameter->getName (64).toStdString();
+            info.m_value = parameter->getValue();
+            const auto text = parameter->getText (info.m_value, 64);
+            const auto label = parameter->getLabel();
+            info.m_text = text.toStdString();
+            info.m_label = label.toStdString();
+            info.m_defaultValue = parameter->getDefaultValue();
+            info.m_numSteps = parameter->getNumSteps();
+            info.m_discrete = parameter->isDiscrete();
+            info.m_boolean = parameter->isBoolean();
+            info.m_automatable = parameter->isAutomatable();
+
+            if (info.m_discrete)
+                for (const auto& choice : parameter->getAllValueStrings())
+                    info.m_valueStrings.push_back (choice.toStdString());
+
+            std::tie (info.m_physicalValue, info.m_physicalUnit) = physicalValueOf (text, label);
+            result.push_back (std::move (info));
+        }
+    }
 
     return result;
 }
 
 MBoxResult MBoxCoreAudio::setEffectParameter (const MBoxEffectTarget& target, int effectIndex, const std::string& parameterId, float value)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
 
     if (chains.empty())
@@ -1499,6 +1974,9 @@ MBoxResult MBoxCoreAudio::setEffectParameter (const MBoxEffectTarget& target, in
 
 MBoxResult MBoxCoreAudio::setEffectBypass (const MBoxEffectTarget& target, int effectIndex, bool bypassed)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong);
 
     if (effects == nullptr || ! juce::isPositiveAndBelow (effectIndex, (int) effects->size()))
@@ -1509,6 +1987,165 @@ MBoxResult MBoxCoreAudio::setEffectBypass (const MBoxEffectTarget& target, int e
     for (auto* chain : m_impl->getRuntimeChains (target, m_impl->m_selectedSong))
         chain->setBypassed (effectIndex, bypassed);
 
+    m_impl->markDirty();
+    return MBoxResult::ok();
+}
+
+MBoxResult MBoxCoreAudio::setEffectParameters (const MBoxEffectTarget& target, int effectIndex,
+                                               const std::vector<std::pair<std::string, float>>& values)
+{
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
+    const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
+
+    if (chains.empty() || chains.front()->getPlugin (effectIndex) == nullptr)
+        return MBoxResult::fail ("This effect isn't running: load a playlist that uses it first");
+
+    // Every id is checked before anything changes
+    for (const auto& [id, value] : values)
+    {
+        bool found = false;
+
+        for (auto* parameter : chains.front()->getPlugin (effectIndex)->getParameters())
+            if (auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*> (parameter))
+                found = found || hosted->getParameterID() == juce::String (id);
+
+        if (! found)
+            return MBoxResult::fail ("No parameter " + id + " in effect " + std::to_string (effectIndex));
+    }
+
+    for (auto* chain : chains)
+        if (auto* plugin = chain->getPlugin (effectIndex))
+            for (auto* parameter : plugin->getParameters())
+                if (auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*> (parameter))
+                    for (const auto& [id, value] : values)
+                        if (hosted->getParameterID() == juce::String (id))
+                            parameter->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, value));
+
+    m_impl->m_touchedEffects.push_back ({ target, effectIndex, m_impl->m_loadedPlaylist, m_impl->m_selectedSong });
+    m_impl->markDirty();
+    return MBoxResult::ok();
+}
+
+int MBoxCoreAudio::findEffect (const MBoxEffectTarget& target, const std::string& instanceId) const
+{
+    if (auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong))
+        for (size_t i = 0; i < effects->size(); ++i)
+            if ((*effects)[i].m_instanceId == juce::String (instanceId))
+                return (int) i;
+
+    return -1;
+}
+
+std::vector<MBoxAvailableEffect> MBoxCoreAudio::getAvailableEffects() const
+{
+    std::vector<MBoxAvailableEffect> result;
+
+    for (const auto& description : m_impl->m_pluginHost->getKnownPlugins())
+    {
+        if (description.isInstrument)
+            continue;
+
+        MBoxAvailableEffect effect;
+        effect.m_name = description.name.toStdString();
+        effect.m_manufacturer = description.manufacturerName.toStdString();
+        effect.m_format = description.pluginFormatName.toStdString();
+        effect.m_category = description.category.toStdString();
+        effect.m_identifier = description.fileOrIdentifier.toStdString();
+        effect.m_uniqueId = description.uniqueId;
+        effect.m_numInputs = description.numInputChannels;
+        effect.m_numOutputs = description.numOutputChannels;
+        result.push_back (effect);
+    }
+
+    return result;
+}
+
+MBoxResult MBoxCoreAudio::addEffect (const MBoxEffectTarget& target, const MBoxAvailableEffect& plugin, int position,
+                                     std::string* instanceId)
+{
+    std::optional<juce::PluginDescription> description;
+
+    for (const auto& known : m_impl->m_pluginHost->getKnownPlugins())
+        if (known.name == juce::String (plugin.m_name) && known.manufacturerName == juce::String (plugin.m_manufacturer)
+            && known.pluginFormatName == juce::String (plugin.m_format) && (plugin.m_uniqueId == 0 || known.uniqueId == plugin.m_uniqueId))
+            description = known;
+
+    if (! description.has_value())
+        return MBoxResult::fail ("No installed plugin " + plugin.m_name + " (" + plugin.m_format + ") by " + plugin.m_manufacturer);
+
+    auto effect = MBoxEffect::fromDescription (*description);
+
+    return m_impl->structuralEffectChange (target, [&] (std::vector<MBoxEffect>& effects)
+    {
+        const auto at = position < 0 || position > (int) effects.size() ? (int) effects.size() : position;
+        effects.insert (effects.begin() + at, effect);
+
+        if (instanceId != nullptr)
+            *instanceId = effect.m_instanceId.toStdString();
+
+        return MBoxResult::ok();
+    });
+}
+
+MBoxResult MBoxCoreAudio::removeEffect (const MBoxEffectTarget& target, int effectIndex)
+{
+    return m_impl->structuralEffectChange (target, [&] (std::vector<MBoxEffect>& effects)
+    {
+        if (! juce::isPositiveAndBelow (effectIndex, (int) effects.size()))
+            return MBoxResult::fail ("No effect " + std::to_string (effectIndex) + " there");
+
+        effects.erase (effects.begin() + effectIndex);
+        return MBoxResult::ok();
+    });
+}
+
+MBoxResult MBoxCoreAudio::moveEffect (const MBoxEffectTarget& target, int effectIndex, int newPosition)
+{
+    return m_impl->structuralEffectChange (target, [&] (std::vector<MBoxEffect>& effects)
+    {
+        if (! juce::isPositiveAndBelow (effectIndex, (int) effects.size()) || ! juce::isPositiveAndBelow (newPosition, (int) effects.size()))
+            return MBoxResult::fail ("Positions must be within the chain (0 to " + std::to_string ((int) effects.size() - 1) + ")");
+
+        auto effect = effects[(size_t) effectIndex];
+        effects.erase (effects.begin() + effectIndex);
+        effects.insert (effects.begin() + newPosition, effect);
+        return MBoxResult::ok();
+    });
+}
+
+std::vector<MBoxEffectPreset> MBoxCoreAudio::getEffectPresets (const MBoxEffectTarget& target, int effectIndex) const
+{
+    std::vector<MBoxEffectPreset> presets;
+    const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
+
+    if (! chains.empty())
+        if (auto* plugin = chains.front()->getPlugin (effectIndex))
+            for (int i = 0; i < plugin->getNumPrograms(); ++i)
+                presets.push_back ({ i, plugin->getProgramName (i).toStdString() });
+
+    return presets;
+}
+
+MBoxResult MBoxCoreAudio::loadEffectPreset (const MBoxEffectTarget& target, int effectIndex, int presetIndex)
+{
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
+    const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
+
+    if (chains.empty() || chains.front()->getPlugin (effectIndex) == nullptr)
+        return MBoxResult::fail ("This effect isn't running: load a playlist that uses it first");
+
+    if (! juce::isPositiveAndBelow (presetIndex, chains.front()->getPlugin (effectIndex)->getNumPrograms()))
+        return MBoxResult::fail ("No preset " + std::to_string (presetIndex));
+
+    for (auto* chain : chains)
+        if (auto* plugin = chain->getPlugin (effectIndex))
+            plugin->setCurrentProgram (presetIndex);
+
+    m_impl->m_touchedEffects.push_back ({ target, effectIndex, m_impl->m_loadedPlaylist, m_impl->m_selectedSong });
     m_impl->markDirty();
     return MBoxResult::ok();
 }
@@ -1588,6 +2225,9 @@ std::vector<int> MBoxCoreAudio::getAvailableBufferSizes() const
 
 MBoxResult MBoxCoreAudio::setAudioDevice (const std::string& type, const std::string& inputDevice, const std::string& outputDevice)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto& engine = *m_impl->m_audioEngine;
     const auto previous = engine.getCurrentDeviceSettings();
 
@@ -1624,6 +2264,9 @@ MBoxResult MBoxCoreAudio::setAudioDevice (const std::string& type, const std::st
 
 MBoxResult MBoxCoreAudio::setBufferSize (int bufferSize)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     const auto result = m_impl->m_audioEngine->setBufferSize (bufferSize);
 
     if (result.failed())
@@ -1652,6 +2295,9 @@ std::vector<std::uint8_t> MBoxCoreAudio::getDmxUniverse (int universe) const
 //==============================================================================
 MBoxResult MBoxCoreAudio::setTunerOn()
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto& impl = *m_impl;
 
     if (impl.m_tunerInput > impl.m_audioEngine->getChannelNames (true).size())
@@ -1684,6 +2330,9 @@ MBoxResult MBoxCoreAudio::setTunerOff()
 
 MBoxResult MBoxCoreAudio::selectTunerInput (int input)
 {
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
     auto& impl = *m_impl;
 
     if (! impl.m_tunerOn)
@@ -1706,6 +2355,294 @@ MBoxResult MBoxCoreAudio::selectTunerInput (int input)
 
 bool MBoxCoreAudio::isTunerOn() const    { return m_impl->m_tunerOn; }
 int MBoxCoreAudio::getTunerInput() const { return m_impl->m_tunerInput; }
+
+//==============================================================================
+// Analysis
+//==============================================================================
+std::vector<MBoxAnalysisProfile> MBoxCoreAudio::getAnalysisProfiles() const
+{
+    if (! m_impl->analysisAvailable())
+        return {};
+
+    return MBoxAnalysisProfileRepository (m_impl->m_analysisDatabase->getConnection()).getProfiles();
+}
+
+std::optional<MBoxAnalysisProfile> MBoxCoreAudio::getAnalysisProfile (std::int64_t profileId, int version) const
+{
+    if (! m_impl->analysisAvailable())
+        return std::nullopt;
+
+    return MBoxAnalysisProfileRepository (m_impl->m_analysisDatabase->getConnection()).getProfile (profileId, version);
+}
+
+std::vector<MBoxAnalysisProfile> MBoxCoreAudio::getApplicableAnalysisProfiles (MBoxInstrumentType instrument, MBoxAnalysisPoint point) const
+{
+    if (! m_impl->analysisAvailable())
+        return {};
+
+    return MBoxAnalysisProfileRepository (m_impl->m_analysisDatabase->getConnection()).getApplicableProfiles (instrument, point);
+}
+
+MBoxResult MBoxCoreAudio::createAnalysisProfile (MBoxAnalysisProfile& profile)
+{
+    if (! m_impl->analysisAvailable())
+        return m_impl->analysisUnavailable();
+
+    return toResult (MBoxAnalysisProfileRepository (m_impl->m_analysisDatabase->getConnection()).createProfile (profile, supportedSampleRate));
+}
+
+MBoxResult MBoxCoreAudio::updateAnalysisProfile (MBoxAnalysisProfile& profile)
+{
+    if (! m_impl->analysisAvailable())
+        return m_impl->analysisUnavailable();
+
+    return toResult (MBoxAnalysisProfileRepository (m_impl->m_analysisDatabase->getConnection())
+                         .createProfileVersion (profile, supportedSampleRate));
+}
+
+MBoxAnalysisConfiguration MBoxCoreAudio::getAnalysisConfiguration (const std::string& playlistName, const std::string& songName) const
+{
+    return m_impl->loadAnalysisConfiguration (playlistName, songName, true).value_or (MBoxAnalysisConfiguration {});
+}
+
+MBoxResult MBoxCoreAudio::setAnalysisConfiguration (MBoxAnalysisConfiguration& configuration)
+{
+    if (! m_impl->analysisAvailable())
+        return m_impl->analysisUnavailable();
+
+    if (m_impl->m_analyzer->isBusy())
+        return MBoxResult::fail ("An analysis is running: its configuration can't change until it completes");
+
+    if (const auto result = m_impl->validateAnalysisConfiguration (configuration); ! result.wasOk())
+        return result;
+
+    return toResult (MBoxAnalysisConfigurationRepository (m_impl->m_analysisDatabase->getConnection()).saveConfiguration (configuration));
+}
+
+MBoxResult MBoxCoreAudio::setAnalysisRange (const std::string& playlistName, const std::string& songName,
+                                            const std::string& start, const std::string& end)
+{
+    auto configuration = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
+
+    if (! configuration.has_value())
+        return m_impl->analysisAvailable() ? MBoxResult::fail ("No song " + songName + " in playlist " + playlistName)
+                                           : m_impl->analysisUnavailable();
+
+    configuration->m_start = start;
+    configuration->m_end = end;
+    return setAnalysisConfiguration (*configuration);
+}
+
+std::vector<MBoxAnalysisTapConfiguration> MBoxCoreAudio::getAvailableAnalysisTaps (const std::string& playlistName,
+                                                                                   const std::string& songName) const
+{
+    auto* song = const_cast<MBoxCoreAudio*> (this)->getSongInstance (playlistName, songName);
+
+    if (song == nullptr || ! m_impl->analysisAvailable())
+        return {};
+
+    return m_impl->m_analyzer->getAvailableTaps (*song);
+}
+
+MBoxResult MBoxCoreAudio::setAnalysisTapProfile (const std::string& playlistName, const std::string& songName, std::int64_t tapId,
+                                                 MBoxInstrumentType instrument, std::int64_t profileId, int profileVersion)
+{
+    auto configuration = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
+
+    if (! configuration.has_value())
+        return m_impl->analysisAvailable() ? MBoxResult::fail ("No song " + songName + " in playlist " + playlistName)
+                                           : m_impl->analysisUnavailable();
+
+    for (auto& tap : configuration->m_taps)
+    {
+        if (tap.m_tapId == tapId)
+        {
+            tap.m_instrumentType = instrument;
+            tap.m_profileId = profileId;   // 0: the instrument's default (validation fills it)
+            tap.m_profileVersion = profileVersion;
+            return setAnalysisConfiguration (*configuration);
+        }
+    }
+
+    return MBoxResult::fail ("No tap " + std::to_string (tapId) + " in the analysis configuration of " + songName);
+}
+
+MBoxResult MBoxCoreAudio::setAnalysisTapEnabled (const std::string& playlistName, const std::string& songName, std::int64_t tapId, bool enabled)
+{
+    auto configuration = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
+
+    if (! configuration.has_value())
+        return m_impl->analysisAvailable() ? MBoxResult::fail ("No song " + songName + " in playlist " + playlistName)
+                                           : m_impl->analysisUnavailable();
+
+    for (auto& tap : configuration->m_taps)
+    {
+        if (tap.m_tapId == tapId)
+        {
+            tap.m_enabled = enabled;
+            return setAnalysisConfiguration (*configuration);
+        }
+    }
+
+    return MBoxResult::fail ("No tap " + std::to_string (tapId) + " in the analysis configuration of " + songName);
+}
+
+MBoxResult MBoxCoreAudio::setAnalysisEnabled (bool enabled)
+{
+    if (! m_impl->analysisAvailable())
+        return m_impl->analysisUnavailable();
+
+    if (m_impl->m_loadedPlaylist.isEmpty() || m_impl->m_selectedSong.isEmpty())
+        return MBoxResult::fail ("No song selected");
+
+    auto configuration = m_impl->loadAnalysisConfiguration (m_impl->m_loadedPlaylist, m_impl->m_selectedSong, true);
+
+    if (! configuration.has_value())
+        return MBoxResult::fail ("No song selected");
+
+    configuration->m_enabled = enabled;
+    return setAnalysisConfiguration (*configuration);
+}
+
+bool MBoxCoreAudio::isAnalysisEnabled() const
+{
+    return m_impl->isSelectedSongArmed();
+}
+
+MBoxResult MBoxCoreAudio::startAnalysis()
+{
+    auto& impl = *m_impl;
+
+    if (! impl.analysisAvailable())
+        return impl.analysisUnavailable();
+
+    if (impl.m_loading)
+        return MBoxResult::fail ("A playlist is loading");
+
+    auto* playlist = impl.findPlaylist (impl.m_loadedPlaylist);
+    auto* song = impl.getSelectedSong();
+    auto* player = impl.getRenderer().getPublishedPlayer();
+
+    if (playlist == nullptr || song == nullptr || player == nullptr)
+        return MBoxResult::fail ("No playlist loaded: select a song first");
+
+    if (impl.m_tunerOn)
+        return MBoxResult::fail ("Switch the tuner off first: it silences its input for every track");
+
+    const auto songIndex = playlist->getSongIndex (song->getName());
+
+    if (! juce::isPositiveAndBelow (songIndex, (int) player->m_songs.size()) || ! player->m_songs[(size_t) songIndex]->m_name.equalsIgnoreCase (song->getName()))
+        return MBoxResult::fail ("The song isn't loaded yet");
+
+    auto configuration = impl.loadAnalysisConfiguration (playlist->getName(), song->getName(), true);
+
+    if (! configuration.has_value())
+        return MBoxResult::fail ("No analysis configuration");
+
+    MBoxAnalyzer::StartRequest request;
+    request.m_playlist = playlist->getName();
+    request.m_song = song->getName();
+    request.m_songModel = song;
+    request.m_player = player;
+    request.m_songIndex = songIndex;
+    request.m_configuration = *configuration;
+    request.m_deviceBlockSize = impl.m_audioEngine->getCurrentDeviceSettings().m_bufferSize;
+    request.m_processingSnapshotJson = impl.makeProcessingSnapshot (*song);
+    return toResult (impl.m_analyzer->start (request));
+}
+
+MBoxResult MBoxCoreAudio::cancelAnalysis()
+{
+    if (! m_impl->analysisAvailable())
+        return m_impl->analysisUnavailable();
+
+    if (! m_impl->m_analyzer->isBusy())
+        return MBoxResult::fail ("No analysis is running");
+
+    if (m_impl->m_analyzer->getState() == MBoxAnalysisState::Persisting)
+        return MBoxResult::fail ("The analysis is saving its results: it can't be cancelled any more");
+
+    m_impl->m_analyzer->cancel ("Cancelled");
+    return MBoxResult::ok();
+}
+
+MBoxAnalysisProgress MBoxCoreAudio::getAnalysisProgress() const
+{
+    return m_impl->m_analyzer != nullptr ? m_impl->m_analyzer->getProgress() : MBoxAnalysisProgress {};
+}
+
+std::vector<MBoxAnalysisSessionInfo> MBoxCoreAudio::getAnalysisSessions (const std::string& playlistName, const std::string& songName) const
+{
+    if (! m_impl->analysisAvailable())
+        return {};
+
+    return MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getSessionHistory (playlistName, songName);
+}
+
+std::optional<MBoxAnalysisSessionInfo> MBoxCoreAudio::getAnalysisSession (std::int64_t sessionId) const
+{
+    if (! m_impl->analysisAvailable())
+        return std::nullopt;
+
+    return MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getSessionInfo (sessionId);
+}
+
+std::vector<MBoxAnalysisResult> MBoxCoreAudio::getAnalysisResults (std::int64_t sessionId, const MBoxAnalysisResultFilter& filter) const
+{
+    if (! m_impl->analysisAvailable())
+        return {};
+
+    return MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getSessionResults (sessionId, filter);
+}
+
+std::optional<MBoxAnalysisResult> MBoxCoreAudio::getAnalysisResult (std::int64_t resultId, const MBoxAnalysisResultFilter& filter) const
+{
+    if (! m_impl->analysisAvailable())
+        return std::nullopt;
+
+    return MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getResult (resultId, filter);
+}
+
+std::vector<MBoxAnalysisFrame> MBoxCoreAudio::getAnalysisFrames (std::int64_t resultId, const MBoxAnalysisFrameQuery& query, int* total) const
+{
+    if (! m_impl->analysisAvailable())
+        return {};
+
+    int count = 0;
+    auto frames = MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getResultFrames (resultId, query, count);
+
+    if (total != nullptr)
+        *total = count;
+
+    return frames;
+}
+
+std::optional<MBoxSpectrumMeasurement> MBoxCoreAudio::getAnalysisSpectrum (std::int64_t spectrumId) const
+{
+    if (! m_impl->analysisAvailable())
+        return std::nullopt;
+
+    return MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getSpectrum (spectrumId);
+}
+
+std::vector<MBoxCrossTrackAnalysisResult> MBoxCoreAudio::getCrossTrackResults (std::int64_t sessionId) const
+{
+    if (! m_impl->analysisAvailable())
+        return {};
+
+    return MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).getCrossTrackResults (sessionId);
+}
+
+MBoxResult MBoxCoreAudio::deleteAnalysisSession (std::int64_t sessionId)
+{
+    if (! m_impl->analysisAvailable())
+        return m_impl->analysisUnavailable();
+
+    if (m_impl->m_analyzer->isBusy() && m_impl->m_analyzer->getProgress().m_sessionId == sessionId)
+        return MBoxResult::fail ("That session is running");
+
+    return toResult (MBoxAnalysisResultRepository (m_impl->m_analysisDatabase->getConnection()).deleteSession (sessionId));
+}
 
 //==============================================================================
 // Events

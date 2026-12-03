@@ -144,6 +144,7 @@ juce::var MBoxStorage::effectsToJson (const std::vector<MBoxEffect>& effects)
         set (json, "version", effect.m_version);
         set (json, "state", effect.m_state.toBase64Encoding());
         set (json, "bypassed", effect.m_bypassed);
+        set (json, "instanceId", effect.m_instanceId);
         list.add (json);
     }
 
@@ -170,6 +171,10 @@ juce::Result MBoxStorage::effectsFromJson (const juce::var& json, std::vector<MB
         effect.m_uniqueId     = get (item, "uniqueId", 0);
         effect.m_version      = get (item, "version").toString();
         effect.m_bypassed     = get (item, "bypassed", false);
+
+        // Files written before instance ids existed get new ones
+        if (const auto instanceId = get (item, "instanceId").toString(); instanceId.isNotEmpty())
+            effect.m_instanceId = instanceId;
 
         if (! effect.m_state.fromBase64Encoding (get (item, "state").toString()))
             return juce::Result::fail ("Effect " + effect.m_name + ": invalid state data");

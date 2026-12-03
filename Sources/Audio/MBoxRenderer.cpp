@@ -78,6 +78,11 @@ void MBoxRenderer::publish (std::unique_ptr<MBoxPlaylistPlayer> player)
 
 void MBoxRenderer::collectGarbage()
 {
+    const auto processed = m_processedBlocks.load();
+    m_replacedPlans.erase (std::remove_if (m_replacedPlans.begin(), m_replacedPlans.end(),
+                                           [&] (const auto& entry) { return processed > entry.second; }),
+                           m_replacedPlans.end());
+
     // A retired player can be freed once the audio thread has acknowledged a newer one
     const auto acknowledged = m_acknowledgedGeneration.load();
 
@@ -101,6 +106,33 @@ void MBoxRenderer::pause()                      { pushCommand (CommandType::Paus
 void MBoxRenderer::stop()                       { pushCommand (CommandType::Stop); }
 void MBoxRenderer::playFrom (std::int64_t frame) { pushCommand (CommandType::PlayFrom, 0, frame); }
 void MBoxRenderer::selectSong (int songIndex)   { pushCommand (CommandType::SelectSong, songIndex); }
+void MBoxRenderer::playAnalysis()               { pushCommand (CommandType::PlayAnalysis); }
+
+// A replaced plan is released once a block that started after the replacement has ended: any
+// block that could still use it started before, and the counter moves past it when it ends.
+void MBoxRenderer::setCapturePlan (MBoxAnalysisCapturePlan* plan) noexcept
+{
+    JUCE_ASSERT_MESSAGE_THREAD
+
+    auto* previous = m_requestedPlan.exchange (plan);
+
+    if (previous != nullptr && previous != plan)
+        m_replacedPlans.emplace_back (previous, m_processedBlocks.load());
+}
+
+bool MBoxRenderer::isCapturePlanReleased (const MBoxAnalysisCapturePlan* plan) const noexcept
+{
+    if (plan == nullptr || m_requestedPlan.load() == plan)
+        return plan == nullptr;
+
+    const auto processed = m_processedBlocks.load();
+
+    for (const auto& [replaced, token] : m_replacedPlans)
+        if (replaced == plan && processed <= token)
+            return false;
+
+    return true;
+}
 
 void MBoxRenderer::setBus (int bus, std::pair<int, int> outputs, double masterVolumeDb, double masterBalance, double metronomeVolumeDb,
                            bool metronomeOn)
@@ -143,6 +175,7 @@ void MBoxRenderer::takePublishedPlayer() noexcept
 
     m_active = player;
     m_acknowledgedGeneration.store (player->m_generation);
+    interruptAnalysis (MBoxAnalysisCapturePlan::PlayerChanged);
 
     if (m_active->m_songs.empty())
     {
@@ -177,6 +210,10 @@ void MBoxRenderer::handleCommands() noexcept
     auto handle = [this] (const Command& command)
     {
         const bool hasSongs = m_active != nullptr && ! m_active->m_songs.empty();
+
+        // Any other transport command ends an analysis capture
+        if (command.m_type != CommandType::PlayAnalysis)
+            interruptAnalysis (MBoxAnalysisCapturePlan::Transport);
 
         switch (command.m_type)
         {
@@ -236,6 +273,24 @@ void MBoxRenderer::handleCommands() noexcept
                     m_afterFade = AfterFade::Stop;
                     finishFadeOut();
                 }
+                break;
+
+            case CommandType::PlayAnalysis:
+                if (! hasSongs || m_plan == nullptr)
+                    break;
+
+                if (m_plan->m_playerGeneration != m_active->m_generation || m_plan->m_songIndex != m_songIndex)
+                {
+                    m_plan->m_interruption.store (MBoxAnalysisCapturePlan::InvalidPlan);
+                    break;
+                }
+
+                m_pendingSongIndex = -1;
+
+                if (m_state == TransportState::Playing)
+                    startFadeOut (AfterFade::PlayAnalysis);
+                else
+                    startAnalysisPlayback();
                 break;
 
             case CommandType::SelectSong:
@@ -320,6 +375,26 @@ void MBoxRenderer::finishFadeOut() noexcept
         return;
     }
 
+    if (m_afterFade == AfterFade::PlayAnalysis)
+    {
+        startAnalysisPlayback();
+        return;
+    }
+
+    // After an analysis: wait paused at its start, with nothing stale in the delays
+    if (m_afterFade == AfterFade::PauseAtAnalysisStart)
+    {
+        m_state = TransportState::Paused;
+        m_position = m_analysisReturnFrame;
+        m_afterFade = AfterFade::Nothing;
+
+        if (m_active != nullptr && juce::isPositiveAndBelow (m_songIndex, (int) m_active->m_songs.size()))
+            clearDelays (*m_active->m_songs[(size_t) m_songIndex], true, true);
+
+        transportJumped();
+        return;
+    }
+
     if (m_afterFade == AfterFade::Pause)
     {
         m_state = TransportState::Paused;
@@ -338,6 +413,52 @@ void MBoxRenderer::finishFadeOut() noexcept
     }
 
     m_afterFade = AfterFade::Nothing;
+}
+
+// Starts the capture plan's playback: from its start frame (count-in and pre-roll before the
+// analysis start), capturing until its stop frame
+void MBoxRenderer::startAnalysisPlayback() noexcept
+{
+    if (m_plan == nullptr || m_active == nullptr || ! juce::isPositiveAndBelow (m_songIndex, (int) m_active->m_songs.size())
+        || m_plan->m_playerGeneration != m_active->m_generation || m_plan->m_songIndex != m_songIndex)
+    {
+        if (m_plan != nullptr)
+            m_plan->m_interruption.store (MBoxAnalysisCapturePlan::InvalidPlan);
+
+        m_afterFade = AfterFade::Nothing;
+        return;
+    }
+
+    const auto& song = *m_active->m_songs[(size_t) m_songIndex];
+    m_position = m_plan->m_playStartFrame;
+    m_gain = 0.0f;
+    m_state = TransportState::Playing;
+    m_targetGain = 1.0f;
+    m_afterFade = AfterFade::Nothing;
+    m_pendingSongIndex = -1;
+    clearDelays (song, true, true);
+    transportJumped();
+    m_analysisActive = true;
+    m_plan->m_started.store (true);
+}
+
+void MBoxRenderer::interruptAnalysis (MBoxAnalysisCapturePlan::Interruption reason) noexcept
+{
+    if (m_analysisActive && m_plan != nullptr)
+        m_plan->m_interruption.store (reason);
+
+    m_analysisActive = false;
+}
+
+const MBoxAnalysisCapturePlan::TrackTaps* MBoxRenderer::getTrackTaps (size_t trackIndex) const noexcept
+{
+    return m_plan != nullptr && trackIndex < m_plan->m_tracks.size() ? &m_plan->m_tracks[trackIndex] : nullptr;
+}
+
+void MBoxRenderer::captureTo (MBoxAnalysisTap* tap, const float* const* channels, int numFrames, int offset, int bank, int slot) noexcept
+{
+    if (tap != nullptr)
+        tap->capture (channels, numFrames, m_position, m_absoluteFrame + (std::uint64_t) offset, m_transportGeneration, bank, slot);
 }
 
 // The right locator has been heard (see getSongEndFrame)
@@ -376,6 +497,13 @@ void MBoxRenderer::setTunerInput (int input) noexcept
 //==============================================================================
 void MBoxRenderer::process (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs, int numFrames) noexcept
 {
+    // The capture plan for this block. A different plan (or none) ends a running capture.
+    if (auto* plan = m_requestedPlan.load(); plan != m_plan)
+    {
+        m_analysisActive = false;
+        m_plan = plan;
+    }
+
     takePublishedPlayer();
     handleCommands();
 
@@ -410,6 +538,12 @@ void MBoxRenderer::process (const float* const* inputs, int numInputs, float* co
     m_reportedState = (int) m_state;
     m_reportedSongIndex = m_songIndex;
     m_reportedPosition = m_position;
+
+    if (m_analysisActive)
+        m_plan->m_position.store (m_position);
+
+    m_absoluteFrame += (std::uint64_t) numFrames;
+    m_processedBlocks.fetch_add (1);   // last: the plan isn't used after this
 }
 
 // Splits a chunk at the song end (the right locator, heard), so it is handled on the exact frame
@@ -430,11 +564,24 @@ void MBoxRenderer::processChunk (const float* const* inputs, int numInputs, floa
             return;
         }
 
-        const auto endFrame = getSongEndFrame (song);
+        // An analysis playback ends at its own stop frame, not at the song end
+        const auto endFrame = m_analysisActive ? m_plan->m_stopFrame : getSongEndFrame (song);
 
         if (m_position >= endFrame && m_targetGain > 0.0f)
         {
-            handleSongEnd();
+            if (m_analysisActive)
+            {
+                // Everything in range has been captured: publish that after the last push
+                m_analysisReturnFrame = m_plan->m_returnFrame;
+                m_plan->m_finished.store (true);
+                m_analysisActive = false;
+                startFadeOut (AfterFade::PauseAtAnalysisStart);
+            }
+            else
+            {
+                handleSongEnd();
+            }
+
             continue;
         }
 
@@ -478,8 +625,15 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         chaseMidi (song, heard);
     }
 
-    for (auto& track : song.m_tracks)
+    // The capture plan's taps, while an analysis playback runs
+    const auto capturing = playing && m_analysisActive;
+
+    for (size_t trackIndex = 0; trackIndex < song.m_tracks.size(); ++trackIndex)
     {
+        auto& track = song.m_tracks[trackIndex];
+        const auto* taps = capturing ? getTrackTaps (trackIndex) : nullptr;
+        int bank = 0, slot = 0;
+
         // No audio: MIDI is queued, DMX is evaluated by updateDmx()
         if (playing && track.m_type == TrackType::Midi)
             queueMidiEvents (track, heard, numFrames);
@@ -508,18 +662,38 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         {
             case TrackType::Audio:
                 renderClip (song, track, numFrames);
+
+                if (taps != nullptr)
+                    captureTo (taps->m_wavSource, m_trackBuffer.getArrayOfReadPointers(), numFrames, offset, 0, 0);
                 break;
 
             case TrackType::Physical:
+            {
                 if (juce::isPositiveAndBelow (track.m_physicalInput, numInputs) && inputs[track.m_physicalInput] != nullptr)
                     juce::FloatVectorOperations::copy (mono, inputs[track.m_physicalInput] + offset, numFrames);
 
+                const auto slotRef = track.getSlotAt (m_position);
+
+                if (slotRef.has_value())
+                {
+                    bank = slotRef->m_bank;
+                    slot = slotRef->m_slot;
+                }
+
+                // The input before the slot chain processes it in place
+                if (taps != nullptr)
+                    captureTo (taps->m_diInput, &mono, numFrames, offset, bank, slot);
+
                 if (track.m_liveInput != nullptr)
-                    track.m_liveInput->process (mono, numFrames, track.getSlotAt (m_position));
+                    track.m_liveInput->process (mono, numFrames, slotRef);
+
+                if (taps != nullptr)
+                    captureTo (taps->m_postBankSlot, &mono, numFrames, offset, bank, slot);
 
                 if (juce::isPositiveAndBelow (track.m_diOutput, numOutputs) && outputs[track.m_diOutput] != nullptr)
                     juce::FloatVectorOperations::addWithMultiply (outputs[track.m_diOutput] + offset, mono, gain, numFrames);
                 break;
+            }
 
             case TrackType::Info:
                 MBoxClickSounds::render (track.m_infoClicks, m_clickSounds->getInfo (false), m_clickSounds->getInfo (true),
@@ -532,7 +706,8 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         }
 
         for (int bus = 0; bus < numberOfMixBus; ++bus)
-            mixIntoBus (track, bus, soloActive[(size_t) bus], gain, numFrames);
+            mixIntoBus (track, bus, soloActive[(size_t) bus], gain, numFrames,
+                        taps != nullptr ? taps->m_postInserts[(size_t) bus] : nullptr, bank, slot, offset);
     }
 
     // Metronome, delayed by the playlist latency like every other path
@@ -540,8 +715,11 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
     auto* click = m_clickBuffer.getWritePointer (0);
     const auto metronomeState = playing ? song.m_metronomeState.load (std::memory_order_relaxed) : MetronomeState::Off;
 
+    // An analysis playback has its own count-in, before the analysis start
+    const auto& countIn = m_analysisActive ? m_plan->m_countInClicks : song.m_countInClicks;
+
     if (metronomeState != MetronomeState::Off)
-        MBoxClickSounds::render (song.m_countInClicks, m_clickSounds->getMetronome (false), m_clickSounds->getMetronome (true),
+        MBoxClickSounds::render (countIn, m_clickSounds->getMetronome (false), m_clickSounds->getMetronome (true),
                                  m_position - m_active->m_totalLatency, numFrames, click);
 
     if (metronomeState == MetronomeState::On)
@@ -573,6 +751,9 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
 
         float* busChannels[] = { left, right };
         m_active->m_masterChains[(size_t) bus]->process (busChannels, numFrames);
+
+        if (capturing)
+            captureTo (m_plan->m_masters[(size_t) bus], busChannels, numFrames, offset, 0, 0);
 
         // Master volume (smoothed) and balance
         const auto startGain = settings.m_currentMasterGain;
@@ -648,7 +829,7 @@ void MBoxRenderer::renderClip (const MBoxSongPlayer& song, const MBoxSongPlayer:
 // Runs a track through one bus's inserts, then adds it to the bus with its smoothed volume, its
 // pan (mono sources) or balance (stereo sources), and a per-frame gain (the transport fade)
 void MBoxRenderer::mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, const float* gainRamp,
-                               int numFrames) noexcept
+                               int numFrames, MBoxAnalysisTap* tap, int bank, int slot, int offset) noexcept
 {
     auto& mix = *track.m_mix[(size_t) busIndex];
     auto& inserts = *track.m_inserts[(size_t) busIndex];
@@ -658,6 +839,9 @@ void MBoxRenderer::mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool 
         m_insertBuffer.copyFrom (ch, 0, m_trackBuffer, ch, 0, numFrames);
 
     inserts.process (m_insertBuffer.getArrayOfWritePointers(), numFrames);
+
+    // After the inserts, before the fader (and before the transport fade)
+    captureTo (tap, m_insertBuffer.getArrayOfReadPointers(), numFrames, offset, bank, slot);
 
     const bool silenced = mix.m_mute.load (std::memory_order_relaxed)
                        || (soloActive && ! mix.m_solo.load (std::memory_order_relaxed));
@@ -816,6 +1000,7 @@ void MBoxRenderer::chaseMidi (const MBoxSongPlayer& song, std::int64_t frame) no
 // chase the MIDI state there, and evaluate the lights there at once
 void MBoxRenderer::transportJumped() noexcept
 {
+    ++m_transportGeneration;
     queueMidi (allNotesOff, nullptr, 0);
     m_midiChasePending = true;
     m_dmxEvaluateNow = true;
