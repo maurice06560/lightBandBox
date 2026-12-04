@@ -503,6 +503,34 @@ void MBoxAnalysisResultAccumulator::fill (const Frame& frame, const MBoxAnalysis
     }
 }
 
+void MBoxAnalysisResultAccumulator::truncate (std::int64_t end, double endTick)
+{
+    for (auto& set : m_sets)
+    {
+        // The summary keeps its one frame, empty if need be
+        const size_t keep = &set == &m_sets.front() ? 1 : 0;
+
+        while (set.m_frames.size() > keep && set.m_frames.back().m_start >= end)
+            set.m_frames.pop_back();
+
+        if (! set.m_frames.empty() && set.m_frames.back().m_end > end)
+        {
+            auto& frame = set.m_frames.back();
+            frame.m_end = juce::jmax (frame.m_start, end);
+            frame.m_endTick = endTick;
+            frame.m_truncated = true;
+        }
+
+        while (set.m_boundaries.size() > set.m_frames.size() + 1)
+            set.m_boundaries.pop_back();
+
+        if (! set.m_boundaries.empty() && ! set.m_frames.empty())
+            set.m_boundaries.back() = set.m_frames.back().m_end;
+    }
+
+    m_endTick = juce::jmin (m_endTick, (std::int64_t) std::llround (endTick));
+}
+
 MBoxAnalysisSummary MBoxAnalysisResultAccumulator::makeSummary() const
 {
     MBoxAnalysisSummary summary;
@@ -537,6 +565,7 @@ std::vector<MBoxAnalysisFrame> MBoxAnalysisResultAccumulator::makeFrames() const
             out.m_aggregationMode = set.m_configuration.m_mode;
             std::tie (out.m_bank, out.m_slot) = getSlotAt (frame.m_start);
             out.m_quality = frame.m_discontinuous ? MBoxAnalysisQuality::Discontinuous
+                          : frame.m_truncated     ? MBoxAnalysisQuality::Incomplete
                           : frame.m_hasData       ? MBoxAnalysisQuality::Valid
                                                   : MBoxAnalysisQuality::InsufficientData;
             fill (frame, set.m_configuration, out.m_measurements, out.m_frequencyBands, out.m_spectra);

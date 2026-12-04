@@ -37,7 +37,8 @@ public:
         Track,
         Tempo,
         Signature,
-        Bankslots
+        Bankslots,
+        Analysis
     };
 
     struct Listener
@@ -74,6 +75,16 @@ public:
 
         // A panel asks the list editor to show a tab and select the entry at a position
         virtual void showInList (ListTab, const Bar&) {}
+
+        // Analysis mode, its range, or the running analysis (state, progress) changed
+        virtual void sessionAnalysisChanged() {}
+
+        // An analysis was saved (from this UI or a TCP client): its results can be shown
+        virtual void sessionAnalysisCompleted (std::int64_t /*sessionId*/) {}
+
+        // A panel asks for an analysis session's results, or a profile, to be shown
+        virtual void showAnalysisResults (std::int64_t /*sessionId*/) {}
+        virtual void showAnalysisProfile (std::int64_t /*profileId*/) {}
     };
 
     explicit Session (MBoxCoreAudio& core);
@@ -253,6 +264,47 @@ public:
     bool isTunerOn() const;
     int getTunerInput() const;
 
+    //==========================================================================
+    // Analysis mode (Docs/AnalysisUIPlan.md §2). In the mode the edit cursor is the analysis
+    // start and the end is set apart; once it is, the song is armed and play() runs the
+    // analysis. Stop ends it early (what was captured is kept); pause is refused. Editing is
+    // locked while in the mode (live mixing excepted).
+    bool isAnalysisMode() const noexcept  { return m_analysisMode; }
+    // Why the mode can't be entered now, or empty when it can: stopped, the song loaded, the
+    // tuner off, no analysis running
+    juce::String getAnalysisModeBlocker() const;
+    // Entering resets the song's analysis configuration to the default one (the taps of bus 1,
+    // with the tracks' instruments) and clears the end. Leaving disarms the song; while an
+    // analysis captures, it is stopped first (its results are kept).
+    juce::Result setAnalysisMode (bool on);
+
+    // The analysis start: the edit cursor
+    const Bar& getAnalysisStart() const noexcept  { return m_cursor; }
+    const std::optional<Bar>& getAnalysisEnd() const noexcept  { return m_analysisEnd; }
+    // Sets (and arms) or clears (and disarms) the end. It must be at least a bar after the start
+    // and inside the song's locators, and the start inside them too.
+    juce::Result setAnalysisEnd (std::optional<Bar> end);
+    // The valid end nearest to a wanted one (at least a bar after the start, at most the right
+    // locator), or nullopt when the start leaves no room
+    std::optional<Bar> constrainAnalysisEnd (const Bar& wanted);
+    // True once the end is set, while stopped and idle: play() starts the analysis
+    bool canStartAnalysis() const;
+
+    // The running (or last) analysis, as of the library's events
+    MBoxAnalysisState getAnalysisState() const noexcept  { return m_analysisState; }
+    const MBoxAnalysisProgress& getAnalysisProgress() const noexcept  { return m_analysisProgress; }
+    // From the start of playback (count-in included) until the capture ends
+    bool isAnalysisCapturing() const noexcept;
+    // Anything from preparing to persisting
+    bool isAnalysisBusy() const noexcept;
+
+    // The instrument of an audio or physical track of the selected song (refused while playing)
+    juce::Result setTrackInstrument (int trackId, MBoxInstrumentType instrument);
+
+    // Asks the main window to show a session's results or a profile
+    void showAnalysisResults (std::int64_t sessionId);
+    void showAnalysisProfile (std::int64_t profileId);
+
     // The data folder the library uses (ONE_BOX_DATA_DIR, or <user home>/OneBox)
     juce::File getDataDirectory() const;
 
@@ -297,6 +349,15 @@ private:
     juce::String m_copiedMixSong;  // for messages
 
     MBoxTransportInfo m_transport;
+
+    void handleAnalysisEvent (const juce::String& name, const juce::var& data);
+    // Leaves the mode after the analysis ended (completed, cancelled or failed)
+    void endAnalysisMode();
+
+    bool m_analysisMode { false };
+    std::optional<Bar> m_analysisEnd;
+    MBoxAnalysisState m_analysisState { MBoxAnalysisState::Idle };
+    MBoxAnalysisProgress m_analysisProgress;
 
     juce::String m_status;
     bool m_statusIsError { false };

@@ -170,10 +170,12 @@ public:
 
     // Writes every result of a session, its session taps' statistics and its completed state,
     // in one transaction: nothing is written if anything fails. The tap results' m_tapId are
-    // session tap ids. Fills the results' and frames' ids.
+    // session tap ids. Fills the results' and frames' ids. stoppedEnd (sample, tick): the
+    // capture was stopped early, and the session's range now ends there.
     juce::Result persistResults (std::int64_t sessionId, std::vector<MBoxAnalysisResult>& results,
                                  std::vector<MBoxCrossTrackAnalysisResult>& crossTrack,
-                                 MBoxAnalysisQuality quality, std::uint64_t droppedBlocks, std::uint64_t droppedSamples);
+                                 MBoxAnalysisQuality quality, std::uint64_t droppedBlocks, std::uint64_t droppedSamples,
+                                 std::optional<std::pair<std::int64_t, std::int64_t>> stoppedEnd = std::nullopt);
 
     std::optional<MBoxAnalysisSessionInfo> getSessionInfo (std::int64_t sessionId);
     // Newest first

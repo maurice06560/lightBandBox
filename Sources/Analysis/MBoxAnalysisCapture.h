@@ -129,6 +129,7 @@ struct MBoxAnalysisCapturePlan
     // Written by the audio thread
     std::atomic<bool> m_started { false };
     std::atomic<bool> m_finished { false };   // set after the last captured block was pushed (release)
+    std::atomic<std::int64_t> m_stoppedAt { -1 };   // a Stop ended the capture early at this render frame (set before m_finished)
     std::atomic<int> m_interruption { None };
     std::atomic<std::int64_t> m_position { 0 };
 };

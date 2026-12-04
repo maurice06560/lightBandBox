@@ -1,6 +1,8 @@
 #include "MBoxAnalyzer.h"
 #include "MBoxAnalysisJson.h"
 
+#include <set>
+
 namespace
 {
     constexpr int captureSeconds = 2;             // each tap's ring buffer (spec §4.5)
@@ -9,6 +11,32 @@ namespace
     constexpr int maxFramesPerLayout = 200000;
 
     juce::var makeObject()  { return juce::var (new juce::DynamicObject()); }
+
+    // A masking source measures the common mix bands too, from its profile's first FFT (or
+    // from one added for them)
+    void addMixBands (MBoxAnalysisProfile& profile)
+    {
+        auto& algorithms = profile.m_algorithmConfigurations;
+        const auto hasFft = std::any_of (algorithms.begin(), algorithms.end(), [] (const auto& a)
+        {
+            return a.m_enabled && a.m_algorithmType == MBoxAnalysisAlgorithmType::FFT;
+        });
+
+        if (! hasFft)
+        {
+            MBoxAnalysisAlgorithmConfiguration fft;
+            fft.m_algorithmConfigurationId = analysisMixBandsFftAlgorithmId;
+            fft.m_algorithmType = MBoxAnalysisAlgorithmType::FFT;
+            fft.m_fftSize = 4096;
+            algorithms.push_back (fft);
+        }
+
+        MBoxAnalysisAlgorithmConfiguration bands;
+        bands.m_algorithmConfigurationId = analysisMixBandsAlgorithmId;
+        bands.m_algorithmType = MBoxAnalysisAlgorithmType::FrequencyBand;
+        bands.m_frequencyBands = getAnalysisMixBands();
+        algorithms.push_back (bands);
+    }
 
     void set (juce::var& object, const juce::Identifier& name, const juce::var& value)
     {
@@ -268,6 +296,7 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
     // The taps
     auto session = std::make_unique<MBoxAnalysisSession>();
     session->m_configuration = configuration;
+    session->m_timeline = timeline;
     const auto totalLatency = (std::int64_t) request.m_player->m_totalLatency;
     const auto slotLatency = (std::int64_t) request.m_player->m_maxSlotLatency;
     const auto capacity = captureSeconds * (int) timeline.getSampleRate();
@@ -280,6 +309,13 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
     MBoxAnalysisResultRepository::NewSession record;
     std::vector<MBoxAnalysisProfile> tapProfiles;
     std::int64_t maxOffset = 0;
+
+    // The sources of masking analyses also measure the common mix bands
+    std::set<std::int64_t> crossTrackSources;
+
+    for (const auto& x : configuration.m_crossTrack)
+        if (x.m_enabled)
+            crossTrackSources.insert (x.m_sourceTapIds.begin(), x.m_sourceTapIds.end());
 
     for (auto tap : configuration.m_taps)
     {
@@ -349,6 +385,25 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
             return fail ("No analysis profile " + juce::String (tap.m_profileId) + " for " + sourceName);
 
         tap.m_profileVersion = profile->m_version;
+
+        // A track tap left generic follows its track's instrument (one set explicitly wins)
+        if (tap.m_instrumentType == MBoxInstrumentType::Unknown && tap.m_trackId != 0)
+        {
+            if (const auto* track = song.getTrack (tap.m_trackId); track != nullptr && track->getInstrumentType() != MBoxInstrumentType::Unknown)
+            {
+                if (const auto id = profiles.findDefaultProfileId (track->getInstrumentType(), tap.m_analysisPoint); id != 0)
+                {
+                    if (auto own = profiles.getProfile (id, 0))
+                    {
+                        tap.m_instrumentType = track->getInstrumentType();
+                        tap.m_profileId = id;
+                        tap.m_profileVersion = own->m_version;
+                        profile = std::move (own);
+                    }
+                }
+            }
+        }
+
         session->m_taps.push_back (std::make_unique<MBoxAnalysisTap> (tap, numChannels, offset, startFrame, endFrame, capacity));
         *slot = session->m_taps.back().get();
         session->m_sourceNames.push_back (sourceName.toStdString());
@@ -362,6 +417,10 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
         sessionTap.m_effectiveLatencySamples = offset;
         sessionTap.m_profileSnapshotJson = MBoxAnalysisJson::toCompactString (MBoxAnalysisJson::toJson (*profile));
         record.m_taps.push_back (sessionTap);
+
+        if (tap.m_tapId != 0 && crossTrackSources.count (tap.m_tapId) > 0)
+            addMixBands (*profile);
+
         tapProfiles.push_back (std::move (*profile));
     }
 
@@ -560,6 +619,19 @@ void MBoxAnalyzer::update()
 
 void MBoxAnalyzer::finishCapture()
 {
+    // Stopped before any tap heard the analysis range: nothing to keep
+    if (const auto stoppedAt = m_session->m_plan.m_stoppedAt.load(); stoppedAt >= 0)
+    {
+        const auto anyAudio = std::any_of (m_session->m_taps.begin(), m_session->m_taps.end(),
+                                           [&] (const auto& tap) { return stoppedAt - tap->getLatencyOffset() > tap->getStart(); });
+
+        if (! anyAudio)
+        {
+            cancel ("The analysis was stopped before its start");
+            return;
+        }
+    }
+
     // The audio thread published the end after its last push: the worker can drain
     m_session->m_worker.requestDrain();
     m_renderer.setCapturePlan (nullptr);
@@ -575,6 +647,28 @@ void MBoxAnalyzer::finalizeAndPersist()
     auto crossTrack = std::make_shared<std::vector<MBoxCrossTrackAnalysisResult>>();
     auto quality = MBoxAnalysisQuality::Valid;
     std::uint64_t droppedBlocks = 0, droppedSamples = 0;
+
+    // Stopped early: each tap heard the song up to the stop minus its latency offset. The
+    // session ends where every tap still has audio.
+    std::optional<std::pair<std::int64_t, std::int64_t>> stoppedEnd;   // (sample, tick)
+
+    if (const auto stoppedAt = session.m_plan.m_stoppedAt.load(); stoppedAt >= 0 && session.m_timeline.has_value())
+    {
+        auto sessionEnd = session.m_info.m_endSample;
+
+        for (size_t i = 0; i < session.m_contexts.size(); ++i)
+        {
+            const auto& tap = *session.m_taps[i];
+            const auto end = juce::jlimit (tap.getStart(), tap.getEnd(), stoppedAt - tap.getLatencyOffset());
+            session.m_contexts[i]->truncate (end, session.m_timeline->framesToTicks (end));
+            sessionEnd = juce::jmin (sessionEnd, end);
+        }
+
+        stoppedEnd = std::make_pair (sessionEnd, (std::int64_t) std::llround (session.m_timeline->framesToTicks (sessionEnd)));
+        session.m_info.m_endSample = stoppedEnd->first;
+        session.m_info.m_endTick = stoppedEnd->second;
+        quality = MBoxAnalysisQuality::Incomplete;
+    }
 
     for (size_t i = 0; i < session.m_contexts.size(); ++i)
     {
@@ -618,14 +712,14 @@ void MBoxAnalyzer::finalizeAndPersist()
     juce::WeakReference<MBoxAnalyzer> weakThis (this);
     const auto file = m_database.getFile();
 
-    m_persistence.addJob ([weakThis, file, sessionId, results, crossTrack, quality, droppedBlocks, droppedSamples]
+    m_persistence.addJob ([weakThis, file, sessionId, results, crossTrack, quality, droppedBlocks, droppedSamples, stoppedEnd]
     {
         MBoxSqlite::Database connection;
         auto result = connection.open (file);
 
         if (result.wasOk())
             result = MBoxAnalysisResultRepository (connection).persistResults (sessionId, *results, *crossTrack, quality,
-                                                                               droppedBlocks, droppedSamples);
+                                                                               droppedBlocks, droppedSamples, stoppedEnd);
 
         juce::MessageManager::callAsync ([weakThis, sessionId, result]
         {
@@ -727,43 +821,72 @@ std::vector<MBoxAnalysisTapConfiguration> MBoxAnalyzer::getAvailableTaps (const 
     MBoxAnalysisProfileRepository profiles (m_database.getConnection());
     const auto generic = profiles.findDefaultProfileId (MBoxInstrumentType::Unknown, MBoxAnalysisPoint::DIInput);
 
-    auto add = [&] (MBoxAnalysisSourceType source, int trackId, int bus, MBoxAnalysisPoint point, const juce::String& name)
+    // The profile of an instrument at a point (its own, its family's, or the generic one)
+    auto add = [&] (MBoxAnalysisSourceType source, int trackId, int bus, MBoxAnalysisPoint point, MBoxInstrumentType instrument,
+                    const juce::String& name)
     {
         MBoxAnalysisTapConfiguration tap;
         tap.m_sourceType = source;
         tap.m_trackId = trackId;
         tap.m_bus = bus;
         tap.m_analysisPoint = point;
-        tap.m_profileId = point == MBoxAnalysisPoint::PostMasterInserts
-                              ? profiles.findDefaultProfileId (MBoxInstrumentType::MixBus, point) : generic;
-        tap.m_instrumentType = point == MBoxAnalysisPoint::PostMasterInserts ? MBoxInstrumentType::MixBus : MBoxInstrumentType::Unknown;
+        tap.m_instrumentType = instrument;
+        tap.m_profileId = instrument == MBoxInstrumentType::Unknown ? generic : profiles.findDefaultProfileId (instrument, point);
+
+        if (tap.m_profileId == 0)
+            tap.m_profileId = generic;
+
         tap.m_sourceName = name.toStdString();
         taps.push_back (tap);
     };
 
     for (const auto& track : song.getTracks())
     {
+        const auto instrument = track->getInstrumentType();
+
         if (track->getType() == TrackType::Physical)
         {
-            add (MBoxAnalysisSourceType::PhysicalTrack, track->getId(), 1, MBoxAnalysisPoint::DIInput, track->getName());
-            add (MBoxAnalysisSourceType::PhysicalTrack, track->getId(), 1, MBoxAnalysisPoint::PostBankSlot, track->getName());
+            add (MBoxAnalysisSourceType::PhysicalTrack, track->getId(), 1, MBoxAnalysisPoint::DIInput, instrument, track->getName());
+            add (MBoxAnalysisSourceType::PhysicalTrack, track->getId(), 1, MBoxAnalysisPoint::PostBankSlot, instrument, track->getName());
 
             for (int bus = 1; bus <= numberOfMixBus; ++bus)
-                add (MBoxAnalysisSourceType::PhysicalTrack, track->getId(), bus, MBoxAnalysisPoint::PostTrackInserts, track->getName());
+                add (MBoxAnalysisSourceType::PhysicalTrack, track->getId(), bus, MBoxAnalysisPoint::PostTrackInserts, instrument, track->getName());
         }
         else if (track->getType() == TrackType::Audio)
         {
-            add (MBoxAnalysisSourceType::AudioTrack, track->getId(), 1, MBoxAnalysisPoint::WAVSource, track->getName());
+            add (MBoxAnalysisSourceType::AudioTrack, track->getId(), 1, MBoxAnalysisPoint::WAVSource, instrument, track->getName());
 
             for (int bus = 1; bus <= numberOfMixBus; ++bus)
-                add (MBoxAnalysisSourceType::AudioTrack, track->getId(), bus, MBoxAnalysisPoint::PostTrackInserts, track->getName());
+                add (MBoxAnalysisSourceType::AudioTrack, track->getId(), bus, MBoxAnalysisPoint::PostTrackInserts, instrument, track->getName());
         }
     }
 
     for (int bus = 1; bus <= numberOfMixBus; ++bus)
-        add (MBoxAnalysisSourceType::Master, 0, bus, MBoxAnalysisPoint::PostMasterInserts, "Master " + juce::String (bus));
+        add (MBoxAnalysisSourceType::Master, 0, bus, MBoxAnalysisPoint::PostMasterInserts, MBoxInstrumentType::MixBus,
+             "Master " + juce::String (bus));
 
     return taps;
+}
+
+void MBoxAnalyzer::addDefaultCrossTrack (MBoxAnalysisConfiguration& configuration)
+{
+    configuration.m_crossTrack.clear();
+    std::vector<const MBoxAnalysisTapConfiguration*> sources;
+
+    for (const auto& tap : configuration.m_taps)
+        if (tap.m_tapId != 0 && tap.m_bus == 1 && tap.m_analysisPoint == MBoxAnalysisPoint::PostTrackInserts)
+            sources.push_back (&tap);
+
+    for (size_t a = 0; a < sources.size(); ++a)
+    {
+        for (size_t b = a + 1; b < sources.size(); ++b)
+        {
+            MBoxCrossTrackAnalysisConfiguration x;
+            x.m_name = sources[a]->m_sourceName + " / " + sources[b]->m_sourceName;
+            x.m_sourceTapIds = { sources[a]->m_tapId, sources[b]->m_tapId };
+            configuration.m_crossTrack.push_back (std::move (x));
+        }
+    }
 }
 
 MBoxAnalysisConfiguration MBoxAnalyzer::makeDefaultConfiguration (const juce::String& playlist, const MBoxSong& song)

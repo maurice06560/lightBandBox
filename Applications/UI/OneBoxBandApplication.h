@@ -21,6 +21,10 @@ class StartupSplash;
 // Command line: --snapshot <file.png> renders the main window into a PNG once the first song
 // has loaded (or after 10 s), then quits; with --banks, the Banks window; with --track <n>, with
 // the song's n-th track selected and the Track tab shown. For checking the layout without a screen.
+// --no-audio runs the library without an audio device (its null device). Analysis snapshots:
+// --analysis-mode (bars 2 to 6 set in analysis mode), --analysis-run [tab] (runs that analysis,
+// then renders its results window at a tab: overview, timeline, spectrum or masking),
+// --analysis-profiles (the Profiles window), --analysis-tab (the editor's Analysis tab).
 //
 // Plugin scans start the app again as a scanner worker (see MBoxPluginScanner.h): that copy
 // shows nothing and quits when the scan is over.
@@ -50,6 +54,11 @@ private:
     juce::File m_snapshotFile;
     bool m_snapshotBanks = false;
     int m_snapshotTrack = 0;   // --track n: the selected song's n-th track (1-based) in the Track tab
+    bool m_noAudio = false;
+    juce::String m_snapshotAnalysis;   // "", "mode", "run", "profiles", "tab"
+    int m_snapshotResultsTab = 0;
+    void snapshotAnalysisWhenDone (int attemptsLeft);
+    void writeSnapshot (juce::Component& content);
     std::unique_ptr<MBoxPluginScannerWorker> m_scannerWorker;  // only in a scanner worker process
     std::unique_ptr<StartupSplash> m_splash;
     std::unique_ptr<MBoxCoreAudio> m_core;

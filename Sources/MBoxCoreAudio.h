@@ -238,6 +238,9 @@ class MBOX_EXPORT MBoxCoreAudio {
     // transport is stopped or paused, through the slot at the transport position. Saved, and
     // applied live. Fails for a track that isn't a physical track.
     MBoxResult setTrackMonitor (int trackId, bool on);
+    // The instrument an audio or physical track of the selected song plays: the analysis
+    // measures its capture points with that instrument's profiles. Saved; audio is unaffected.
+    MBoxResult setTrackInstrument (int trackId, MBoxInstrumentType instrument);
     MBoxResult setBusVolume (int bus, double volumeDb);
     MBoxResult setBusBalance (int bus, double balance);
     MBoxResult setMetronomeVolume (int bus, double volumeDb);
@@ -366,6 +369,10 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setAnalysisConfiguration (MBoxAnalysisConfiguration& configuration);
     MBoxResult setAnalysisRange (const std::string& playlistName, const std::string& songName,
                                  const std::string& start, const std::string& end);
+    // Replaces the song's configuration with the default one (keeping its id, name and the ids
+    // of the capture points it keeps): the taps of bus 1 with their tracks' instruments, the
+    // masking pairs, the locators as range. Disarms the song. Refused while an analysis runs.
+    MBoxResult resetAnalysisConfiguration (const std::string& playlistName, const std::string& songName);
     // Every capture point the song offers, with default profiles (not a configuration)
     std::vector<MBoxAnalysisTapConfiguration> getAvailableAnalysisTaps (const std::string& playlistName, const std::string& songName) const;
     // Sets a tap's instrument and profile (profileId 0: the instrument's built-in profile for

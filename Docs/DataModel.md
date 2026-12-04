@@ -131,6 +131,7 @@ class MBoxTrack                      // abstract; getType(), clone()
 {
     int          m_id { 1 };         // unique in its song; how mixes and the protocol refer to it
     juce::String m_name;
+    MBoxInstrumentType m_instrumentType { MBoxInstrumentType::Unknown };   // for the analysis
 };
 
 class MBoxAudioTrack : public MBoxTrack        // a 44100 Hz, 16-bit stereo WAV
@@ -177,6 +178,10 @@ struct MBoxDmxCue                              // one channel of one universe
 - A physical track's input goes through the bank slot active at the playhead: the last entry
   at or before it, or the first entry before any. Then to its DI output (if any), then to the
   mixes.
+- The instrument (`m_instrumentType`, saved as `instrument`, e.g. `"kick"`, only when not
+  `unknown`): what an audio or physical track plays. The analysis measures the track's capture
+  points with that instrument's profiles (`Docs/AnalysisUIPlan.md`); audio is unaffected. A
+  missing or unknown name reads as `unknown` ("generic"). Set with `setTrackInstrument()`.
 - Input monitoring (`m_monitored`, saved as `monitor`, the "I" button of the arrangement): the
   input is also heard while the transport is stopped or paused, through the slot at the
   transport position. It's a track setting, not per bus; `setTrackMonitor()` applies it live.

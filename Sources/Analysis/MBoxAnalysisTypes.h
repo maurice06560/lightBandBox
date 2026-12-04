@@ -117,6 +117,10 @@ MBOX_EXPORT bool fromString (const std::string&, MBoxMeasurementUnit&);
 MBOX_EXPORT bool fromString (const std::string&, MBoxChannelScope&);
 MBOX_EXPORT bool fromString (const std::string&, MBoxSpectrumRepresentation&);
 
+// The instrument a track name suggests, from whole words, case-insensitive: "Kick In" -> kick,
+// "Gtr Clean L" -> cleanGuitar, "BVs" -> backingVocal. Unknown when no word matches.
+MBOX_EXPORT MBoxInstrumentType suggestInstrumentType (const std::string& trackName);
+
 //==============================================================================
 // Configuration: profiles
 //==============================================================================
@@ -127,6 +131,13 @@ struct MBOX_EXPORT MBoxFrequencyBand
     double m_minFrequency { 0.0 };  // Hz, m_minFrequency < m_maxFrequency <= Nyquist
     double m_maxFrequency { 0.0 };
 };
+
+// Masking (cross-track) analyses compare their sources on one common set of bands, the "mix
+// bands", which each source tap measures besides its profile's own. Those band measurements
+// carry this algorithm id (the FFT added for a profile without one, the next id).
+constexpr std::int64_t analysisMixBandsAlgorithmId = -1000;
+constexpr std::int64_t analysisMixBandsFftAlgorithmId = -1001;
+MBOX_EXPORT std::vector<MBoxFrequencyBand> getAnalysisMixBands();
 
 // Typed parameters of an algorithm. Only the fields of its own type are used and saved.
 struct MBOX_EXPORT MBoxAnalysisAlgorithmParameters

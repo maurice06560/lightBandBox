@@ -36,8 +36,15 @@ public:
 
     void showAudioDevice();
     void showBanks();
+    /** Opens (or switches) the Analysis results window on a session. */
+    void showAnalysisResults (std::int64_t sessionId) override;
+    /** Opens the Profiles window on a profile (0: the current or first one). */
+    void showAnalysisProfile (std::int64_t profileId) override;
     /** Switches the tuner on (opening its window) or off. */
     void toggleTuner();
+    /** The analysis windows' content, once shown (for snapshots). */
+    juce::Component* getAnalysisResultsContent() const  { return m_resultsWindow != nullptr ? m_resultsWindow->getContent() : nullptr; }
+    juce::Component* getAnalysisProfilesContent() const { return m_profilesWindow != nullptr ? m_profilesWindow->getContent() : nullptr; }
     /** The Banks window's content, once it has been shown (for snapshots). */
     juce::Component* getBanksContent() const  { return m_banksWindow != nullptr ? m_banksWindow->getContent() : nullptr; }
 
@@ -53,6 +60,8 @@ private:
     void showInList (Session::ListTab, const Bar&) override;
     /** Shows the Tuner window while the tuner is on, whoever switched it (this UI or TCP). */
     void sessionTunerChanged() override;
+    /** A completed analysis of the selected song opens its results. */
+    void sessionAnalysisCompleted (std::int64_t sessionId) override;
 
     Session& m_session;
     PluginWindows m_pluginWindows { m_session };   // before the panels that open them
@@ -67,7 +76,7 @@ private:
     bool m_browserShown = true;
     bool m_editorShown = true;
 
-    std::unique_ptr<ui::Window> m_audioWindow, m_banksWindow, m_tunerWindow;
+    std::unique_ptr<ui::Window> m_audioWindow, m_banksWindow, m_tunerWindow, m_resultsWindow, m_profilesWindow;
     juce::TooltipWindow m_tooltips { this, 600 };
     // Last, so it goes first: its callback uses the members above.
     ControlSpaceMonitor m_controlSpace { *this, [this] { m_session.playFromCursor(); } };

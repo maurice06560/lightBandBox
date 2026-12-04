@@ -1,6 +1,8 @@
 #include "MBoxAnalysisSession.h"
 
+#include <algorithm>
 #include <cmath>
+#include <deque>
 #include <map>
 
 //==============================================================================
@@ -306,17 +308,41 @@ MBoxCrossTrackAnalysisResult makeCrossTrackResult (const MBoxCrossTrackAnalysisC
     summary.m_startTick = sources[0]->m_summary.m_startTick;
     summary.m_endTick = sources[0]->m_summary.m_endTick;
 
+    // The common mix bands when every source measured them; otherwise the bands the sources'
+    // profiles have in common
+    const auto hasMixBands = [] (const std::vector<MBoxFrequencyBandMeasurement>& list)
+    {
+        return std::any_of (list.begin(), list.end(), [] (const auto& b) { return b.m_algorithmConfigurationId == analysisMixBandsAlgorithmId; });
+    };
+
+    const auto useMixBands = std::all_of (sources.begin(), sources.end(), [&] (const auto* source) { return hasMixBands (source->m_summary.m_frequencyBands); });
+    std::deque<std::vector<MBoxFrequencyBandMeasurement>> filtered;   // stable addresses
+
+    const auto bandsOf = [&] (const std::vector<MBoxFrequencyBandMeasurement>& list) -> const std::vector<MBoxFrequencyBandMeasurement>*
+    {
+        if (! useMixBands)
+            return &list;
+
+        auto& out = filtered.emplace_back();
+
+        for (const auto& b : list)
+            if (b.m_algorithmConfigurationId == analysisMixBandsAlgorithmId)
+                out.push_back (b);
+
+        return &out;
+    };
+
     std::vector<const std::vector<MBoxFrequencyBandMeasurement>*> bands;
 
     for (const auto* source : sources)
-        bands.push_back (&source->m_summary.m_frequencyBands);
+        bands.push_back (bandsOf (source->m_summary.m_frequencyBands));
 
     crossTrackOf (bands, summary.m_measurements, summary.m_frequencyBands, summary.m_startSample, summary.m_endSample);
 
     // Frames at the same song positions (every tap is latency compensated, so they align)
     for (const auto& frame : sources[0]->m_frames)
     {
-        std::vector<const std::vector<MBoxFrequencyBandMeasurement>*> frameBands { &frame.m_frequencyBands };
+        std::vector<const std::vector<MBoxFrequencyBandMeasurement>*> frameBands { bandsOf (frame.m_frequencyBands) };
 
         for (size_t s = 1; s < sources.size(); ++s)
         {
@@ -329,7 +355,7 @@ MBoxCrossTrackAnalysisResult makeCrossTrackResult (const MBoxCrossTrackAnalysisC
             if (it == others.end())
                 break;
 
-            frameBands.push_back (&it->m_frequencyBands);
+            frameBands.push_back (bandsOf (it->m_frequencyBands));
         }
 
         if (frameBands.size() != sources.size())

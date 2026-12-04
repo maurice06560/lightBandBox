@@ -64,6 +64,10 @@ public:
     // A song's configuration when it has none saved: the locators, 250 ms / measure / whole
     // range aggregations, and the taps of bus 1 (inputs, slots, WAVs, inserts, master)
     MBoxAnalysisConfiguration makeDefaultConfiguration (const juce::String& playlist, const MBoxSong& song);
+    // Replaces the masking analyses with one per pair of track taps after inserts in bus 1,
+    // compared on the common mix bands. Only taps with a saved id (once the configuration is
+    // saved) are paired.
+    static void addDefaultCrossTrack (MBoxAnalysisConfiguration& configuration);
 
 private:
     void setState (MBoxAnalysisState state, const juce::String& error = {});

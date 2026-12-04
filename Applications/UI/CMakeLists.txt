@@ -32,6 +32,11 @@ target_sources(OneBoxBand
         SubmixPanel.cpp
         AudioDevicePanel.cpp
         TunerPanel.cpp
+        AnalysisTab.cpp
+        AnalysisResultsWindow.cpp
+        AnalysisResultsModel.cpp
+        AnalysisResultsViews.cpp
+        AnalysisProfilesWindow.cpp
         BanksEditor.cpp
         PluginMenu.cpp
         PluginWindows.cpp

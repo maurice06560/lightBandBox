@@ -21,6 +21,9 @@
     The horizontal axis is in beats (constant tempo = constant speed), so bars of different
     signatures have different widths, as in Logic.
 
+    Analysis mode (Docs/AnalysisUIPlan.md §2): the edit cursor is red (the analysis start); a drag in
+    the ruler sets the analysis end, its flag can be dragged, and outside the range is darkened.
+
     Click: select a track / move the edit cursor. Drag a WAV region left or right to move it (smoothly, to the
     tick; hold Shift to snap to beats). Double-click a lane to add an entry there (tempo, signature,
     bankslot switch, cue clicks, a MIDI note, a DMX fade) or to place a WAV; double-click a track header to rename the track.
@@ -73,6 +76,7 @@ private:
     };
 
     void sessionChanged() override;
+    void sessionAnalysisChanged() override  { repaint(); }
 
     /** Track headers show the volume and mute / solo; muted regions are greyed. */
 
@@ -167,6 +171,21 @@ private:
     };
 
     std::optional<WavDrag> m_wavDrag;
+
+    /** Analysis mode: a drag in the ruler sets the analysis end (or moves it, from its flag). */
+    struct AnalysisDrag
+    {
+        bool active = false;   // past the 3-pixel threshold (or grabbed by the end flag)
+        std::optional<Bar> preview;
+    };
+
+    std::optional<AnalysisDrag> m_analysisDrag;
+    /** The analysis end drawn: the drag's preview while dragging, else the session's. */
+    std::optional<Bar> shownAnalysisEnd() const;
+    /** The analysis end flag's x, if any end is shown. */
+    std::optional<float> analysisEndX() const;
+    /** The end under a ruler drag: snapped to beats (to bars with Shift), constrained by the session. */
+    std::optional<Bar> analysisEndAt (const juce::MouseEvent&);
     double m_scrollBeats = 0.0;
     int m_scrollY = 0;
     float m_lastPlayheadX = -1.0f;

@@ -19,6 +19,7 @@ public:
         testRendererCapture();
         testSessions();
         testMusicalAndCrossTrack();
+        testInstruments();
         testCaptureOverhead();
         testDisabledAnalysis();
     }
@@ -232,7 +233,7 @@ private:
             expect (renderer.isCapturePlanReleased (plan.get()));
         }
 
-        beginTest ("A transport command during the capture interrupts it");
+        beginTest ("A transport command other than Stop during the capture interrupts it");
         {
             auto wavTap = makeTap (MBoxAnalysisPoint::WAVSource, 2);
             auto plan = makePlan (wavTap.get(), nullptr, nullptr);
@@ -242,7 +243,7 @@ private:
 
             renderer.playAnalysis();
             MBoxTest::render (renderer, 4096);
-            renderer.stop();
+            renderer.pause();
             MBoxTest::render (renderer, 4096);
 
             expectEquals (plan->m_interruption.load(), (int) MBoxAnalysisCapturePlan::Transport);
@@ -254,6 +255,45 @@ private:
             renderer.setCapturePlan (nullptr);
             MBoxTest::render (renderer, 1);
             expect (renderer.isCapturePlanReleased (plan.get()));
+        }
+
+        beginTest ("Stop during the capture finishes it early at the stop position");
+        {
+            auto wavTap = makeTap (MBoxAnalysisPoint::WAVSource, 2);
+            auto plan = makePlan (wavTap.get(), nullptr, nullptr);
+            renderer.setCapturePlan (plan.get());
+            renderer.playAnalysis();
+            MBoxTest::render (renderer, 128 * 100);   // past the start (441 frames of pre-roll)
+            renderer.stop();
+            MBoxTest::render (renderer, 4096);
+
+            expectEquals (plan->m_interruption.load(), (int) MBoxAnalysisCapturePlan::None);
+            expect (plan->m_finished.load());
+            expect (plan->m_stoppedAt.load() > start && plan->m_stoppedAt.load() < end);
+            expectEquals ((int) wavTap->getCapturedSamples(), (int) (plan->m_stoppedAt.load() - start));
+            expect (renderer.getStatus().m_state == TransportState::Stopped);
+
+            renderer.setCapturePlan (nullptr);
+            MBoxTest::render (renderer, 1);
+        }
+
+        beginTest ("Stop during the count-in interrupts the capture");
+        {
+            auto wavTap = makeTap (MBoxAnalysisPoint::WAVSource, 2);
+            auto plan = makePlan (wavTap.get(), nullptr, nullptr);
+            plan->m_playStartFrame = start - 44100;
+            renderer.setCapturePlan (plan.get());
+            renderer.playAnalysis();
+            MBoxTest::render (renderer, 128 * 10);
+            renderer.stop();
+            MBoxTest::render (renderer, 4096);
+
+            expectEquals (plan->m_interruption.load(), (int) MBoxAnalysisCapturePlan::Transport);
+            expect (! plan->m_finished.load());
+            expectEquals ((int) wavTap->getCapturedSamples(), 0);
+
+            renderer.setCapturePlan (nullptr);
+            MBoxTest::render (renderer, 1);
         }
 
         beginTest ("A plan for another player is refused");
@@ -341,6 +381,15 @@ private:
 
             expectEquals (core.getAnalysisConfiguration ("Set", "Song").m_configurationId, configuration.m_configurationId);
             expectEquals ((int) core.getAvailableAnalysisTaps ("Set", "Song").size(), 12);   // and the other buses
+
+            // One masking pair: the two tracks after their inserts in bus 1
+            expectEquals ((int) configuration.m_crossTrack.size(), 1);
+
+            if (! configuration.m_crossTrack.empty())
+                for (auto tapId : configuration.m_crossTrack[0].m_sourceTapIds)
+                    for (const auto& tap : configuration.m_taps)
+                        if (tap.m_tapId == tapId)
+                            expect (tap.m_analysisPoint == MBoxAnalysisPoint::PostTrackInserts && tap.m_bus == 1);
         }
 
         beginTest ("Configurations are validated against the song");
@@ -451,6 +500,21 @@ private:
                 }
             }
 
+            // The masking pair, on the common mix bands its sources also measured
+            const auto cross = core.getCrossTrackResults (sessionId);
+            expectEquals ((int) cross.size(), 1);
+
+            if (! cross.empty())
+                expectEquals ((int) cross[0].m_summary.m_frequencyBands.size(), (int) getAnalysisMixBands().size());
+
+            for (const auto& result : results)
+            {
+                const auto mixBands = std::count_if (result.m_summary.m_frequencyBands.begin(), result.m_summary.m_frequencyBands.end(),
+                                                     [] (const auto& b) { return b.m_algorithmConfigurationId == analysisMixBandsAlgorithmId; });
+                const auto isSource = result.m_analysisPoint == MBoxAnalysisPoint::PostTrackInserts;
+                expectEquals ((int) mixBands, isSource ? (int) getAnalysisMixBands().size() : 0, result.m_sourceName);
+            }
+
             // The JSON of a result has no NaN or infinity
             if (! results.empty())
             {
@@ -459,18 +523,56 @@ private:
             }
         }
 
-        beginTest ("A transport command during the capture cancels the session");
+        beginTest ("Stop during the capture ends it early and keeps what was captured");
+        {
+            events.clear();
+            expect (core.play().wasOk());
+            expect (MBoxTest::waitUntil ([&] { return core.getAnalysisProgress().m_playbackProgress > 0.4; }, 10000));
+            expect (core.stop().wasOk());
+            expect (MBoxTest::waitUntil ([&] { return lastState() == "completed" || lastState() == "cancelled" || lastState() == "failed"; }, 10000));
+            expectEquals (lastState(), juce::String ("completed"));
+
+            const auto sessions = core.getAnalysisSessions ("Set", "Song");
+            expectEquals ((int) sessions.size(), 2);
+            const auto& info = sessions[0];
+            expect (info.m_state == MBoxAnalysisState::Completed);
+            expect (info.m_quality == MBoxAnalysisQuality::Incomplete);
+            const auto length = info.m_endSample - info.m_startSample;
+            expect (length > 44100 * 3 / 10 && length < 44100, juce::String (length));
+            expect (info.m_endTick > info.m_startTick && info.m_endTick < info.m_startTick + 2 * 960);
+
+            for (const auto& result : core.getAnalysisResults (info.m_sessionId))
+            {
+                expect (result.m_summary.m_endSample <= info.m_startSample + 44100);
+                expect (result.m_summary.m_endSample >= info.m_endSample);
+
+                // The 250 ms frames stop at the tap's end; the last one is cut there
+                MBoxAnalysisFrameQuery query;
+                query.m_aggregationMode = MBoxAnalysisAggregationMode::TimeInterval;
+                const auto frames = core.getAnalysisFrames (result.m_resultId, query);
+                expect (! frames.empty() && frames.size() <= 4);
+
+                if (! frames.empty())
+                    expectEquals ((int) frames.back().m_endSample, (int) result.m_summary.m_endSample);
+            }
+
+            // A plain stop: stopped, not waiting at the analysis start
+            expect (MBoxTest::waitUntil ([&] { return core.getTransportInfo().m_state == "stopped"; }));
+        }
+
+        beginTest ("Pause during the capture cancels the session");
         {
             events.clear();
             expect (core.play().wasOk());
             expect (MBoxTest::waitUntil ([&] { return lastState() == "capturing"; }, 5000));
-            expect (core.stop().wasOk());
+            expect (core.pause().wasOk());
             expect (MBoxTest::waitUntil ([&] { return lastState() == "cancelled"; }, 5000));
 
             const auto sessions = core.getAnalysisSessions ("Set", "Song");
-            expectEquals ((int) sessions.size(), 2);
+            expectEquals ((int) sessions.size(), 3);
             expect (sessions[0].m_state == MBoxAnalysisState::Cancelled);
             expect (! sessions[0].m_errorMessage.empty());
+            expect (core.stop().wasOk());
             expect (MBoxTest::waitUntil ([&] { return core.getTransportInfo().m_state == "stopped"; }));
         }
 
@@ -490,13 +592,13 @@ private:
         {
             expect (core.setAnalysisEnabled (false).wasOk());
             expect (core.renameSong ("Set", "Song", "Renamed").wasOk());
-            expectEquals ((int) core.getAnalysisSessions ("Set", "Renamed").size(), 3);
+            expectEquals ((int) core.getAnalysisSessions ("Set", "Renamed").size(), 4);
             expectEquals ((int) core.getAnalysisSessions ("Set", "Song").size(), 0);
             expect (core.getAnalysisConfiguration ("Set", "Renamed").m_taps.size() == 6);
 
             expect (core.deleteAnalysisSession (sessionId).wasOk());
             expect (! core.getAnalysisSession (sessionId).has_value());
-            expectEquals ((int) core.getAnalysisSessions ("Set", "Renamed").size(), 2);
+            expectEquals ((int) core.getAnalysisSessions ("Set", "Renamed").size(), 3);
             expect (! core.deleteAnalysisSession (sessionId).wasOk());
         }
 
@@ -595,7 +697,7 @@ private:
             {
                 expectEquals (cross[0].m_name, std::string ("WAV vs master"));
                 expectEquals ((int) cross[0].m_sourceTapIds.size(), 2);
-                expectEquals ((int) cross[0].m_summary.m_frequencyBands.size(), 7);
+                expectEquals ((int) cross[0].m_summary.m_frequencyBands.size(), (int) getAnalysisMixBands().size());
                 const auto* overlap = find (cross[0].m_summary.m_measurements, MBoxMeasurementType::BandOverlap);
                 const auto* correlation = find (cross[0].m_summary.m_measurements, MBoxMeasurementType::SpectralCorrelation);
                 expect (overlap != nullptr && overlap->m_value.has_value() && *overlap->m_value > 0.95);
@@ -605,6 +707,109 @@ private:
                 for (const auto& band : cross[0].m_summary.m_frequencyBands)
                     expectWithinAbsoluteError (band.m_levelDb.value_or (99.0), 0.0, 0.5, band.m_name);
             }
+        }
+    }
+
+    //==========================================================================
+    void testInstruments()
+    {
+        beginTest ("An instrument is suggested from a track name");
+        {
+            const std::pair<const char*, MBoxInstrumentType> cases[] {
+                { "Kick In", MBoxInstrumentType::Kick },            { "KIK", MBoxInstrumentType::Kick },
+                { "Bass Drum", MBoxInstrumentType::Kick },          { "Snare Top", MBoxInstrumentType::Snare },
+                { "Rack Tom", MBoxInstrumentType::Tom },            { "Floor tom 2", MBoxInstrumentType::Tom },
+                { "HH", MBoxInstrumentType::HiHat },                { "OH L", MBoxInstrumentType::Overhead },
+                { "Room", MBoxInstrumentType::Room },               { "Bass DI", MBoxInstrumentType::Bass },
+                { "Gtr Clean L", MBoxInstrumentType::CleanGuitar }, { "Gtr1-Dist", MBoxInstrumentType::DistortedGuitar },
+                { "Lead Guitar", MBoxInstrumentType::DistortedGuitar }, { "Acoustic", MBoxInstrumentType::AcousticGuitar },
+                { "Guitar", MBoxInstrumentType::Guitar },           { "Lead Vox", MBoxInstrumentType::LeadVocal },
+                { "BVs", MBoxInstrumentType::BackingVocal },        { "Backing Vocals", MBoxInstrumentType::BackingVocal },
+                { "Backing Track", MBoxInstrumentType::BackingTrack }, { "Click", MBoxInstrumentType::Click },
+                { "Synth Lead", MBoxInstrumentType::Synth },        { "Piano", MBoxInstrumentType::Keys },
+                { "Track 3", MBoxInstrumentType::Unknown },         { "", MBoxInstrumentType::Unknown },
+                { "Kickstarter", MBoxInstrumentType::Unknown },
+            };
+
+            for (const auto& [name, expected] : cases)
+                expectEquals (juce::String (toString (suggestInstrumentType (name))), juce::String (toString (expected)), name);
+        }
+
+        MBoxTest::TemporaryDirectory temp;
+        MBoxCoreOptions options;
+        options.m_dataDirectory = temp.m_directory.getFullPathName().toStdString();
+        options.m_tcpPort = 0;
+        options.m_openAudioDevice = false;
+        int guitarId = 0, wavId = 0;
+
+        {
+            MBoxCoreAudio core (options);
+            expect (core.addPlaylist ("Set").wasOk());
+            expect (core.addSong ("Set", "Song").wasOk());
+            auto* song = core.getSongInstance ("Set", "Song");
+            expect (song->addTrack (std::make_unique<MBoxPhysicalTrack> (0, "Gtr"), &guitarId).wasOk());
+            expect (song->addTrack (std::make_unique<MBoxAudioTrack> (0, "Loop"), &wavId).wasOk());
+            int infoId = 0;
+            expect (song->addTrack (std::make_unique<MBoxInfoTrack> (0, "Cues"), &infoId).wasOk());
+            expect (core.selectSong ("Set", "Song").wasOk());
+            expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading && core.getTransportInfo().m_song == "Song"; }));
+
+            beginTest ("A track's instrument picks its capture points' profiles");
+            {
+                const auto before = core.getAnalysisConfiguration ("Set", "Song");   // saved, generic
+
+                expect (core.setTrackInstrument (guitarId, MBoxInstrumentType::DistortedGuitar).wasOk());
+                expect (core.setTrackInstrument (wavId, MBoxInstrumentType::Kick).wasOk());
+                expect (! core.setTrackInstrument (infoId, MBoxInstrumentType::Kick).wasOk());
+                expect (! core.setTrackInstrument (guitarId, MBoxInstrumentType::MixBus).wasOk());
+                expect (juce::String (core.getMixJson (1)).contains ("\"instrument\":\"distortedGuitar\""));
+
+                auto keyOf = [&] (const MBoxAnalysisTapConfiguration& tap) { return core.getAnalysisProfile (tap.m_profileId)->m_key; };
+
+                for (const auto& tap : core.getAvailableAnalysisTaps ("Set", "Song"))
+                {
+                    if (tap.m_trackId == guitarId && tap.m_analysisPoint == MBoxAnalysisPoint::DIInput)
+                        expectEquals (keyOf (tap), std::string ("builtin.guitarDI"));
+                    else if (tap.m_trackId == guitarId)
+                        expectEquals (keyOf (tap), std::string ("builtin.distortedGuitar"));
+                    else if (tap.m_trackId == wavId)
+                        expectEquals (keyOf (tap), std::string ("builtin.kick"));
+                    else
+                        expect (tap.m_instrumentType == MBoxInstrumentType::MixBus);
+                }
+
+                // Resetting the configuration applies them, keeping the capture points' ids
+                expect (core.resetAnalysisConfiguration ("Set", "Song").wasOk());
+                const auto after = core.getAnalysisConfiguration ("Set", "Song");
+                expectEquals (after.m_configurationId, before.m_configurationId);
+                expectEquals ((int) after.m_taps.size(), (int) before.m_taps.size());
+                expectEquals ((int) after.m_crossTrack.size(), 1);
+
+                for (const auto& tap : after.m_taps)
+                {
+                    const auto same = std::any_of (before.m_taps.begin(), before.m_taps.end(), [&] (const auto& old) { return old.m_tapId == tap.m_tapId; });
+                    expect (same);
+
+                    if (tap.m_trackId == guitarId && tap.m_analysisPoint == MBoxAnalysisPoint::PostTrackInserts)
+                        expectEquals (keyOf (tap), std::string ("builtin.distortedGuitar"));
+                }
+            }
+
+            expect (core.save().wasOk());
+        }
+
+        beginTest ("A track's instrument is saved with the song");
+        {
+            MBoxCoreAudio core (options);
+            auto* song = core.getSongInstance ("Set", "Song");
+            expect (song != nullptr);
+
+            if (song != nullptr)
+            {
+                expect (song->getTrack (guitarId)->getInstrumentType() == MBoxInstrumentType::DistortedGuitar);
+                expect (song->getTrack (wavId)->getInstrumentType() == MBoxInstrumentType::Kick);
+            }
+
         }
     }
 

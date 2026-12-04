@@ -1318,7 +1318,8 @@ juce::Result MBoxAnalysisResultRepository::updateSessionState (std::int64_t sess
 juce::Result MBoxAnalysisResultRepository::persistResults (std::int64_t sessionId, std::vector<MBoxAnalysisResult>& results,
                                                            std::vector<MBoxCrossTrackAnalysisResult>& crossTrack,
                                                            MBoxAnalysisQuality quality, std::uint64_t droppedBlocks,
-                                                           std::uint64_t droppedSamples)
+                                                           std::uint64_t droppedSamples,
+                                                           std::optional<std::pair<std::int64_t, std::int64_t>> stoppedEnd)
 {
     MBoxSqlite::Transaction transaction (m_db);
 
@@ -1375,6 +1376,14 @@ juce::Result MBoxAnalysisResultRepository::persistResults (std::int64_t sessionI
         }
 
         if (const auto result = writer.writeResult (x.m_resultId, x.m_summary, x.m_frames); result.failed())
+            return result;
+    }
+
+    if (stoppedEnd.has_value())
+    {
+        auto update = m_db.prepare ("UPDATE analysis_session SET end_sample = ?, end_tick = ? WHERE id = ?;");
+
+        if (const auto result = update.bindAll (stoppedEnd->first, stoppedEnd->second, sessionId).run(); result.failed())
             return result;
     }
 

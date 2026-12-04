@@ -172,6 +172,7 @@ if(MBOX_BUILD_TESTS)
             Tests/MBoxTimelineTests.cpp
             Tests/MBoxTunerTests.cpp
             Tests/UISessionTests.cpp
+            Tests/UIAnalysisSessionTests.cpp
             Applications/UI/Session.cpp)  # the UI's Session, tested against the real library
 
     target_compile_definitions(MBoxCoreTests

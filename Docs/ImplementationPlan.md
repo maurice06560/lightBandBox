@@ -238,3 +238,24 @@ API, the TCP methods and events, and the effects management API (instance ids, a
 move, batched parameters, metadata, presets). Tested in `Tests/MBoxAnalysis*Tests.cpp`. Not done
 yet: the UI, per-bank-slot profile switching within a session, song-section aggregation, the
 post-fader capture point.
+
+## Phase 12: Analysis UI
+
+The UI for the analysis engine in the JUCE app, planned in `Docs/AnalysisUIPlan.md`. Done
+(2026-12-03):
+- **Library:**
+  - Stop ends an analysis capture early and keeps what was captured.
+  - Masking pairs are in the default configuration, compared on common "mix bands".
+  - Tracks have an instrument type (`setTrackInstrument`, saved in the song), with a name-based
+    suggestion.
+  - `resetAnalysisConfiguration`.
+- **UI:**
+  - the Analysis button and analysis mode (red start cursor, end set by dragging in the ruler,
+    transport rules);
+  - the Instrument dropdown in the Track tab;
+  - the editor's Analysis tab (configuration, sessions);
+  - the Profiles window;
+  - the results window (Overview, Timeline, Spectrum, Masking).
+
+Tested in `Tests/UIAnalysisSessionTests.cpp` and the analysis engine tests.
+

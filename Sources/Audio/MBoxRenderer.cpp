@@ -211,9 +211,18 @@ void MBoxRenderer::handleCommands() noexcept
     {
         const bool hasSongs = m_active != nullptr && ! m_active->m_songs.empty();
 
-        // Any other transport command ends an analysis capture
-        if (command.m_type != CommandType::PlayAnalysis)
+        // Stop ends an analysis capture early, keeping what was captured (once past the analysis
+        // start: during the count-in nothing is). Any other transport command interrupts it.
+        if (command.m_type == CommandType::Stop && m_analysisActive && m_plan != nullptr && m_position > m_plan->m_returnFrame)
+        {
+            m_plan->m_stoppedAt.store (m_position);
+            m_plan->m_finished.store (true);   // after the last push, and after m_stoppedAt
+            m_analysisActive = false;
+        }
+        else if (command.m_type != CommandType::PlayAnalysis)
+        {
             interruptAnalysis (MBoxAnalysisCapturePlan::Transport);
+        }
 
         switch (command.m_type)
         {

@@ -1,5 +1,9 @@
 #include "ListEditorPanel.h"
+#include "AnalysisHelpers.h"
+#include "AnalysisTab.h"
 #include "TempoMap.h"
+
+#include <set>
 
 namespace
 {
@@ -1626,6 +1630,32 @@ public:
             });
         };
 
+        // The instrument, for the analysis: it picks the profile of each capture point
+        m_instrumentRow.addAndMakeVisible (m_instrument);
+        m_instrumentRow.addChildComponent (m_suggest);
+        m_instrument.onChange = [this]
+        {
+            const auto id = m_instrument.getSelectedId();
+
+            if (id == 0)
+                return;
+
+            const auto type = (MBoxInstrumentType) (id - 1);
+
+            // Deferred: the change refreshes this page, which refills the box
+            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<TrackPage> (this), type]
+            {
+                if (safe != nullptr)
+                    safe->setInstrument (type);
+            });
+        };
+
+        m_suggest.onClick = [this]
+        {
+            if (auto* track = m_session.getSelectedTrack())
+                setInstrument (suggestInstrumentType (track->getName().toStdString()));
+        };
+
         makeEditable (m_start, [this] (const juce::String& text)
         {
             auto* song = m_session.getSelectedSong();
@@ -1692,6 +1722,7 @@ public:
         m_rows.push_back ({ nullptr, &m_title, 30 });
         m_rows.push_back ({ caption ("Name"), &m_name, 30 });
         m_rows.push_back ({ caption ("Type"), &m_type, 30 });
+        m_rows.push_back ({ caption ("Instrument"), &m_instrumentRow, 28 });
         m_rows.push_back ({ caption ("Input"), &m_input, 28 });
         m_rows.push_back ({ caption ("DI output"), &m_diOutput, 28 });
         m_rows.push_back ({ caption ("MIDI output"), &m_midiOutput, 28 });
@@ -1769,6 +1800,8 @@ public:
                                                                                                : "Input " + juce::String (channel + 1)),
                              channel + 1);
 
+        refreshInstrument (*track, unlocked);
+
         m_input.setSelectedId (physical != nullptr ? physical->getPhysicalInput() + 1 : 0, juce::dontSendNotification);
         m_input.setEnabled (physical != nullptr && unlocked);
 
@@ -1826,6 +1859,8 @@ public:
         for (auto* control : std::initializer_list<juce::Component*> { &m_input, &m_diOutput })
             showRow (m_rows, *control, physical != nullptr);
 
+        showRow (m_rows, m_instrumentRow, physical != nullptr || audio != nullptr);
+
         for (auto* control : std::initializer_list<juce::Component*> { &m_file, &m_wavButtons, &m_start })
             showRow (m_rows, *control, audio != nullptr);
 
@@ -1874,9 +1909,114 @@ public:
         auto buttons = m_wavButtons.getLocalBounds().withTrimmedLeft (90);
         m_choose.setBounds (buttons.removeFromLeft (buttons.getWidth() / 2).reduced (2, 0));
         m_clear.setBounds (buttons.reduced (2, 0));
+
+        auto instrument = m_instrumentRow.getLocalBounds();
+
+        if (m_suggest.isVisible())
+        {
+            m_suggest.setBounds (instrument.removeFromRight (juce::jmin (130, instrument.getWidth() / 2)).reduced (0, 1));
+            instrument.removeFromRight (6);
+        }
+
+        m_instrument.setBounds (instrument);
     }
 
 private:
+    // Generic first, then the instruments that have a profile, under their group's heading.
+    // Item ids are the instrument's value + 1.
+    void refreshInstrument (const MBoxTrack& track, bool unlocked)
+    {
+        if (m_instrumentTypes.empty())
+        {
+            std::set<MBoxInstrumentType> withProfile;
+
+            for (const auto& profile : m_session.getCore().getAnalysisProfiles())
+                withProfile.insert (profile.m_instrumentType);
+
+            for (const auto& group : AnalysisHelpers::instrumentGroups())
+                for (auto type : group.m_types)
+                    if (withProfile.count (type) > 0)
+                        m_instrumentTypes.insert (type);
+        }
+
+        m_instrument.clear (juce::dontSendNotification);
+        m_instrument.addItem (AnalysisHelpers::instrumentName (MBoxInstrumentType::Unknown), (int) MBoxInstrumentType::Unknown + 1);
+
+        for (const auto& group : AnalysisHelpers::instrumentGroups())
+        {
+            bool headed = false;
+
+            for (auto type : group.m_types)
+            {
+                if (m_instrumentTypes.count (type) == 0)
+                    continue;
+
+                if (! headed)
+                {
+                    m_instrument.addSectionHeading (group.m_name);
+                    headed = true;
+                }
+
+                m_instrument.addItem (AnalysisHelpers::instrumentName (type), (int) type + 1);
+            }
+        }
+
+        const auto type = track.getInstrumentType();
+        m_instrument.setSelectedId ((int) type + 1, juce::dontSendNotification);
+        m_instrument.setEnabled (unlocked);
+
+        // Which profile each capture point gets with it (read again only when that can change)
+        const auto key = m_session.getSelectedPlaylistName() + "/" + m_session.getSelectedSongName() + "/"
+                       + juce::String (track.getId()) + "/" + juce::String ((int) type);
+
+        if (key != m_instrumentTooltipKey)
+            m_instrumentTooltipKey = key;
+        else
+            return refreshSuggestion (track, type, unlocked);
+
+        juce::StringArray uses;
+
+        for (const auto& tap : m_session.getCore().getAvailableAnalysisTaps (m_session.getSelectedPlaylistName().toStdString(),
+                                                                             m_session.getSelectedSongName().toStdString()))
+        {
+            if (tap.m_trackId != track.getId() || tap.m_bus != 1)
+                continue;
+
+            const auto profile = m_session.getCore().getAnalysisProfile (tap.m_profileId);
+            uses.add (AnalysisHelpers::pointName (tap.m_analysisPoint) + ": " + (profile.has_value() ? juce::String (profile->m_name) : juce::String ("?")));
+        }
+
+        m_instrument.setTooltip ("What the track plays, for the analysis: it picks the profile measuring each capture point.\n"
+                                 + uses.joinIntoString ("  |  "));
+        refreshSuggestion (track, type, unlocked);
+    }
+
+    // A name-based suggestion, while the instrument is generic
+    void refreshSuggestion (const MBoxTrack& track, MBoxInstrumentType type, bool unlocked)
+    {
+        const auto suggestion = suggestInstrumentType (track.getName().toStdString());
+        const auto showSuggestion = type == MBoxInstrumentType::Unknown && suggestion != MBoxInstrumentType::Unknown
+                                    && m_instrumentTypes.count (suggestion) > 0 && unlocked;
+        m_suggest.setButtonText ("Use " + AnalysisHelpers::instrumentName (suggestion));
+        m_suggest.setTooltip ("Suggested by the track's name: \"" + track.getName() + "\"");
+
+        if (showSuggestion != m_suggest.isVisible())
+        {
+            m_suggest.setVisible (showSuggestion);
+            resized();
+        }
+    }
+
+    void setInstrument (MBoxInstrumentType type)
+    {
+        const auto trackId = m_session.getSelectedTrackId();
+
+        if (m_session.setTrackInstrument (trackId, type).wasOk())
+            m_session.setStatus ("Instrument: " + AnalysisHelpers::instrumentName (type) + " (the analysis measures it with that profile)");
+
+        refresh();
+    }
+
     static constexpr int noneId = 1;
     static constexpr int firstOutputId = 1;
     static constexpr const char* notConnected = "  (not connected)";
@@ -1922,6 +2062,11 @@ private:
     ui::Label m_title { {}, ui::Label::Style::Heading };
     ui::Label m_name { {}, ui::Label::Style::Value };
     ui::Label m_type { {}, ui::Label::Style::Body };
+    juce::Component m_instrumentRow;
+    juce::ComboBox m_instrument;
+    ui::Button m_suggest { "Use" };
+    std::set<MBoxInstrumentType> m_instrumentTypes;   // those with a profile, read once
+    juce::String m_instrumentTooltipKey;               // what the tooltip was made for
     juce::ComboBox m_input;
     juce::ComboBox m_diOutput;
     juce::ComboBox m_midiOutput;
@@ -1956,6 +2101,7 @@ ListEditorPanel::ListEditorPanel (Session& session)
     m_pages.push_back (std::make_unique<TempoTable> (session));
     m_pages.push_back (std::make_unique<SignatureTable> (session));
     m_pages.push_back (std::make_unique<BankslotTable> (session));
+    m_pages.push_back (std::make_unique<AnalysisTab> (session));
 
     for (auto& page : m_pages)
         addChildComponent (*page);
@@ -2012,7 +2158,8 @@ void ListEditorPanel::sessionChanged()
     dynamic_cast<TrackPage&> (*m_pages[1]).refresh();
 
     for (size_t i = 2; i < m_pages.size(); ++i)
-        dynamic_cast<EventTable&> (*m_pages[i]).refresh();
+        if (auto* table = dynamic_cast<EventTable*> (m_pages[i].get()))
+            table->refresh();
 }
 
 void ListEditorPanel::showInList (Session::ListTab tab, const Bar& position)
@@ -2022,10 +2169,9 @@ void ListEditorPanel::showInList (Session::ListTab tab, const Bar& position)
     if (tab == Session::ListTab::Track)
         dynamic_cast<TrackPage&> (*m_pages[1]).selectEntry (position);
 
-    if ((int) tab >= 2)
+    if (auto* table = (int) tab >= 2 ? dynamic_cast<EventTable*> (m_pages[(size_t) tab].get()) : nullptr)
     {
-        auto& table = dynamic_cast<EventTable&> (*m_pages[(size_t) tab]);
-        table.refresh();
-        table.selectRow (table.rowForPosition (position));
+        table->refresh();
+        table->selectRow (table->rowForPosition (position));
     }
 }

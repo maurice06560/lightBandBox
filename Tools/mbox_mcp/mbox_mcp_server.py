@@ -111,7 +111,9 @@ TRACK = integer("The track's trackId, as returned by getMix", 1)
 VOLUME_DB = number("Volume in dB (0 = unity, negative to attenuate)")
 BALANCE = number("Balance from -1 (left) to +1 (right), 0 = centre", -1, 1)
 POSITION = string("Position as \"bar.beat.division.tick\" (e.g. \"17.1.1.0\"; 960 ticks per quarter note)")
-EFFECT = integer("0-based index of the effect in the chain, as listed by getEffects", 0)
+EFFECT = {"type": ["integer", "string"],
+          "description": "The effect: its 0-based index in the chain, or its instanceId (a string, stable when "
+                         "effects move), as listed by getEffects"}
 
 TARGET = {
     "description": "Which effect chain: a bank slot, a track's insert chain, or a bus's master chain. "
@@ -235,11 +237,13 @@ def build_registry():
 
     # Effects
     r.add(rack_tool("getEffects",
-                    "The plugins of an effect chain. Result: {effects: [{name, manufacturer, bypassed}]}.",
+                    "The plugins of an effect chain, in processing order. Result: {effects: [{instanceId, name, "
+                    "manufacturer, format, category, position, bypassed}]}.",
                     {"target": TARGET}, ["target"], read_only=True))
     r.add(rack_tool("getEffectParameters",
-                    "The parameters of one plugin (needs the playlist loaded). "
-                    "Result: {parameters: [{id, name, value (0..1)}]}.",
+                    "The parameters of one plugin (needs the playlist loaded). Result: {parameters: [{id, name, "
+                    "value (0..1), text, label, default, numSteps, discrete, boolean, automatable, valueStrings, "
+                    "physicalValue (null unless the plugin shows a number in a known unit), physicalUnit}]}.",
                     {"target": TARGET, "effect": EFFECT}, ["target", "effect"], read_only=True))
     r.add(rack_tool("setEffectParameter",
                     "Sets one plugin parameter, normalised 0..1 (needs the playlist loaded). Saved.",
@@ -247,9 +251,53 @@ def build_registry():
                      "parameterId": string("The parameter's id, as returned by getEffectParameters"),
                      "value": number("Normalised value", 0, 1)},
                     ["target", "effect", "parameterId", "value"]))
+    r.add(rack_tool("setEffectParameters",
+                    "Sets several parameters of one plugin at once, normalised 0..1, saved once (needs the playlist "
+                    "loaded). All or nothing.",
+                    {"target": TARGET, "effect": EFFECT,
+                     "values": {"type": "array", "minItems": 1,
+                                "items": {"type": "object", "additionalProperties": False,
+                                          "required": ["parameterId", "value"],
+                                          "properties": {"parameterId": string("The parameter's id, as returned by "
+                                                                               "getEffectParameters"),
+                                                         "value": number("Normalised value", 0, 1)}}}},
+                    ["target", "effect", "values"]))
     r.add(rack_tool("setEffectBypass", "Bypasses or re-enables one plugin of a chain.",
                     {"target": TARGET, "effect": EFFECT, "bypassed": boolean("true to bypass")},
                     ["target", "effect", "bypassed"]))
+    r.add(rack_tool("getAvailableEffects",
+                    "The installed plugins (the scanned list) that addEffect can add. Result: {effects: [{name, "
+                    "manufacturer, format, category, identifier, uniqueId, numInputs, numOutputs}]}.",
+                    read_only=True))
+    r.add(rack_tool("addEffect",
+                    "Adds a plugin to a chain. Rejected while playing or during an analysis capture. "
+                    "Result: {instanceId}.",
+                    {"target": TARGET,
+                     "plugin": {"type": "object", "additionalProperties": False,
+                                "required": ["name", "manufacturer", "format"],
+                                "description": "The plugin, as listed by getAvailableEffects",
+                                "properties": {"name": string("Plugin name"),
+                                               "manufacturer": string("Plugin manufacturer"),
+                                               "format": string("Plugin format, e.g. \"VST3\" or \"AudioUnit\""),
+                                               "uniqueId": integer("The plugin's uniqueId, to tell apart plugins "
+                                                                   "with the same name (0 or omitted: ignored)")}},
+                     "position": integer("0-based position in the chain (default -1: last)", -1)},
+                    ["target", "plugin"]))
+    r.add(rack_tool("removeEffect",
+                    "Removes a plugin from a chain. Rejected while playing or during an analysis capture.",
+                    {"target": TARGET, "effect": EFFECT}, ["target", "effect"]))
+    r.add(rack_tool("moveEffect",
+                    "Moves a plugin to another position in its chain. Rejected while playing or during an "
+                    "analysis capture.",
+                    {"target": TARGET, "effect": EFFECT, "position": integer("The new 0-based position", 0)},
+                    ["target", "effect", "position"]))
+    r.add(rack_tool("getEffectPresets",
+                    "The plugin's own programs (many VST3s have none: the list is then empty). "
+                    "Result: {presets: [{index, name}]}.",
+                    {"target": TARGET, "effect": EFFECT}, ["target", "effect"], read_only=True))
+    r.add(rack_tool("loadEffectPreset", "Loads one of the plugin's programs, as listed by getEffectPresets.",
+                    {"target": TARGET, "effect": EFFECT, "preset": integer("The preset's index", 0)},
+                    ["target", "effect", "preset"]))
 
     # Tuner
     r.add(rack_tool("setTunerOn",

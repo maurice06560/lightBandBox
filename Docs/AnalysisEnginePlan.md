@@ -54,6 +54,20 @@ Differences from the plan below, decided while implementing:
   the level difference. The cross-track configuration's own algorithm settings aren't used yet.
 - Bank slots: each frame records the slot playing at its start (`bank`, `slot`); one segment row
   per session tap.
+- From the UI work (`Docs/AnalysisUIPlan.md`):
+  - **Stop:** Stop during a capture ends it early instead of cancelling it. Each tap's results
+    end at the stop minus its latency offset, and the last frames are cut there (`incomplete`).
+    The session ends where every tap still has audio, with quality `incomplete`. Stop during
+    the count-in still cancels, and so do the other transport commands.
+  - **Mix bands:** each source tap of a masking analysis also measures the common "mix bands"
+    (`getAnalysisMixBands()`, algorithm id `analysisMixBandsAlgorithmId`), with an FFT added
+    when its profile has none. Cross-track results use those bands when every source has them,
+    so different instruments compare on the same bands. The default configuration has one
+    masking pair per two track taps after inserts in bus 1.
+  - **Instruments:** tracks have an instrument type (in the song). Default taps take its
+    profile for each point, and a tap left generic follows it when the analysis starts. An
+    explicitly set tap instrument wins. `resetAnalysisConfiguration` rebuilds a song's
+    configuration from its tracks, keeping the capture points' ids.
 
 Measured (Debug build, Apple silicon, `MBoxAnalysisEngine` "Capture overhead" test): a 32-frame
 callback with 8 tracks takes 18 µs on average without capture and 27 µs with 21 taps capturing
@@ -61,7 +75,7 @@ callback with 8 tracks takes 18 µs on average without capture and 27 µs with 2
 ThreadSanitizer (`-fsanitize=thread`: no data race reported, capture, worker, persistence and TCP
 threads included).
 
-Not done yet: the UI; per-bank-slot profile switching within a session (§20.3); song-section
+Not done yet: per-bank-slot profile switching within a session (§20.3); song-section
 aggregation; the post-fader and final-output capture points; device I/O latency in the DI timing
 (D6); an allocation-counting test of the capture path (it is allocation-free by construction:
 fixed buffers, no containers grown); benchmarks with real plugin loads on the rack.

@@ -45,6 +45,7 @@ Threads: the **message thread** (the thread that created `MBoxCoreAudio`) runs t
 - `Docs/DataModel.md`: the data model as implemented (model classes, invariants, storage layout, the runtime players built from it, transport rules). Keep it in sync when the model changes.
 - `Docs/ImplementationPlan.md`: the phased plan and its status.
 - `Docs/AnalysisEnginePlan.md`: the analysis engine: decisions, schema, built-in profiles, and how it maps the specification (`MBox_Audio_Analysis_Engine_Specification.pdf`, outside the repo).
+- `Docs/AnalysisUIPlan.md`: the analysis UI in the JUCE app (analysis mode, track instruments, the Analysis tab, the Profiles and results windows) and where its code is.
 - The design document (`OneBox-Full-designV1.docx`, kept outside the repo) defines the timing model: 960 PPQ, positions as `{bar, beat-unit, division, tick}`, and an authoritative `int64` sample-frame transport.
 
 ### Decided constraints

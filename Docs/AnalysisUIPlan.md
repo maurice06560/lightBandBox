@@ -1,7 +1,15 @@
 # Analysis UI plan
 
 The UI for the analysis engine (`Docs/AnalysisEnginePlan.md`) in the JUCE UI app (`Applications/UI`).
-Status: **planned, not implemented**.
+Status: **implemented** (2026-12-03), with the differences listed in §9.
+
+Where the code is:
+- `Session` holds the analysis mode, range and state.
+- The rest is in `TransportBar` and `ArrangementView` (mode, range), the list editor's Track tab
+  (Instrument) and `AnalysisTab`, `AnalysisProfilesWindow`, and the results window:
+  `AnalysisResultsWindow`, `AnalysisResultsModel`, `AnalysisResultsViews`.
+- Shared helpers are in `AnalysisHelpers.h` and `AnalysisTable.h`.
+- Tests: `Tests/UIAnalysisSessionTests.cpp`.
 
 ## 0. Decisions
 
@@ -350,3 +358,22 @@ Steps 3 and 4 give a usable capture flow. Results can be checked over TCP until 
 - **End cleared on entering the mode:** following U2, the end is cleared each time. Remembering the last range per song is a one-line change.
 - **Mix moves during capture:** faders are allowed. They don't affect the track taps (pre-fader) but do change the master measurements.
 - **Source colours:** a fixed palette by order in the sources list, not per instrument type.
+
+## 9. Differences from the plan, decided while implementing
+
+- **Editing in the mode:** editing is locked while in analysis mode (live mixing excepted), so
+  the configuration taken on entering the mode stays valid.
+- **Instrument tooltip:** it shows the profiles of the selected instrument, not one per item:
+  combo box items have no tooltips.
+- **Masking bands:** masking compares the sources on common "mix bands" that each source also
+  measures (see `Docs/AnalysisEnginePlan.md` §0). Profile bands differ between instruments, so
+  comparing those left almost nothing in common.
+- **Mix bands in the Spectrum view:** a frame's band levels use the mix bands where measured,
+  so the sources' bars line up.
+- **Snapshots:** the app takes `--no-audio` (the library's null device) and analysis snapshot
+  options for checking the layout: `--analysis-mode`, `--analysis-run <tab>`,
+  `--analysis-profiles` and `--analysis-tab`.
+- **Known library race (not new):** an edit made while a playlist's first load is still running
+  doesn't reach the loaded player until the next edit. An analysis started then fails with
+  "No track". The loading overlay normally prevents it in the UI.
+

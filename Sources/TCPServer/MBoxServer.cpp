@@ -962,6 +962,18 @@ namespace
             return getBool (params, "solo", flag) ? Outcome::from (core.setTrackSolo (bus, track, flag)) : badParameters ("solo");
         }
 
+        if (method == M::setTrackInstrument)
+        {
+            int track = 0;
+            std::string name;
+            MBoxInstrumentType instrument {};
+
+            if (! getInt (params, "track", track) || ! getString (params, "instrument", name) || ! fromString (name, instrument))
+                return badParameters ("track and instrument");
+
+            return Outcome::from (core.setTrackInstrument (track, instrument));
+        }
+
         if (method == M::setTrackMonitor)
         {
             int track = 0;

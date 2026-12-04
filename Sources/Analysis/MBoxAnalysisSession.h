@@ -2,6 +2,9 @@
 
 #include "MBoxAnalysisAlgorithms.h"
 #include "MBoxAnalysisCapture.h"
+#include "../Model/MBoxTimeline.h"
+
+#include <optional>
 
 //==============================================================================
 // The independent DSP state of one tap for one session (spec §7.9): its own algorithm
@@ -24,6 +27,10 @@ public:
     MBoxAnalysisTap& getTap() noexcept  { return m_tap; }
     const MBoxAnalysisProfile& getProfile() const noexcept  { return m_profile; }
     std::uint64_t getProcessedSamples() const noexcept  { return m_processed.load (std::memory_order_relaxed); }
+
+    // After the worker finished: the capture ended early at song frame end (see
+    // MBoxAnalysisResultAccumulator::truncate)
+    void truncate (std::int64_t end, double endTick)  { m_accumulator.truncate (end, endTick); }
 
     // After finalize(): the tap's result (ids filled in by the session)
     MBoxAnalysisResult makeResult() const;
@@ -88,6 +95,7 @@ struct MBoxAnalysisSession
     MBoxAnalysisCapturePlan m_plan;
     MBoxAnalysisWorker m_worker;
     std::uint64_t m_expectedSamples { 0 };   // every tap's range, summed
+    std::optional<MBoxTimeline> m_timeline;   // the song's, for frames <-> ticks
     juce::uint32 m_startedMs { 0 };
     bool m_drainRequested { false };
 };

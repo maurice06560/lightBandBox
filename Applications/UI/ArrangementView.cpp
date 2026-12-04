@@ -1,4 +1,5 @@
 #include "ArrangementView.h"
+#include "AnalysisHelpers.h"
 
 namespace
 {
@@ -531,6 +532,37 @@ void ArrangementView::paintPastEnd (juce::Graphics& g, juce::Rectangle<int> area
     if (song == nullptr)
         return;
 
+    // Analysis mode: what isn't analysed is darkened; while capturing, the part done is tinted
+    if (m_session.isAnalysisMode())
+    {
+        const auto& palette = ui::getTheme (*this).getPalette();
+        const auto startX = xForBeats (m_tempoMap->toBeats (m_session.getAnalysisStart()));
+        const auto end = shownAnalysisEnd();
+        const auto endX = end.has_value() ? xForBeats (m_tempoMap->toBeats (*end)) : startX;
+        const auto top = (float) area.getY(), height = (float) area.getHeight();
+        g.setColour (juce::Colours::black.withAlpha (0.45f));
+
+        if (startX > (float) area.getX())
+            g.fillRect (juce::Rectangle<float> ((float) area.getX(), top, juce::jmin (startX, (float) area.getRight()) - (float) area.getX(), height));
+
+        if (endX < (float) area.getRight())
+        {
+            const auto from = juce::jmax (endX, (float) area.getX());
+            g.fillRect (juce::Rectangle<float> (from, top, (float) area.getRight() - from, height));
+        }
+
+        if (m_session.isAnalysisCapturing())
+        {
+            if (const auto playhead = playheadX(); playhead > startX)
+            {
+                g.setColour (palette.accentWarm.withAlpha (0.08f));
+                g.fillRect (juce::Rectangle<float> (startX, top, juce::jmin (playhead, endX) - startX, height));
+            }
+        }
+
+        return;
+    }
+
     // Outside the locators is outside what plays
     const auto endX = xForBeats (m_tempoMap->toBeats (song->getRightLocator()));
 
@@ -568,10 +600,29 @@ void ArrangementView::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
     const auto band = juce::Rectangle<float> (juce::jmax ((float) area.getX(), startX), (float) area.getY() + 2.0f,
                                               0.0f, 14.0f).withRight (juce::jmin ((float) area.getRight(), endX));
 
-    if (band.getWidth() > 0.0f)
+    const auto analysis = m_session.isAnalysisMode();
+
+    if (band.getWidth() > 0.0f && ! analysis)
     {
         g.setColour (palette.accent.withAlpha (0.22f));
         g.fillRoundedRectangle (band, 3.0f);
+    }
+
+    // Analysis mode: the analysed range instead, in red
+    if (analysis)
+    {
+        if (const auto analysisEnd = analysisEndX())
+        {
+            const auto analysisStart = xForBeats (m_tempoMap->toBeats (m_session.getAnalysisStart()));
+            const auto analysisBand = juce::Rectangle<float> (juce::jmax ((float) area.getX(), analysisStart), (float) area.getY() + 2.0f, 0.0f, 14.0f)
+                                          .withRight (juce::jmin ((float) area.getRight(), *analysisEnd));
+
+            if (analysisBand.getWidth() > 0.0f)
+            {
+                g.setColour (palette.accentWarm.withAlpha (0.35f));
+                g.fillRoundedRectangle (analysisBand, 3.0f);
+            }
+        }
     }
 
     juce::Graphics::ScopedSaveState state (g);
@@ -624,11 +675,13 @@ void ArrangementView::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
     }
 
     // The locators. The end marker's label goes left of its line, so a ruler number never hides it.
+    // In analysis mode they step back (dimmed): red is the analysis range's.
     g.setFont (ui::LookAndFeel::makeFont (10.0f, true).withExtraKerningFactor (0.1f));
+    const auto locatorColour = analysis ? palette.textDim : palette.accentWarm;
 
     if (song->getLeftLocator() != Bar {} && startX >= (float) area.getX() && startX <= (float) area.getRight())
     {
-        g.setColour (palette.accentWarm);
+        g.setColour (locatorColour);
         g.fillRect (juce::Rectangle<float> (startX - 1.0f, (float) area.getY(), 2.0f, (float) area.getHeight()));
         g.drawText ("START", juce::Rectangle<float> (startX + 4.0f, (float) area.getBottom() - 15.0f, 40.0f, 12.0f),
                     juce::Justification::centredLeft, false);
@@ -636,11 +689,53 @@ void ArrangementView::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
 
     if (endX >= (float) area.getX() && endX <= (float) area.getRight())
     {
-        g.setColour (palette.accentWarm);
+        g.setColour (locatorColour);
         g.fillRect (juce::Rectangle<float> (endX - 1.0f, (float) area.getY(), 2.0f, (float) area.getHeight()));
         g.drawText ("END", juce::Rectangle<float> (endX - 34.0f, (float) area.getBottom() - 15.0f, 30.0f, 12.0f),
                     juce::Justification::centredRight, false);
     }
+
+    // The analysis end: a red line with a grip, labelled
+    if (const auto analysisEnd = analysisEndX(); analysis && analysisEnd.has_value()
+                                                 && *analysisEnd >= (float) area.getX() && *analysisEnd <= (float) area.getRight())
+    {
+        const auto x = *analysisEnd;
+        g.setColour (palette.accentWarm);
+        g.fillRect (juce::Rectangle<float> (x - 1.0f, (float) area.getY(), 2.0f, (float) area.getHeight()));
+        g.fillRoundedRectangle (juce::Rectangle<float> (x - 4.0f, (float) area.getY() + 1.0f, 8.0f, 16.0f), 2.0f);
+        g.drawText ("ANALYSIS END", juce::Rectangle<float> (x - 84.0f, (float) area.getBottom() - 15.0f, 80.0f, 12.0f),
+                    juce::Justification::centredRight, false);
+    }
+}
+
+std::optional<Bar> ArrangementView::shownAnalysisEnd() const
+{
+    if (m_analysisDrag.has_value() && m_analysisDrag->active && m_analysisDrag->preview.has_value())
+        return m_analysisDrag->preview;
+
+    return m_session.getAnalysisEnd();
+}
+
+std::optional<float> ArrangementView::analysisEndX() const
+{
+    const auto end = shownAnalysisEnd();
+
+    if (! end.has_value() || m_tempoMap == nullptr)
+        return std::nullopt;
+
+    return xForBeats (m_tempoMap->toBeats (*end));
+}
+
+std::optional<Bar> ArrangementView::analysisEndAt (const juce::MouseEvent& e)
+{
+    const auto beats = beatsForX (e.position.x);
+
+    // Past the song's last bar: its end (the right locator caps it anyway)
+    if (beats >= m_tempoMap->getLengthInBeats())
+        if (auto* song = m_session.getSelectedSong())
+            return m_session.constrainAnalysisEnd (song->getRightLocator());
+
+    return m_session.constrainAnalysisEnd (barAt (beats, ! e.mods.isShiftDown()));
 }
 
 void ArrangementView::paintTempoLane (juce::Graphics& g, juce::Rectangle<int> header, juce::Rectangle<int> lane)
@@ -885,6 +980,9 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
         detail = "DMX, " + juce::String ((int) dmx->getCues().size()) + (dmx->getCues().size() == 1 ? " cue" : " cues");
     else
         detail = "Cue clicks";
+
+    if ((type == TrackType::Audio || type == TrackType::Physical) && track.getInstrumentType() != MBoxInstrumentType::Unknown)
+        detail = AnalysisHelpers::instrumentName (track.getInstrumentType()) + "  |  " + detail;
 
     g.setColour (palette.textDim.brighter (0.3f));
     g.setFont (ui::LookAndFeel::makeFont (11.5f));
@@ -1525,13 +1623,16 @@ void ArrangementView::paintPlayheadAndCursor (juce::Graphics& g)
     juce::Graphics::ScopedSaveState state (g);
     g.reduceClipRegion (timeline);
 
-    // Edit cursor: a thin accent line with a small flag in the ruler.
+    // Edit cursor: a thin accent line with a small flag in the ruler. Red in analysis mode, where
+    // it is the analysis start.
+    const auto cursorColour = m_session.isAnalysisMode() ? palette.accentWarm : palette.accent;
     const auto cursorX = xForBeats (m_tempoMap->toBeats (m_session.getCursor()));
-    g.setColour (palette.accent.withAlpha (0.45f));
-    g.fillRect (juce::Rectangle<float> (cursorX, (float) rulerHeight, 1.0f, (float) (timeline.getHeight() - rulerHeight)));
+    g.setColour (cursorColour.withAlpha (m_session.isAnalysisMode() ? 0.8f : 0.45f));
+    g.fillRect (juce::Rectangle<float> (cursorX, (float) rulerHeight, m_session.isAnalysisMode() ? 2.0f : 1.0f,
+                                        (float) (timeline.getHeight() - rulerHeight)));
     juce::Path flag;
     flag.addTriangle (cursorX - 5.0f, (float) rulerHeight - 9.0f, cursorX + 5.0f, (float) rulerHeight - 9.0f, cursorX, (float) rulerHeight - 2.0f);
-    g.setColour (palette.accent);
+    g.setColour (cursorColour);
     g.fillPath (flag);
 
     // Playhead: white line with a triangular head, like Logic.
@@ -1570,6 +1671,24 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
         }
 
+        return;
+    }
+
+    // Analysis mode: the ruler sets the range. Its end flag is dragged; elsewhere a click moves
+    // the start (the cursor) and a drag from there sets the end.
+    if (hit.zone == Zone::Ruler && m_session.isAnalysisMode())
+    {
+        if (m_session.isAnalysisBusy())
+            return;
+
+        if (const auto endX = analysisEndX(); endX.has_value() && std::abs (e.position.x - *endX) <= 6.0f)
+        {
+            m_analysisDrag = AnalysisDrag { true, m_session.getAnalysisEnd() };
+            return;
+        }
+
+        m_session.setCursor (barAt (hit.beats, false));
+        m_analysisDrag = AnalysisDrag {};
         return;
     }
 
@@ -1617,6 +1736,21 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
 
 void ArrangementView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (m_analysisDrag.has_value() && m_tempoMap != nullptr)
+    {
+        if (! m_analysisDrag->active && e.getDistanceFromDragStart() < 3)
+            return;
+
+        m_analysisDrag->active = true;
+
+        if (const auto end = analysisEndAt (e))
+            m_analysisDrag->preview = end;
+
+        setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        repaint();
+        return;
+    }
+
     if (! m_wavDrag.has_value() || m_tempoMap == nullptr)
         return;
 
@@ -1649,6 +1783,19 @@ void ArrangementView::mouseDrag (const juce::MouseEvent& e)
 
 void ArrangementView::mouseUp (const juce::MouseEvent&)
 {
+    if (m_analysisDrag.has_value())
+    {
+        const auto drag = *m_analysisDrag;
+        m_analysisDrag.reset();
+        setMouseCursor (juce::MouseCursor::NormalCursor);
+
+        if (drag.active && drag.preview.has_value() && drag.preview != m_session.getAnalysisEnd())
+            m_session.setAnalysisEnd (drag.preview);
+
+        repaint();
+        return;
+    }
+
     if (! m_wavDrag.has_value())
         return;
 
@@ -1667,6 +1814,15 @@ void ArrangementView::mouseUp (const juce::MouseEvent&)
 
 void ArrangementView::mouseMove (const juce::MouseEvent& e)
 {
+    // The analysis end's flag can be grabbed
+    if (m_session.isAnalysisMode() && ! m_session.isAnalysisBusy() && e.position.y < (float) rulerHeight)
+    {
+        const auto endX = analysisEndX();
+        const auto overFlag = endX.has_value() && std::abs (e.position.x - *endX) <= 6.0f;
+        setMouseCursor (overFlag ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+        return;
+    }
+
     // No grab cursor while playback locks editing: the region can't be moved then.
     const auto overRegion = wavRegionAt (e.position) != nullptr && ! m_session.isEditLocked();
     setMouseCursor (overRegion ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);

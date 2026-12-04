@@ -2,6 +2,8 @@
 #include "AudioDevicePanel.h"
 #include "BanksEditor.h"
 #include "TunerPanel.h"
+#include "AnalysisProfilesWindow.h"
+#include "AnalysisResultsWindow.h"
 
 namespace
 {
@@ -256,4 +258,48 @@ void MainComponent::sessionTunerChanged()
     }
 
     m_transport.setTunerShown (on);
+}
+
+//==============================================================================
+void MainComponent::sessionAnalysisCompleted (std::int64_t sessionId)
+{
+    const auto info = m_session.getCore().getAnalysisSession (sessionId);
+
+    if (info.has_value() && juce::String (info->m_songName) == m_session.getSelectedSongName()
+        && juce::String (info->m_playlistName) == m_session.getSelectedPlaylistName())
+        showAnalysisResults (sessionId);
+}
+
+void MainComponent::showAnalysisResults (std::int64_t sessionId)
+{
+    if (m_resultsWindow == nullptr)
+    {
+        m_resultsWindow = std::make_unique<ui::Window> ("Analysis results", true, true);
+        m_resultsWindow->setContent (std::make_unique<AnalysisResultsPanel> (m_session), 1180, 720);
+        m_resultsWindow->setResizeLimits (760, 480, 4000, 3000);
+        m_resultsWindow->onCloseButtonPressed = [this] { m_resultsWindow->setVisible (false); };
+    }
+
+    if (auto* panel = dynamic_cast<AnalysisResultsPanel*> (m_resultsWindow->getContent()))
+        panel->showSession (sessionId);
+
+    m_resultsWindow->setVisible (true);
+    m_resultsWindow->toFront (true);
+}
+
+void MainComponent::showAnalysisProfile (std::int64_t profileId)
+{
+    if (m_profilesWindow == nullptr)
+    {
+        m_profilesWindow = std::make_unique<ui::Window> ("Analysis profiles", true, true);
+        m_profilesWindow->setContent (std::make_unique<AnalysisProfilesPanel> (m_session), 980, 640);
+        m_profilesWindow->setResizeLimits (720, 480, 4000, 3000);
+        m_profilesWindow->onCloseButtonPressed = [this] { m_profilesWindow->setVisible (false); };
+    }
+
+    if (auto* panel = dynamic_cast<AnalysisProfilesPanel*> (m_profilesWindow->getContent()))
+        panel->showProfile (profileId);
+
+    m_profilesWindow->setVisible (true);
+    m_profilesWindow->toFront (true);
 }

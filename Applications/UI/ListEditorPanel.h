@@ -4,7 +4,8 @@
 #include "UIHelpers.h"
 
 /** Right-hand editor, like Logic's list editors: a segmented control switches between the song's
-    settings, the selected track's settings, and the Tempo, Signature and Bankslot lists.
+    settings, the selected track's settings, the Tempo, Signature and Bankslot lists, and the
+    song's analysis (configuration and sessions).
 */
 class ListEditorPanel final : public ui::Panel,
                               private Session::Listener
@@ -39,7 +40,7 @@ private:
     void showInList (Session::ListTab, const Bar&) override;
 
     Session& m_session;
-    ui::SegmentedControl m_tabs { { "Song", "Track", "Tempo", "Signature", "Bankslots" } };
+    ui::SegmentedControl m_tabs { { "Song", "Track", "Tempo", "Signature", "Bankslots", "Analysis" } };
     ui::Label m_lockedNote { "Stop (S) to edit. The mix, the metronome and the song end stay live.", ui::Label::Style::Caption };
     std::vector<std::unique_ptr<juce::Component>> m_pages;
 

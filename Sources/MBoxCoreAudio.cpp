@@ -947,10 +947,23 @@ std::optional<MBoxAnalysisConfiguration> MBoxCoreAudio::Impl::loadAnalysisConfig
     {
         configuration = m_analyzer->makeDefaultConfiguration (playlist->getName(), *song);
 
-        // Saved at once, so its taps have stable ids to refer to
+        // Saved at once, so its taps have stable ids to refer to; then the masking pairs, which
+        // refer to them
         if (createDefault && ! m_analyzer->isBusy())
-            if (const auto result = repository.saveConfiguration (configuration); result.failed())
+        {
+            auto result = repository.saveConfiguration (configuration);
+
+            if (result.wasOk())
+            {
+                MBoxAnalyzer::addDefaultCrossTrack (configuration);
+
+                if (! configuration.m_crossTrack.empty())
+                    result = repository.saveConfiguration (configuration);
+            }
+
+            if (result.failed())
                 juce::Logger::writeToLog ("MBoxCoreAudio: default analysis configuration not saved: " + result.getErrorMessage());
+        }
     }
 
     // The source names, for display (they aren't stored: tracks can be renamed)
@@ -1790,6 +1803,31 @@ MBoxResult MBoxCoreAudio::setTrackMonitor (int trackId, bool on)
     return MBoxResult::ok();
 }
 
+MBoxResult MBoxCoreAudio::setTrackInstrument (int trackId, MBoxInstrumentType instrument)
+{
+    auto* song = m_impl->getSelectedSong();
+
+    if (song == nullptr)
+        return MBoxResult::fail ("No song selected");
+
+    auto* track = song->getTrack (trackId);
+
+    if (track == nullptr || (track->getType() != TrackType::Audio && track->getType() != TrackType::Physical))
+        return MBoxResult::fail ("Track " + std::to_string (trackId) + " is not an audio or physical track");
+
+    if (instrument == MBoxInstrumentType::MixBus)
+        return MBoxResult::fail ("mixBus is for masters only");
+
+    track->setInstrumentType (instrument);
+    m_impl->markDirty();
+
+    auto data = makeObject();
+    set (data, "track", trackId);
+    set (data, "instrument", juce::String (toString (instrument)));
+    m_impl->emit (MBoxComAPI::Event::mixChanged, data);
+    return MBoxResult::ok();
+}
+
 MBoxResult MBoxCoreAudio::setBusVolume (int bus, double volumeDb)
 {
     return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setMasterVolume (volumeDb); });
@@ -1864,6 +1902,9 @@ std::string MBoxCoreAudio::getMixJson (int bus) const
 
             if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (track))
                 set (entry, "monitor", physical->isMonitored());
+
+            if (track != nullptr && (track->getType() == TrackType::Audio || track->getType() == TrackType::Physical))
+                set (entry, "instrument", juce::String (toString (track->getInstrumentType())));
 
             tracks.add (entry);
         }
@@ -2431,6 +2472,40 @@ MBoxResult MBoxCoreAudio::setAnalysisRange (const std::string& playlistName, con
     configuration->m_start = start;
     configuration->m_end = end;
     return setAnalysisConfiguration (*configuration);
+}
+
+MBoxResult MBoxCoreAudio::resetAnalysisConfiguration (const std::string& playlistName, const std::string& songName)
+{
+    auto current = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
+
+    if (! current.has_value())
+        return m_impl->analysisAvailable() ? MBoxResult::fail ("No song " + songName + " in playlist " + playlistName)
+                                           : m_impl->analysisUnavailable();
+
+    if (m_impl->m_analyzer->isBusy())
+        return MBoxResult::fail ("An analysis is running: its configuration can't change until it completes");
+
+    auto* song = getSongInstance (current->m_playlistName, current->m_songName);
+
+    if (song == nullptr)
+        return MBoxResult::fail ("No song " + songName + " in playlist " + playlistName);
+
+    auto configuration = m_impl->m_analyzer->makeDefaultConfiguration (juce::String (current->m_playlistName), *song);
+    configuration.m_configurationId = current->m_configurationId;
+    configuration.m_name = current->m_name;
+    configuration.m_enabled = false;
+
+    // The same capture points keep their ids (they are unique per configuration)
+    for (auto& tap : configuration.m_taps)
+        for (const auto& old : current->m_taps)
+            if (old.m_trackId == tap.m_trackId && old.m_bus == tap.m_bus && old.m_analysisPoint == tap.m_analysisPoint)
+                tap.m_tapId = old.m_tapId;
+
+    if (const auto result = setAnalysisConfiguration (configuration); ! result.wasOk())
+        return result;
+
+    MBoxAnalyzer::addDefaultCrossTrack (configuration);
+    return setAnalysisConfiguration (configuration);
 }
 
 std::vector<MBoxAnalysisTapConfiguration> MBoxCoreAudio::getAvailableAnalysisTaps (const std::string& playlistName,

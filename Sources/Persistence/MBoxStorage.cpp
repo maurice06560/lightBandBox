@@ -44,6 +44,14 @@ namespace
 
         return juce::File::isAbsolutePath (path) ? juce::File (path) : base.getChildFile (path);
     }
+
+    // A missing or unknown name reads as unknown ("generic"), so older files load unchanged
+    MBoxInstrumentType readInstrument (const juce::var& entry)
+    {
+        auto type = MBoxInstrumentType::Unknown;
+        fromString (get (entry, "instrument").toString().toStdString(), type);
+        return type;
+    }
 }
 
 //==============================================================================
@@ -511,6 +519,9 @@ juce::var MBoxStorage::tracksToJson (const MBoxSong& song, const juce::File& tra
         set (entry, "name", track->getName());
         set (entry, "type", juce::String (toString (track->getType())));
 
+        if (track->getInstrumentType() != MBoxInstrumentType::Unknown)
+            set (entry, "instrument", juce::String (toString (track->getInstrumentType())));
+
         if (const auto* audio = dynamic_cast<const MBoxAudioTrack*> (track.get()))
         {
             set (entry, "audioStart", positionToJson (audio->getAudioStart()));
@@ -620,11 +631,13 @@ juce::Result MBoxStorage::tracksFromJson (const juce::var& json, MBoxSong& song,
             audio->setAudioStart (start);
             audio->setFilename (fromStoredPath (get (entry, "file").toString(), tracksDirectory),
                                 (juce::int64) get (entry, "lengthInFrames", 0));
+            audio->setInstrumentType (readInstrument (entry));
             song.addTrackForStorage (std::move (audio));
         }
         else if (type == TrackType::Physical)
         {
             auto physical = std::make_unique<MBoxPhysicalTrack> (id, name);
+            physical->setInstrumentType (readInstrument (entry));
             physical->setPhysicalInput (get (entry, "physicalInput", 0));
             physical->setDIOutput (get (entry, "diOutput", -1));
             physical->setMonitored (get (entry, "monitor", false));

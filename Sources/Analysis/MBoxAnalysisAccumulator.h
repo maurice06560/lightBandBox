@@ -83,6 +83,10 @@ public:
     // The bank slot playing from a position on (physical taps)
     void setSlotAt (std::int64_t position, int bank, int slot);
 
+    // The capture ended early at song frame end (a Stop): the summary and the frames end there,
+    // frames starting at or after it are dropped and the one it cuts is marked incomplete
+    void truncate (std::int64_t end, double endTick);
+
     MBoxAnalysisSummary makeSummary() const;
     std::vector<MBoxAnalysisFrame> makeFrames() const;
 
@@ -138,6 +142,7 @@ private:
         std::map<std::int64_t, SpectrumStat> m_spectra;
         bool m_discontinuous { false };
         bool m_hasData { false };
+        bool m_truncated { false };
     };
 
     struct FrameSet
