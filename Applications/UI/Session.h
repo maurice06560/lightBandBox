@@ -8,6 +8,7 @@
 
 #include <array>
 #include <optional>
+#include <set>
 #include <span>
 
 //==============================================================================
@@ -118,7 +119,20 @@ public:
     void selectPlaylist (const juce::String& playlist);
     // Stops playback and selects the song in the library, loading its playlist if needed
     void selectSong (const juce::String& playlist, const juce::String& song);
+    // Selects only this track (clears a multiple selection); it becomes the range anchor
     void selectTrack (int trackId);
+    // Cmd-click: adds the track to the selection, or takes it out. An added track becomes the
+    // primary one (getSelectedTrackId(), what the editor shows) and the range anchor; taking the
+    // primary out hands that role to another selected track. The last selected track stays selected.
+    void toggleTrackSelection (int trackId);
+    // Shift-click: adds every track from the range anchor (the last clicked track, else the
+    // primary) to the clicked one, in song order; the clicked one becomes the primary.
+    void extendTrackSelection (int trackId);
+    // A click on a track with these modifiers: Shift extends, Cmd toggles, else selects only it
+    void clickTrack (int trackId, const juce::ModifierKeys& mods);
+    // The selected tracks of the selected song, in song order (the primary included)
+    std::vector<int> getSelectedTrackIds() const;
+    bool isTrackSelected (int trackId) const;
     // Selects the song the library has loaded, or else the first song of the first playlist
     // that has one. Called at startup.
     void selectFirstSong();
@@ -324,6 +338,8 @@ private:
 
     juce::String m_playlist, m_song;
     int m_trackId { 0 };
+    int m_rangeAnchorTrackId { 0 };   // where Shift-click ranges start; 0 until the first one
+    std::set<int> m_extraTrackIds;   // selected with Shift besides m_trackId (may hold removed tracks: read through isTrackSelected())
     int m_bus { 1 };
     Bar m_cursor;
 

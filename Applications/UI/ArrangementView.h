@@ -24,7 +24,8 @@
     Analysis mode (Docs/AnalysisUIPlan.md §2): the edit cursor is red (the analysis start); a drag in
     the ruler sets the analysis end, its flag can be dragged, and outside the range is darkened.
 
-    Click: select a track / move the edit cursor. Drag a WAV region left or right to move it (smoothly, to the
+    Click: select a track / move the edit cursor. Shift-click adds the range of tracks from the last
+    clicked one; Cmd-click adds or removes one track (the mixer's selected faders move together). Drag a WAV region left or right to move it (smoothly, to the
     tick; hold Shift to snap to beats). Double-click a lane to add an entry there (tempo, signature,
     bankslot switch, cue clicks, a MIDI note, a DMX fade) or to place a WAV; double-click a track header to rename the track.
     Wheel scrolls; shift-wheel scrolls sideways; cmd/ctrl-wheel zooms. Zoom goes from the whole song

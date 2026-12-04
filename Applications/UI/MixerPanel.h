@@ -14,6 +14,7 @@
     to the new values), and so do plugin windows. Inserts are added and removed while stopped.
 */
 class MixerPanel final : public ui::Panel,
+                         private juce::ScrollBar::Listener,
                          private Session::Listener,
                          private juce::Timer
 {
@@ -41,6 +42,19 @@ private:
     void timerCallback() override;
     void rebuildStrips();
     void layoutStrips();
+
+    // Insert scrolling: every strip shows the same rows of a shared, bottom-aligned column
+    void updateInsertScroll (int totalRows);
+    void scrollInserts (int firstRow);
+    void positionInsertScroll();
+    void scrollBarMoved (juce::ScrollBar*, double newRangeStart) override;
+    /** Grouped faders: dragging a selected track's fader moves the other selected tracks' faders
+        by the same amount of travel (each clamped to its range).
+    */
+    void beginGroupDrag (int trackId);
+    void applyGroupDrag (int trackId);
+    Strip* findStrip (int trackId) const;
+
     /** The click has a strip while the selected song's metronome isn't off. */
     bool showsClick (const MBoxSong& song) const;
 
@@ -49,7 +63,21 @@ private:
     juce::Viewport m_viewport;
     juce::Component m_content;
     std::vector<std::unique_ptr<Strip>> m_strips;
-    std::vector<int> m_stripTrackIds;   // the track ids the strips were built for; 0 = metronome, -1 = master
+    std::vector<int> m_stripTrackIds;
+
+    struct GroupDrag
+    {
+        int m_trackId { 0 };                                 // the fader being dragged
+        double m_startProportion { 0.0 };                    // its travel (0..1) at the start
+        std::vector<std::pair<int, double>> m_followers;    // the other selected tracks and their start travel
+    };
+
+    std::optional<GroupDrag> m_groupDrag;
+
+    static constexpr int insertScrollWidth = 8;
+    juce::ScrollBar m_insertScroll { true };   // vertical, right of the strips, beside their insert area
+    int m_insertTotalRows = 1;                  // rows of the busiest strip: its plugins and the Add pill
+    int m_insertFirstRow = 0;                   // the top row shown   // the track ids the strips were built for; 0 = metronome, -1 = master
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MixerPanel)
 };

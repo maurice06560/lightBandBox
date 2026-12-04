@@ -58,6 +58,56 @@ public:
             expect (session.getTrackMix (trackId) != nullptr);
         }
 
+        beginTest ("Shift-selection adds and removes tracks; a plain selection clears it");
+        {
+            const auto first = session.getSelectedTrackId();
+            int second = 0, third = 0;
+            expect (session.editSong ([&] (MBoxSong& song) { return song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Keys"), &second); }).wasOk());
+            expect (session.editSong ([&] (MBoxSong& song) { return song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Pad"), &third); }).wasOk());
+
+            session.selectTrack (first);
+            session.toggleTrackSelection (third);
+            expect (session.getSelectedTrackIds() == std::vector<int> { first, third });
+            expectEquals (session.getSelectedTrackId(), third);   // the added track becomes the primary
+            expect (! session.isTrackSelected (second));
+
+            session.toggleTrackSelection (third);                 // removing the primary hands it on
+            expect (session.getSelectedTrackIds() == std::vector<int> { first });
+            expectEquals (session.getSelectedTrackId(), first);
+
+            session.toggleTrackSelection (first);                 // the last one stays selected
+            expect (session.getSelectedTrackIds() == std::vector<int> { first });
+
+            session.toggleTrackSelection (second);
+            session.toggleTrackSelection (third);
+            expectEquals ((int) session.getSelectedTrackIds().size(), 3);
+            session.selectTrack (second);
+            expect (session.getSelectedTrackIds() == std::vector<int> { second });
+
+            session.toggleTrackSelection (third);
+            expect (session.editSong ([&] (MBoxSong& song) { return song.removeTrack (third); }).wasOk());
+            expect (session.getSelectedTrackIds() == std::vector<int> { second });
+
+            // Shift: the range from the last clicked track
+            int fourth = 0;
+            expect (session.editSong ([&] (MBoxSong& song) { return song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Strings"), &third); }).wasOk());
+            expect (session.editSong ([&] (MBoxSong& song) { return song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Brass"), &fourth); }).wasOk());
+            session.selectTrack (first);                           // the last click starts the range
+            session.extendTrackSelection (third);
+            expect (session.getSelectedTrackIds() == std::vector<int> { first, second, third });
+            expectEquals (session.getSelectedTrackId(), third);
+            session.extendTrackSelection (fourth);                 // still from the same start
+            expect (session.getSelectedTrackIds() == std::vector<int> { first, second, third, fourth });
+
+            session.selectTrack (fourth);
+            session.extendTrackSelection (second);                 // backwards works too
+            expect (session.getSelectedTrackIds() == std::vector<int> { second, third, fourth });
+
+            session.selectTrack (first);
+            for (auto id : { second, third, fourth })
+                expect (session.editSong ([&] (MBoxSong& song) { return song.removeTrack (id); }).wasOk());
+        }
+
         beginTest ("Live mixing waits for the load, then reaches the library");
         {
             const auto trackId = session.getSelectedTrackId();

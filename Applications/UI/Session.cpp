@@ -113,6 +113,8 @@ void Session::handleEvent (const MBoxEvent& event)
             m_playlist = playlist;
             m_song = song;
             m_trackId = 0;
+            m_extraTrackIds.clear();
+            m_rangeAnchorTrackId = 0;
             m_cursor = songStartCursor();
             changed();
         }
@@ -251,6 +253,8 @@ void Session::selectPlaylist (const juce::String& playlist)
     m_playlist = playlist;
     m_song = {};
     m_trackId = 0;
+    m_extraTrackIds.clear();
+    m_rangeAnchorTrackId = 0;
     m_cursor = {};
     changed();
 }
@@ -267,6 +271,8 @@ void Session::selectSong (const juce::String& playlist, const juce::String& song
     m_playlist = playlist;
     m_song = song;
     m_trackId = 0;
+    m_extraTrackIds.clear();
+    m_rangeAnchorTrackId = 0;
     m_cursor = songStartCursor();
 
     // Set first: selecting within the loaded playlist reports songChanged at once
@@ -290,11 +296,125 @@ void Session::selectSong (const juce::String& playlist, const juce::String& song
 
 void Session::selectTrack (int trackId)
 {
-    if (trackId == m_trackId)
+    m_rangeAnchorTrackId = trackId;   // a later Shift-click selects the range from here
+
+    if (trackId == m_trackId && m_extraTrackIds.empty())
         return;
 
     m_trackId = trackId;
+    m_extraTrackIds.clear();
     changed();
+}
+
+void Session::toggleTrackSelection (int trackId)
+{
+    if (trackId == 0)
+        return;
+
+    if (! isTrackSelected (trackId))
+    {
+        if (m_trackId != 0)
+            m_extraTrackIds.insert (m_trackId);
+
+        m_extraTrackIds.erase (trackId);
+        m_trackId = trackId;
+        m_rangeAnchorTrackId = trackId;
+        changed();
+        return;
+    }
+
+    // Taking a track out: never the last one
+    const auto selected = getSelectedTrackIds();
+
+    if (selected.size() <= 1)
+        return;
+
+    m_extraTrackIds.erase (trackId);
+
+    if (trackId == m_trackId)
+    {
+        m_trackId = selected.front() != trackId ? selected.front() : selected[1];
+        m_extraTrackIds.erase (m_trackId);
+    }
+
+    changed();
+}
+
+void Session::extendTrackSelection (int trackId)
+{
+    const auto* song = m_core.getSongInstance (str (m_playlist), str (m_song));
+
+    if (song == nullptr || song->getTrack (trackId) == nullptr)
+        return;
+
+    // The range starts at the last clicked track; without one (or once removed), at the primary
+    if (m_rangeAnchorTrackId == 0 || song->getTrack (m_rangeAnchorTrackId) == nullptr)
+        m_rangeAnchorTrackId = m_trackId;
+
+    if (m_rangeAnchorTrackId == 0 || song->getTrack (m_rangeAnchorTrackId) == nullptr)
+    {
+        selectTrack (trackId);
+        return;
+    }
+
+    // Every track from the anchor to the clicked one, whichever comes first
+    bool inRange = false;
+
+    for (const auto& track : song->getTracks())
+    {
+        const auto id = track->getId();
+        const auto isEnd = id == m_rangeAnchorTrackId || id == trackId;
+
+        if (isEnd || inRange)
+            m_extraTrackIds.insert (id);
+
+        if (isEnd && m_rangeAnchorTrackId != trackId)
+            inRange = ! inRange;
+    }
+
+    if (m_trackId != 0)
+        m_extraTrackIds.insert (m_trackId);
+
+    m_trackId = trackId;
+    m_extraTrackIds.erase (trackId);
+    changed();
+}
+
+void Session::clickTrack (int trackId, const juce::ModifierKeys& mods)
+{
+    if (mods.isShiftDown())
+        extendTrackSelection (trackId);
+    else if (mods.isCommandDown())
+        toggleTrackSelection (trackId);
+    else
+        selectTrack (trackId);
+}
+
+std::vector<int> Session::getSelectedTrackIds() const
+{
+    std::vector<int> ids;
+
+    if (const auto* song = m_core.getSongInstance (str (m_playlist), str (m_song)))
+        for (const auto& track : song->getTracks())
+            if (track->getId() == m_trackId || m_extraTrackIds.count (track->getId()) > 0)
+                ids.push_back (track->getId());
+
+    return ids;
+}
+
+bool Session::isTrackSelected (int trackId) const
+{
+    if (trackId == 0)
+        return false;
+
+    if (trackId == m_trackId)
+        return true;
+
+    if (m_extraTrackIds.count (trackId) == 0)
+        return false;
+
+    const auto* song = m_core.getSongInstance (str (m_playlist), str (m_song));
+    return song != nullptr && song->getTrack (trackId) != nullptr;
 }
 
 void Session::selectFirstSong()
@@ -307,6 +427,8 @@ void Session::selectFirstSong()
         m_playlist = juce::String (info.m_playlist);
         m_song = juce::String (info.m_song);
         m_trackId = 0;
+        m_extraTrackIds.clear();
+        m_rangeAnchorTrackId = 0;
         m_cursor = songStartCursor();
         changed();
         return;
@@ -350,8 +472,25 @@ void Session::validateSelection()
 
     if (auto* song = getSelectedSong())
     {
+        // A removed primary track hands over to another selected one, else to the first track
         if (song->getTrack (m_trackId) == nullptr)
-            m_trackId = song->getTracks().empty() ? 0 : song->getTracks().front()->getId();
+        {
+            m_trackId = 0;
+
+            for (const auto& track : song->getTracks())
+            {
+                if (m_extraTrackIds.count (track->getId()) > 0)
+                {
+                    m_trackId = track->getId();
+                    break;
+                }
+            }
+
+            if (m_trackId == 0 && ! song->getTracks().empty())
+                m_trackId = song->getTracks().front()->getId();
+        }
+
+        std::erase_if (m_extraTrackIds, [song, this] (int id) { return id == m_trackId || song->getTrack (id) == nullptr; });
 
         if (m_cursor.m_bar > song->getTotalBar())
             m_cursor = songStartCursor();
@@ -359,6 +498,8 @@ void Session::validateSelection()
     else
     {
         m_trackId = 0;
+        m_extraTrackIds.clear();
+        m_rangeAnchorTrackId = 0;
     }
 }
 

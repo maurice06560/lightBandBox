@@ -923,7 +923,7 @@ void ArrangementView::paintTracks (juce::Graphics& g)
         if (row.getBottom() < area.getY() || row.getY() > area.getBottom())
             continue;
 
-        const auto selected = tracks[i]->getId() == m_session.getSelectedTrackId();
+        const auto selected = m_session.isTrackSelected (tracks[i]->getId());
         paintTrackHeader (g, row.withWidth (headerWidth), *tracks[i], (int) i, selected);
         paintTrackLane (g, row.withTrimmedLeft (headerWidth), *tracks[i], selected);
     }
@@ -1686,7 +1686,11 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
 
     if (auto* track = wavRegionAt (e.position); track != nullptr && ! e.mods.isPopupMenu())
     {
-        m_session.selectTrack (track->getId());
+        // Shift / Cmd add the track to the selection (the drag still works, Shift snapping to beats)
+        if (! (e.mods.isShiftDown() || e.mods.isCommandDown()))
+            m_session.selectTrack (track->getId());
+        else if (! m_session.isTrackSelected (track->getId()))
+            m_session.clickTrack (track->getId(), e.mods);
 
         if (m_session.canEdit())
         {
@@ -1743,15 +1747,26 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
             else if (button == HeaderButton::monitor && physical != nullptr)
                 m_session.setTrackMonitor (trackId, ! physical->isMonitored());
             else
-                m_session.selectTrack (trackId);
+                m_session.clickTrack (trackId, e.mods);
 
             break;
         }
 
         case Zone::TrackLane:
-            m_session.selectTrack (song->getTracks()[(size_t) hit.trackIndex]->getId());
+        {
+            // Shift / Cmd-click change the selection without moving the cursor
+            const auto trackId = song->getTracks()[(size_t) hit.trackIndex]->getId();
+
+            if (e.mods.isShiftDown() || e.mods.isCommandDown())
+            {
+                m_session.clickTrack (trackId, e.mods);
+                break;
+            }
+
+            m_session.selectTrack (trackId);
             m_session.setCursor (barAt (hit.beats, false));
             break;
+        }
 
         case Zone::None:
             break;

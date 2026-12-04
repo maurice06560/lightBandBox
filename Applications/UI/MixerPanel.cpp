@@ -28,8 +28,10 @@ namespace
     constexpr double balanceScale = 100.0;
 }
 
-/** A strip's insert plugins as a column of pills, in processing order, then an "Add" pill while
-    there is room. Clicking a plugin opens its window (during playback too, heard live); its ×
+/** A strip's insert plugins as a column of pills, in processing order, then an "Add" pill. Every
+    strip's column is bottom-aligned in a shared column of MixerPanel::m_insertTotalRows rows (so the
+    Add pills line up), of which the strip shows insertRows from MixerPanel::m_insertFirstRow: the
+    mixer's insert scroll bar, or the wheel over the inserts, scrolls them all together. Clicking a plugin opens its window (during playback too, heard live); its ×
     (shown on hover) or its right-click menu removes it, and the menu bypasses it. Adding and
     removing are refused while a song plays or is paused.
 */
@@ -39,11 +41,35 @@ class MixerPanel::InsertSlots final : public juce::Component,
 public:
     static constexpr int rowHeight = 18;
     static constexpr int rowGap = 2;
+    static constexpr int moreHeight = 11;   // the band above the rows: "N more" while plugins are scrolled out above
 
     InsertSlots (Session& session, PluginWindows& windows, int stripId)
         : m_session (session), m_windows (windows), m_stripId (stripId) {}
 
     std::function<juce::String()> stripName;
+    std::function<int()> firstRow;        // the scrolled column's top row (0 when not set)
+    std::function<int()> totalRows;       // the column's rows (this strip's plugins + Add when not set)
+    std::function<void (int)> scrollBy;   // scrolls every strip's inserts by this many rows
+
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+    {
+        // Vertical wheel: the inserts; anything else goes on to the mixer (sideways scrolling)
+        if (scrollBy != nullptr && std::abs (wheel.deltaY) > std::abs (wheel.deltaX))
+        {
+            m_wheelRows += -wheel.deltaY * 8.0f;
+            const auto rows = (int) m_wheelRows;
+
+            if (rows != 0)
+            {
+                m_wheelRows -= (float) rows;
+                scrollBy (rows);
+            }
+
+            return;
+        }
+
+        juce::Component::mouseWheelMove (e, wheel);
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -55,10 +81,34 @@ public:
         const auto& palette = ui::getTheme (*this).getPalette();
         const auto locked = m_session.isEditLocked();
         const auto count = (int) inserts->size();
+
+        // More plugins above the shown rows: an up arrow and their number
+        if (const auto above = hiddenAbove(); above > 0)
+        {
+            auto band = moreBounds().toFloat();
+            const auto text = juce::String (above) + " more";
+            const auto font = ui::LookAndFeel::makeFont (9.0f, true);
+            const auto textWidth = juce::GlyphArrangement::getStringWidth (font, text);
+            auto content = band.withSizeKeepingCentre (juce::jmin (band.getWidth(), textWidth + 10.0f), band.getHeight());
+
+            juce::Path arrow;
+            const auto tip = content.removeFromLeft (7.0f).withSizeKeepingCentre (7.0f, 5.0f);
+            arrow.addTriangle (tip.getCentreX(), tip.getY(), tip.getRight(), tip.getBottom(), tip.getX(), tip.getBottom());
+            content.removeFromLeft (3.0f);
+
+            g.setColour (palette.accent.withAlpha (m_hoverMore ? 1.0f : 0.8f));
+            g.fillPath (arrow);
+            g.setFont (font);
+            g.drawText (text, content, juce::Justification::centredLeft, false);
+        }
+
         g.setFont (ui::LookAndFeel::makeFont (10.0f, true));
 
-        for (int row = 0; row < rowsFor (count); ++row)
+        for (int row = 0; row <= count; ++row)
         {
+            if (! isShown (row))
+                continue;
+
             const auto area = rowBounds (row).toFloat();
 
             if (row == count)
@@ -99,6 +149,13 @@ public:
     }
 
     void mouseMove (const juce::MouseEvent& e) override  { updateHover (e.getPosition()); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        // The "more" band scrolls this strip's first plugins into view
+        if (scrollBy != nullptr && hiddenAbove() > 0 && moreBounds().contains (e.getPosition()))
+            scrollBy (-hiddenAbove());
+    }
     void mouseEnter (const juce::MouseEvent& e) override { updateHover (e.getPosition()); }
     void mouseExit (const juce::MouseEvent&) override    { updateHover ({ -1, -1 }); }
 
@@ -130,7 +187,13 @@ public:
     {
         const auto* inserts = m_session.getInserts (m_stripId);
 
-        if (inserts == nullptr || m_hoverRow < 0)
+        if (inserts == nullptr)
+            return {};
+
+        if (const auto above = hiddenAbove(); above > 0 && moreBounds().contains (getMouseXYRelative()))
+            return juce::String (above) + (above == 1 ? " more plugin" : " more plugins") + " above: click, or scroll, to show them";
+
+        if (m_hoverRow < 0)
             return {};
 
         if (m_hoverRow == (int) inserts->size())
@@ -141,21 +204,49 @@ public:
              + (effect.m_bypassed ? ", bypassed" : "") + ". Click to open; right-click for more; x to remove.";
     }
 
-    /** How many rows a strip with this many inserts shows: the plugins and the Add pill. */
-    static int rowsFor (int numInserts) { return juce::jmin (numInserts + 1, maxInsertRows); }
-    static int heightFor (int rows)     { return rows * (rowHeight + rowGap); }
+    /** How many rows a strip with this many inserts needs: the plugins and the Add pill. */
+    static int rowsFor (int numInserts) { return numInserts + 1; }
+    static int heightFor (int rows)     { return moreHeight + rows * (rowHeight + rowGap); }
+
+    /** Where the rows are, below the "more" band. */
+    juce::Rectangle<int> rowsArea() const { return getLocalBounds().withTrimmedTop (moreHeight); }
 
 private:
-    /** The Add pill sits directly above the fader, the plugins stacked above it in processing
-        order, so every strip's Add pill is on the same line.
+    /** Item row (a plugin, or the Add pill after the last) in this component, scrolled. The Add pill
+        sits on the column's last row, the plugins stacked above it in processing order, so every
+        strip's Add pill is on the same line. Rows outside the component are hidden (isShown()).
     */
     juce::Rectangle<int> rowBounds (int row) const
     {
         const auto* inserts = m_session.getInserts (m_stripId);
-        const auto shown = rowsFor (inserts != nullptr ? (int) inserts->size() : 0);
-        const auto top = getHeight() - heightFor (shown);
-        return { 1, top + row * (rowHeight + rowGap), getWidth() - 2, rowHeight };
+        const auto items = rowsFor (inserts != nullptr ? (int) inserts->size() : 0);
+        const auto total = totalRows != nullptr ? juce::jmax (items, totalRows()) : items;
+        const auto first = firstRow != nullptr ? firstRow() : total - items;
+        const auto screenRow = total - items + row - first;
+        return { 1, moreHeight + screenRow * (rowHeight + rowGap), getWidth() - 2, rowHeight };
     }
+
+    bool isShown (int row) const
+    {
+        const auto bounds = rowBounds (row);
+        return bounds.getY() >= moreHeight && bounds.getBottom() <= getHeight();
+    }
+
+    /** How many of this strip's plugins are scrolled out above the shown rows. */
+    int hiddenAbove() const
+    {
+        const auto* inserts = m_session.getInserts (m_stripId);
+        int hidden = 0;
+
+        if (inserts != nullptr)
+            for (int row = 0; row < (int) inserts->size(); ++row)
+                if (rowBounds (row).getY() < moreHeight)
+                    ++hidden;
+
+        return hidden;
+    }
+
+    juce::Rectangle<int> moreBounds() const { return getLocalBounds().withHeight (moreHeight); }
 
     juce::Rectangle<int> removeBounds (int row) const
     {
@@ -169,8 +260,8 @@ private:
         if (inserts == nullptr)
             return -1;
 
-        for (int row = 0; row < rowsFor ((int) inserts->size()); ++row)
-            if (rowBounds (row).contains (position))
+        for (int row = 0; row <= (int) inserts->size(); ++row)
+            if (isShown (row) && rowBounds (row).contains (position))
                 return row;
 
         return -1;
@@ -180,11 +271,14 @@ private:
     {
         const auto row = rowAt (position);
         const auto onRemove = row >= 0 && removeBounds (row).contains (position);
+        const auto onMore = hiddenAbove() > 0 && moreBounds().contains (position);
 
-        if (row != m_hoverRow || onRemove != m_hoverRemove)
+        if (row != m_hoverRow || onRemove != m_hoverRemove || onMore != m_hoverMore)
         {
             m_hoverRow = row;
             m_hoverRemove = onRemove;
+            m_hoverMore = onMore;
+            setMouseCursor (onMore ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
             repaint();
         }
     }
@@ -297,6 +391,8 @@ private:
     const int m_stripId;
     int m_hoverRow = -1;
     bool m_hoverRemove = false;
+    bool m_hoverMore = false;
+    float m_wheelRows = 0.0f;   // wheel travel not yet turned into whole rows
 };
 
 //==============================================================================
@@ -378,11 +474,11 @@ struct MixerPanel::Strip final : public juce::Component
         g.drawFittedText (name, plate.reduced (3, 0), juce::Justification::centred, 1, 0.85f);
     }
 
-    /** A click on the name plate (only there) selects the strip's track. */
+    /** A click on the name plate (only there) selects the strip's track (Shift: a range, Cmd: adds or removes it). */
     void mouseDown (const juce::MouseEvent& e) override
     {
         if (onNameClicked != nullptr && plate.contains (e.getPosition()))
-            onNameClicked();
+            onNameClicked (e.mods);
     }
 
     void mouseMove (const juce::MouseEvent& e) override
@@ -429,7 +525,7 @@ struct MixerPanel::Strip final : public juce::Component
     ui::Button clickOn { "On", ui::Button::Variant::Standard, true };
     juce::String name;
     juce::Rectangle<int> plate;
-    std::function<void()> onNameClicked;   // track strips only
+    std::function<void (const juce::ModifierKeys&)> onNameClicked;   // track strips only
     float level = -96.0f, peakHold = -96.0f;
     double peakTime = 0.0, lastUpdate = juce::Time::getMillisecondCounterHiRes();
 };
@@ -442,6 +538,10 @@ MixerPanel::MixerPanel (Session& session, PluginWindows& pluginWindows)
     m_viewport.setScrollBarsShown (false, true);
     m_viewport.setScrollBarThickness (8);
     addAndMakeVisible (m_viewport);
+
+    m_insertScroll.setAutoHide (false);
+    m_insertScroll.addListener (this);
+    addChildComponent (m_insertScroll);
 
     m_session.addListener (this);
     sessionChanged();
@@ -465,10 +565,128 @@ int MixerPanel::getPreferredHeight()
 }
 
 //==============================================================================
+MixerPanel::Strip* MixerPanel::findStrip (int trackId) const
+{
+    for (const auto& strip : m_strips)
+        if (strip->trackId == trackId)
+            return strip.get();
+
+    return nullptr;
+}
+
+void MixerPanel::beginGroupDrag (int trackId)
+{
+    m_groupDrag.reset();
+    auto* dragged = findStrip (trackId);
+
+    if (dragged == nullptr)
+        return;
+
+    GroupDrag drag;
+    drag.m_trackId = trackId;
+    auto& fader = dragged->fader.getFader();
+    drag.m_startProportion = fader.valueToProportionOfLength (fader.getValue());
+
+    for (const auto id : m_session.getSelectedTrackIds())
+    {
+        if (id == trackId)
+            continue;
+
+        if (auto* strip = findStrip (id))
+        {
+            auto& other = strip->fader.getFader();
+            drag.m_followers.emplace_back (id, other.valueToProportionOfLength (other.getValue()));
+        }
+    }
+
+    if (! drag.m_followers.empty())
+        m_groupDrag = std::move (drag);
+}
+
+void MixerPanel::applyGroupDrag (int trackId)
+{
+    if (! m_groupDrag.has_value() || m_groupDrag->m_trackId != trackId)
+        return;
+
+    auto* dragged = findStrip (trackId);
+
+    if (dragged == nullptr)
+        return;
+
+    auto& fader = dragged->fader.getFader();
+    const auto delta = fader.valueToProportionOfLength (fader.getValue()) - m_groupDrag->m_startProportion;
+
+    for (const auto& [id, start] : m_groupDrag->m_followers)
+    {
+        if (auto* strip = findStrip (id))
+        {
+            auto& other = strip->fader.getFader();
+            strip->fader.setGainDecibels (other.proportionOfLengthToValue (juce::jlimit (0.0, 1.0, start + delta)), juce::dontSendNotification);
+            m_session.setTrackVolume (id, UIHelpers::fromFaderDb (strip->fader.getVolume()));
+        }
+    }
+}
+
+//==============================================================================
 void MixerPanel::resized()
 {
-    m_viewport.setBounds (getContentBounds());
+    // The right edge keeps room for the inserts' scroll bar
+    m_viewport.setBounds (getContentBounds().withTrimmedRight (insertScrollWidth + 4));
     layoutStrips();
+}
+
+//==============================================================================
+void MixerPanel::updateInsertScroll (int totalRows)
+{
+    const auto shownRows = juce::jmin (totalRows, maxInsertRows);
+
+    // A different column (a plugin added or removed, another song or bus): back to the Add pills
+    if (totalRows != m_insertTotalRows)
+    {
+        m_insertTotalRows = totalRows;
+        m_insertFirstRow = totalRows - shownRows;
+    }
+
+    m_insertFirstRow = juce::jlimit (0, totalRows - shownRows, m_insertFirstRow);
+    m_insertScroll.setRangeLimits (0.0, (double) totalRows, juce::dontSendNotification);
+    m_insertScroll.setCurrentRange ((double) m_insertFirstRow, (double) shownRows, juce::dontSendNotification);
+    m_insertScroll.setVisible (totalRows > shownRows);
+    positionInsertScroll();
+}
+
+void MixerPanel::scrollInserts (int firstRow)
+{
+    const auto shownRows = juce::jmin (m_insertTotalRows, maxInsertRows);
+    firstRow = juce::jlimit (0, juce::jmax (0, m_insertTotalRows - shownRows), firstRow);
+
+    if (firstRow == m_insertFirstRow)
+        return;
+
+    m_insertFirstRow = firstRow;
+    m_insertScroll.setCurrentRangeStart ((double) firstRow, juce::dontSendNotification);
+
+    for (auto& strip : m_strips)
+        if (strip->inserts != nullptr)
+            strip->inserts->repaint();
+}
+
+void MixerPanel::scrollBarMoved (juce::ScrollBar*, double newRangeStart)
+{
+    scrollInserts (juce::roundToInt (newRangeStart));
+}
+
+void MixerPanel::positionInsertScroll()
+{
+    // Beside the strips' insert area, which every strip lays out at the same height
+    for (auto& strip : m_strips)
+    {
+        if (strip->inserts != nullptr)
+        {
+            const auto area = getLocalArea (strip->inserts.get(), strip->inserts->rowsArea());
+            m_insertScroll.setBounds (m_viewport.getRight() + 4, area.getY(), insertScrollWidth, area.getHeight());
+            return;
+        }
+    }
 }
 
 void MixerPanel::layoutStrips()
@@ -491,6 +709,8 @@ void MixerPanel::layoutStrips()
         strip->setTransform (juce::AffineTransform::scale (stripScale).translated ((float) juce::roundToInt (x), 0.0f));
         x += (float) (stripWidth + stripGap) * stripScale;
     }
+
+    positionInsertScroll();
 }
 
 void MixerPanel::sessionChanged()
@@ -519,11 +739,15 @@ void MixerPanel::sessionChanged()
     const auto bus = m_session.getSelectedBus();
     auto& mixBus = m_session.getSelectedMixBus();
 
-    // The insert area fits the busiest strip (one row more for its Add pill, up to the maximum)
-    int insertRows = InsertSlots::rowsFor ((int) mixBus.getMasterEffectChain().size());
+    // The insert column fits the busiest strip (one row more for its Add pill); the insert area
+    // shows up to maxInsertRows of it, scrolled
+    int totalRows = InsertSlots::rowsFor ((int) mixBus.getMasterEffectChain().size());
 
     for (const auto& trackMix : song->getMix (bus))
-        insertRows = juce::jmax (insertRows, InsertSlots::rowsFor ((int) trackMix.m_inserts.size()));
+        totalRows = juce::jmax (totalRows, InsertSlots::rowsFor ((int) trackMix.m_inserts.size()));
+
+    const auto insertRows = juce::jmin (totalRows, maxInsertRows);
+    updateInsertScroll (totalRows);
 
     const auto locked = m_session.isEditLocked();
 
@@ -533,6 +757,7 @@ void MixerPanel::sessionChanged()
         {
             strip->insertRows = insertRows;
             strip->resized();
+            positionInsertScroll();   // the insert area changed height
         }
 
         if (strip->inserts != nullptr)
@@ -589,7 +814,7 @@ void MixerPanel::sessionChanged()
             strip->plateColour = track->getType() == TrackType::Audio    ? juce::Colour (0xff3b7fc0)
                                : track->getType() == TrackType::Physical ? juce::Colour (0xffc0675f)
                                                                          : juce::Colour (0xff8a6fc9);
-            strip->selected = track->getId() == m_session.getSelectedTrackId();
+            strip->selected = m_session.isTrackSelected (track->getId());
             strip->repaint();
         }
     }
@@ -597,6 +822,7 @@ void MixerPanel::sessionChanged()
 
 void MixerPanel::rebuildStrips()
 {
+    m_groupDrag.reset();
     m_strips.clear();
     m_stripTrackIds.clear();
 
@@ -613,9 +839,22 @@ void MixerPanel::rebuildStrips()
             const auto trackId = track->getId();
             auto* stripPtr = strip.get();
 
-            strip->fader.onVolumeChange = [this, trackId] (float decibels) { m_session.setTrackVolume (trackId, UIHelpers::fromFaderDb (decibels)); };
-            strip->fader.getFader().onDragStart = [this, trackId] { m_session.selectTrack (trackId); };
-            strip->onNameClicked = [this, trackId] { m_session.selectTrack (trackId); };
+            strip->fader.onVolumeChange = [this, trackId] (float decibels)
+            {
+                m_session.setTrackVolume (trackId, UIHelpers::fromFaderDb (decibels));
+                applyGroupDrag (trackId);
+            };
+
+            // Dragging a selected track's fader keeps the selection, and moves the others with it
+            strip->fader.getFader().onDragStart = [this, trackId]
+            {
+                if (! m_session.isTrackSelected (trackId))
+                    m_session.selectTrack (trackId);
+
+                beginGroupDrag (trackId);
+            };
+            strip->fader.getFader().onDragEnd = [this] { m_groupDrag.reset(); };
+            strip->onNameClicked = [this, trackId] (const juce::ModifierKeys& mods) { m_session.clickTrack (trackId, mods); };
             strip->mute.onClick = [this, trackId, stripPtr] { m_session.setTrackMute (trackId, stripPtr->mute.getToggleState()); };
             strip->solo.onClick = [this, trackId, stripPtr] { m_session.setTrackSolo (trackId, stripPtr->solo.getToggleState()); };
             strip->balance.onValueChange = [this, trackId, stripPtr]
@@ -672,7 +911,16 @@ void MixerPanel::rebuildStrips()
     }
 
     for (auto& strip : m_strips)
+    {
         m_content.addAndMakeVisible (*strip);
+
+        if (strip->inserts != nullptr)
+        {
+            strip->inserts->firstRow = [this] { return m_insertFirstRow; };
+            strip->inserts->totalRows = [this] { return m_insertTotalRows; };
+            strip->inserts->scrollBy = [this] (int rows) { scrollInserts (m_insertFirstRow + rows); };
+        }
+    }
 
     layoutStrips();
 }
