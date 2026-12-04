@@ -75,7 +75,7 @@ ArrangementView::ArrangementView (Session& session)
 {
     m_formats.registerBasicFormats();
 
-    for (auto* c : std::initializer_list<juce::Component*> { &m_horizontal, &m_vertical, &m_addTrack, &m_removeTrack, &m_zoomCaption, &m_zoom })
+    for (auto* c : std::initializer_list<juce::Component*> { &m_horizontal, &m_vertical, &m_addTrack, &m_removeTrack, &m_zoomCaption, &m_zoom, &m_globalLanesToggle })
         addAndMakeVisible (c);
 
     m_horizontal.addListener (this);
@@ -95,6 +95,10 @@ ArrangementView::ArrangementView (Session& session)
     m_zoom.setSliderSnapsToMousePosition (true);
     m_zoom.setTooltip ("Left: the whole song. Right: one bar.");
     m_zoom.onValueChange = [this] { setZoomProportion (m_zoom.getValue(), cursorX()); };
+
+    m_globalLanesToggle.setToggleState (m_globalLanesShown, juce::dontSendNotification);
+    m_globalLanesToggle.setTooltip ("Collapse / show the Tempo and Signature lanes (G)");
+    m_globalLanesToggle.onClick = [this] { setGlobalLanesShown (! m_globalLanesShown); };
 
     m_session.addListener (this);
     sessionChanged();
@@ -337,7 +341,7 @@ ArrangementView::Hit ArrangementView::hitAt (juce::Point<float> p) const
 
     if (p.y < (float) rulerHeight)
         hit.zone = p.x >= (float) headerWidth ? Zone::Ruler : Zone::None;
-    else if (p.y < (float) (rulerHeight + tempoLaneHeight))
+    else if (p.y < (float) (rulerHeight + tempoHeight()))
         hit.zone = p.x >= (float) headerWidth ? Zone::TempoLane : Zone::None;
     else if (p.y < (float) tracksTop())
         hit.zone = p.x >= (float) headerWidth ? Zone::SignatureLane : Zone::None;
@@ -441,6 +445,8 @@ void ArrangementView::resized()
     m_removeTrack.setBounds (corner.removeFromLeft (34));
     corner.removeFromLeft (10);
     m_zoomCaption.setBounds (corner.removeFromLeft (36));
+    m_globalLanesToggle.setBounds (corner.removeFromRight (24));
+    corner.removeFromRight (6);
     m_zoom.setBounds (corner);
 
     m_horizontal.setBounds (headerWidth, getHeight() - scrollBarSize, getWidth() - headerWidth - scrollBarSize, scrollBarSize);
@@ -449,6 +455,20 @@ void ArrangementView::resized()
     updateScrollBars();
 }
 
+void ArrangementView::setGlobalLanesShown (bool shouldShow)
+{
+    m_globalLanesToggle.setToggleState (shouldShow, juce::dontSendNotification);
+
+    if (shouldShow == m_globalLanesShown)
+        return;
+
+    m_globalLanesShown = shouldShow;
+    m_globalLanesToggle.setIcon (shouldShow ? ui::IconButton::Icon::Collapse : ui::IconButton::Icon::Expand);
+    resized();   // the track lanes and the vertical scrollbar move up or down
+    repaint();
+}
+
+//==============================================================================
 void ArrangementView::paint (juce::Graphics& g)
 {
     const auto& palette = ui::getTheme (*this).getPalette();
@@ -473,10 +493,13 @@ void ArrangementView::paint (juce::Graphics& g)
     // The global lanes end where the track lanes do, left of the vertical scrollbar.
     const auto laneWidth = timelineArea().getWidth();
     paintRuler (g, { headerWidth, 0, laneWidth, rulerHeight });
-    paintTempoLane (g, { 0, rulerHeight, headerWidth, tempoLaneHeight },
-                    { headerWidth, rulerHeight, laneWidth, tempoLaneHeight });
-    paintSignatureLane (g, { 0, rulerHeight + tempoLaneHeight, headerWidth, signatureLaneHeight },
-                        { headerWidth, rulerHeight + tempoLaneHeight, laneWidth, signatureLaneHeight });
+    if (m_globalLanesShown)
+    {
+        paintTempoLane (g, { 0, rulerHeight, headerWidth, tempoLaneHeight },
+                        { headerWidth, rulerHeight, laneWidth, tempoLaneHeight });
+        paintSignatureLane (g, { 0, rulerHeight + tempoLaneHeight, headerWidth, signatureLaneHeight },
+                            { headerWidth, rulerHeight + tempoLaneHeight, laneWidth, signatureLaneHeight });
+    }
 
     // Corner above the headers
     g.setColour (palette.panelFill.brighter (0.02f));
@@ -488,7 +511,8 @@ void ArrangementView::paint (juce::Graphics& g)
     g.fillRect (0, tracksTop() - 1, getWidth(), 2);
     g.setColour (palette.panelBorder);
     g.fillRect (0, rulerHeight - 1, getWidth(), 1);
-    g.fillRect (0, rulerHeight + tempoLaneHeight - 1, getWidth(), 1);
+    if (m_globalLanesShown)
+        g.fillRect (0, rulerHeight + tempoLaneHeight - 1, getWidth(), 1);
 
     paintPlayheadAndCursor (g);
 }
@@ -2004,12 +2028,144 @@ void ArrangementView::addTrack()
             m_session.selectTrack (newId);
     };
 
-    menu.addItem ("Physical input", [add] { add ([] { return std::make_unique<MBoxPhysicalTrack> (0, "Input"); }, "Physical track added"); });
+    menu.addItem ("Physical input", [this] { askForPhysicalTrack(); });
     menu.addItem ("Audio", [add] { add ([] { return std::make_unique<MBoxAudioTrack> (0, "Audio"); }, "Audio track added"); });
     menu.addItem ("Cue clicks", [add] { add ([] { return std::make_unique<MBoxInfoTrack> (0, "Cues"); }, "Cue click track added"); });
     menu.addItem ("MIDI", [add] { add ([] { return std::make_unique<MBoxMidiTrack> (0, "MIDI"); }, "MIDI track added"); });
     menu.addItem ("DMX lights", [add] { add ([] { return std::make_unique<MBoxDMXTrack> (0, "Lights"); }, "DMX track added"); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&m_addTrack));
+}
+
+void ArrangementView::askForPhysicalTrack()
+{
+    const auto* song = m_session.getSelectedSong();
+
+    if (song == nullptr)
+        return;
+
+    // Name: "Input <id>", the id the song will give the track
+    int nextId = 1;
+    std::set<int> usedInputs;
+
+    for (const auto& track : song->getTracks())
+    {
+        nextId = juce::jmax (nextId, track->getId() + 1);
+
+        if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (track.get()))
+            usedInputs.insert (physical->getPhysicalInput());
+    }
+
+    // Instrument: Generic, then the instruments the analysis has a profile for (as in the Track editor)
+    std::set<MBoxInstrumentType> withProfile;
+
+    for (const auto& profile : m_session.getCore().getAnalysisProfiles())
+        withProfile.insert (profile.m_instrumentType);
+
+    // Input: the audio interface's inputs (1..8 when no device is open), named as in the Track editor
+    const auto device = m_session.getCore().getCurrentDevice();
+    const auto numInputs = device.m_numInputs > 0 ? device.m_numInputs : 8;
+    juce::StringArray inputs;
+
+    for (int channel = 0; channel < numInputs; ++channel)
+        inputs.add (juce::String (channel + 1) + "   " + (channel < device.m_numInputs ? juce::String (device.m_inputNames[(size_t) channel])
+                                                                                      : "Input " + juce::String (channel + 1)));
+
+    // The lowest input no physical track of the song uses yet; the last one when all are taken
+    auto defaultInput = numInputs - 1;
+
+    for (int channel = 0; channel < numInputs; ++channel)
+    {
+        if (usedInputs.count (channel) == 0)
+        {
+            defaultInput = channel;
+            break;
+        }
+    }
+
+    auto* window = new juce::AlertWindow ("Add a physical track", {}, juce::MessageBoxIconType::NoIcon);
+    window->addTextEditor ("name", "Input " + juce::String (nextId), "Name:");
+    window->addComboBox ("instrument", {}, "Instrument:");
+    window->addComboBox ("input", inputs, "Physical input:");
+    window->addButton ("Add", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    window->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+    auto* name = window->getTextEditor ("name");
+    auto* instrument = window->getComboBoxComponent ("instrument");
+    auto* input = window->getComboBoxComponent ("input");
+
+    // Combo ids are the instrument type + 1
+    instrument->addItem (AnalysisHelpers::instrumentName (MBoxInstrumentType::Unknown), (int) MBoxInstrumentType::Unknown + 1);
+
+    for (const auto& group : AnalysisHelpers::instrumentGroups())
+    {
+        bool headed = false;
+
+        for (auto type : group.m_types)
+        {
+            if (withProfile.count (type) == 0)
+                continue;
+
+            if (! headed)
+            {
+                instrument->addSectionHeading (group.m_name);
+                headed = true;
+            }
+
+            instrument->addItem (AnalysisHelpers::instrumentName (type), (int) type + 1);
+        }
+    }
+
+    instrument->setSelectedId ((int) MBoxInstrumentType::Unknown + 1, juce::dontSendNotification);
+    input->setSelectedItemIndex (defaultInput, juce::dontSendNotification);
+
+    // The instrument follows the name (Generic when it suggests none) until it is picked by hand
+    auto pickedByHand = std::make_shared<bool> (false);
+    instrument->onChange = [pickedByHand] { *pickedByHand = true; };
+    name->onTextChange = [name, instrument, pickedByHand, withProfile]
+    {
+        if (*pickedByHand)
+            return;
+
+        auto suggestion = suggestInstrumentType (name->getText().trim().toStdString());
+
+        if (withProfile.count (suggestion) == 0)
+            suggestion = MBoxInstrumentType::Unknown;
+
+        instrument->setSelectedId ((int) suggestion + 1, juce::dontSendNotification);
+    };
+    name->selectAll();
+
+    window->enterModalState (true, juce::ModalCallbackFunction::create (
+        [safe = juce::Component::SafePointer<ArrangementView> (this), window] (int result)
+        {
+            if (result != 1 || safe == nullptr)
+                return;
+
+            auto trackName = window->getTextEditorContents ("name").trim();
+            const auto type = (MBoxInstrumentType) juce::jmax (0, window->getComboBoxComponent ("instrument")->getSelectedId() - 1);
+            const auto channel = juce::jmax (0, window->getComboBoxComponent ("input")->getSelectedItemIndex());
+
+            if (trackName.isEmpty())
+                trackName = "Input";
+
+            auto& session = safe->m_session;
+            int newId = 0;
+            const auto added = session.editSong ([&] (MBoxSong& s)
+                                                 {
+                                                     auto track = std::make_unique<MBoxPhysicalTrack> (0, trackName);
+                                                     track->setPhysicalInput (channel);
+                                                     return s.addTrack (std::move (track), &newId);
+                                                 },
+                                                 trackName + " added on input " + juce::String (channel + 1));
+
+            if (! added.wasOk())
+                return;
+
+            if (type != MBoxInstrumentType::Unknown)
+                session.setTrackInstrument (newId, type);
+
+            session.selectTrack (newId);
+        }), true);
 }
 
 void ArrangementView::removeSelectedTrack()

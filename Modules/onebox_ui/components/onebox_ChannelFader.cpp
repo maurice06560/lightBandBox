@@ -44,6 +44,7 @@ ChannelFader::ChannelFader()
     fader.setValue (0.0, juce::dontSendNotification);
     fader.setDoubleClickReturnValue (true, 0.0);
     fader.setSliderSnapsToMousePosition (false);   // grab the cap, don't jump to the click
+    fader.setScrollWheelEnabled (false);           // only a drag moves it: the wheel / trackpad scrolls what holds it
     fader.setTextValueSuffix (" dB");
     fader.addListener (this);
     addAndMakeVisible (fader);

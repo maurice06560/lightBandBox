@@ -47,6 +47,10 @@ public:
     static constexpr int trackHeight = 68;
     static constexpr int scrollBarSize = 10;
 
+    /** Shows or collapses the Tempo and Signature lanes (the button right of the zoom, G). */
+    void setGlobalLanesShown (bool shouldShow);
+    bool areGlobalLanesShown() const noexcept { return m_globalLanesShown; }
+
     void paint (juce::Graphics&) override;
     void resized() override;
 
@@ -87,7 +91,10 @@ private:
 
     // Geometry
     juce::Rectangle<int> timelineArea() const;   // right of the headers, left of the vertical scrollbar, above the horizontal one
-    int tracksTop() const noexcept { return rulerHeight + tempoLaneHeight + signatureLaneHeight; }
+    int tracksTop() const noexcept { return rulerHeight + tempoHeight() + signatureHeight(); }
+    /** The tempo and signature lanes' heights as shown: 0 while collapsed. */
+    int tempoHeight() const noexcept     { return m_globalLanesShown ? tempoLaneHeight : 0; }
+    int signatureHeight() const noexcept { return m_globalLanesShown ? signatureLaneHeight : 0; }
     float xForBeats (double beats) const;
     double beatsForX (float x) const;
     double visibleBeats() const;
@@ -115,6 +122,10 @@ private:
     void paintTrackHeader (juce::Graphics&, juce::Rectangle<int> area, const MBoxTrack&, int index, bool selected);
     void paintTrackLane (juce::Graphics&, juce::Rectangle<int> area, const MBoxTrack&, bool selected);
     void paintWavRegion (juce::Graphics&, juce::Rectangle<int> lane, const MBoxAudioTrack&, bool greyed);
+    /** Asks for a new physical track's name, instrument (suggested by the name) and input (the
+        lowest one the song's physical tracks leave free, else the last), then adds it.
+    */
+    void askForPhysicalTrack();
     void paintBankRegions (juce::Graphics&, juce::Rectangle<int> lane, const MBoxPhysicalTrack&, bool greyed);
     void paintInfoClicks (juce::Graphics&, juce::Rectangle<int> lane, const MBoxInfoTrack&, bool greyed);
     /** Notes as a piano roll over the track's range of notes; other events as labelled markers along the bottom. */
@@ -200,6 +211,8 @@ private:
     ui::IconButton m_removeTrack { ui::IconButton::Icon::Minus };
     ui::Label m_zoomCaption { "Zoom", ui::Label::Style::Caption };
     ui::Fader m_zoom { ui::Fader::Orientation::Horizontal };
+    ui::IconButton m_globalLanesToggle { ui::IconButton::Icon::Expand, ui::Button::Variant::Standard, true };
+    bool m_globalLanesShown = false;   // the Tempo and Signature lanes; collapsed at startup
 
     juce::AudioFormatManager m_formats;
     juce::AudioThumbnailCache m_thumbnailCache { 32 };

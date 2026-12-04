@@ -115,7 +115,13 @@ void OneBoxBandApplication::openMainWindowWhenLoaded()
 void OneBoxBandApplication::openMainWindow()
 {
     m_mainWindow = std::make_unique<onebox::ui::Window> (getApplicationName());
-    m_mainWindow->setContent (std::make_unique<MainComponent> (*m_session), 1440, 900);
+    // 1656 = 1440 widened by 15%, kept within the screen
+    auto width = 1656;
+
+    if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+        width = juce::jmin (width, (int) display->userBounds.getWidth());
+
+    m_mainWindow->setContent (std::make_unique<MainComponent> (*m_session), width, 900);
     m_mainWindow->setVisible (true);
 
     m_splash.reset();

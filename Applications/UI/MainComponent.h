@@ -25,7 +25,8 @@
     Cmd-1 / Cmd-2 / Cmd-3); the arrangement and the mixer take the room.
 
     Shortcuts: space play (from the edit cursor) / pause / resume, Ctrl-Space (re)start from the
-    edit cursor, S stop, Cmd/Ctrl-S save now (everything is also saved about a second after each
+    edit cursor, S stop, Escape stop (while playing or paused), A / D / X show or hide the playlists / the
+    editor / the mixer, G shows or collapses the Tempo and Signature lanes, Cmd/Ctrl-S save now (everything is also saved about a second after each
     change), Cmd-C / Cmd-V copy and paste the selected playlist.
 */
 class MainComponent final : public juce::Component,
@@ -76,7 +77,7 @@ private:
     LoadingOverlay m_loadingOverlay { m_session };   // over everything, while a playlist loads
 
     bool m_browserShown = true;
-    bool m_editorShown = true;
+    bool m_editorShown = false;   // hidden at startup
     bool m_mixerShown = true;   // the mixer and the submixes
 
     std::unique_ptr<ui::Window> m_audioWindow, m_banksWindow, m_tunerWindow, m_resultsWindow, m_profilesWindow;

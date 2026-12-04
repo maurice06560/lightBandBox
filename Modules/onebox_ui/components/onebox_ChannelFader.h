@@ -9,6 +9,7 @@ namespace onebox::ui
         ruler | fader cap  | dB scale | level meter
 
     - Gain range -inf .. +6 dB, non-linear travel with unity (0 dB) at ~80%.
+    - Only a drag moves the fader: the mouse wheel and trackpad scroll the parent instead.
     - Double-click the fader to return to 0 dB; double-click the gain readout to type a value
       ("-inf" works); click the peak readout to reset the peak hold.
     - All drawing goes through ChannelFader::LookAndFeelMethods, so it follows the active theme.

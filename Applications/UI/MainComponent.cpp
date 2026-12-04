@@ -145,6 +145,26 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
         return true;
     }
 
+    // Escape: stop, while playing or paused (otherwise it is left to whoever else wants it)
+    if (key == juce::KeyPress::escapeKey && (m_session.isPlaying() || m_session.isPaused()))
+    {
+        m_transport.stop();
+        return true;
+    }
+
+    // Single letters (no modifier) show / hide the panels
+    if (! key.getModifiers().isAnyModifierKeyDown())
+    {
+        switch (juce::CharacterFunctions::toLowerCase (key.getTextCharacter()))
+        {
+            case 'a': setBrowserShown (! m_browserShown); return true;
+            case 'd': setEditorShown (! m_editorShown); return true;
+            case 'x': setMixerShown (! m_mixerShown); return true;
+            case 'g': m_arrangement.setGlobalLanesShown (! m_arrangement.areGlobalLanesShown()); return true;
+            default: break;
+        }
+    }
+
     // Copy / paste a playlist: the selected playlist row (not a song's)
     if (key == juce::KeyPress ('c', juce::ModifierKeys::commandModifier, 0))
     {

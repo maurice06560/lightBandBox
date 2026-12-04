@@ -13,7 +13,7 @@ AnalysisResultsPanel::AnalysisResultsPanel (Session& session)
     for (auto* view : m_views)
         addChildComponent (view);
 
-    for (auto* c : std::initializer_list<juce::Component*> { &m_sessionPicker, &m_banner, &m_tabs, &m_sources, &m_inserts, &m_all, &m_none })
+    for (auto* c : std::initializer_list<juce::Component*> { &m_sessionPicker, &m_banner, &m_tabs, &m_sources, &m_inputs, &m_slots, &m_inserts, &m_wav, &m_none })
         addAndMakeVisible (c);
 
     m_banner.setColour (juce::Label::textColourId, ui::LookAndFeel::getShared().getPalette().accentWarm);
@@ -31,12 +31,16 @@ AnalysisResultsPanel::AnalysisResultsPanel (Session& session)
 
     m_tabs.onChange = [this] (int index) { showTab (index); };
 
-    m_inserts.setTooltip ("Check each track after its inserts, and the masters: what the mix hears");
-    m_all.setTooltip ("Check every source (the graphs draw the first 8)");
+    m_inputs.setTooltip ("Check only the physical tracks' inputs, before their bank slots");
+    m_slots.setTooltip ("Check only the physical tracks after their bank slots");
+    m_inserts.setTooltip ("Check only each track after its inserts, and the masters: what the mix hears");
+    m_wav.setTooltip ("Check only the audio tracks' WAVs as played, before their inserts");
     m_none.setTooltip ("Uncheck every source");
+    m_inputs.onClick = [this] { setChecked ([] (const auto& s) { return s.m_point == MBoxAnalysisPoint::DIInput; }); };
+    m_slots.onClick = [this] { setChecked ([] (const auto& s) { return s.m_point == MBoxAnalysisPoint::PostBankSlot; }); };
     m_inserts.onClick = [this] { setChecked ([] (const auto& s) { return s.m_point == MBoxAnalysisPoint::PostTrackInserts
                                                                        || s.m_point == MBoxAnalysisPoint::PostMasterInserts; }); };
-    m_all.onClick = [this] { setChecked ([] (const auto&) { return true; }); };
+    m_wav.onClick = [this] { setChecked ([] (const auto& s) { return s.m_point == MBoxAnalysisPoint::WAVSource; }); };
     m_none.onClick = [this] { setChecked ([] (const auto&) { return false; }); };
 
     m_selection.onChange = [this] { refreshViews(); };
@@ -258,14 +262,16 @@ void AnalysisResultsPanel::resized()
 
     area.removeFromTop (6);
 
-    auto left = area.removeFromLeft (230);
+    auto left = area.removeFromLeft (280);
     auto buttons = left.removeFromBottom (28);
     left.removeFromBottom (6);
     m_sources.setBounds (left);
-    const auto third = buttons.getWidth() / 3;
-    m_inserts.setBounds (buttons.removeFromLeft (third).reduced (2, 0));
-    m_all.setBounds (buttons.removeFromLeft (third).reduced (2, 0));
-    m_none.setBounds (buttons.reduced (2, 0));
+
+    const std::array<ui::Button*, 5> pointButtons { &m_inputs, &m_slots, &m_inserts, &m_wav, &m_none };
+    const auto buttonWidth = buttons.getWidth() / (int) pointButtons.size();
+
+    for (auto* button : pointButtons)
+        button->setBounds (buttons.removeFromLeft (buttonWidth).reduced (2, 0));
 
     area.removeFromLeft (12);
 

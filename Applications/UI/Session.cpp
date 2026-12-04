@@ -1214,6 +1214,11 @@ bool Session::isPlaying() const
     return m_transport.m_state == "playing";
 }
 
+bool Session::isPaused() const
+{
+    return m_transport.m_state == "paused";
+}
+
 std::optional<std::int64_t> Session::getPlayheadFrames() const
 {
     if (! isSelectionLoaded() || m_transport.m_state == "stopped")

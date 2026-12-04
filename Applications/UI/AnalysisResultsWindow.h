@@ -59,7 +59,8 @@ private:
     ui::Label m_banner { {}, ui::Label::Style::Body };
     ui::SegmentedControl m_tabs { { "Overview", "Timeline", "Spectrum", "Masking" } };
     juce::ListBox m_sources { {}, this };
-    ui::Button m_inserts { "Inserts" }, m_all { "All" }, m_none { "None" };
+    // Bottom left: check the sources of one capture point only, or none
+    ui::Button m_inputs { "Inputs" }, m_slots { "Slots" }, m_inserts { "Inserts" }, m_wav { "WAV" }, m_none { "None" };
 
     std::unique_ptr<AnalysisOverviewView> m_overview;
     std::unique_ptr<AnalysisTimelineView> m_timeline;

@@ -249,6 +249,7 @@ public:
     void pause();
     void stop();
     bool isPlaying() const;
+    bool isPaused() const;
     // The library's transport as of its last event: state, loaded song, position, tempo, loading
     const MBoxTransportInfo& getTransport() const noexcept  { return m_transport; }
     // While the selected song plays or is paused: the playhead, in frames from the start of

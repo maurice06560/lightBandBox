@@ -12,7 +12,7 @@ namespace
     constexpr int plateGap = 3;
     constexpr int buttonsHeight = 24;
     constexpr int buttonsGap = 2;
-    constexpr int faderHeight = 180;    // the fader keeps this height (times stripScale); only a short window shrinks it
+    constexpr int faderHeight = 213;    // the fader keeps this height (times stripScale); only a short window shrinks it
     constexpr int balanceHeight = 35;
     constexpr int balanceGap = 2;
     constexpr int insertsGap = 2;
@@ -317,6 +317,7 @@ struct MixerPanel::Strip final : public juce::Component
 
         balance.setRange (-balanceScale, balanceScale, 1.0);
         balance.setNumDecimalPlacesToDisplay (0);
+        balance.setScrollWheelEnabled (false);   // the wheel / trackpad scrolls the mixer instead
         balance.setTooltip ("Balance: -100 (left) to +100 (right)");
 
         if (trackId == masterId)
@@ -377,6 +378,24 @@ struct MixerPanel::Strip final : public juce::Component
         g.drawFittedText (name, plate.reduced (3, 0), juce::Justification::centred, 1, 0.85f);
     }
 
+    /** A click on the name plate (only there) selects the strip's track. */
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (onNameClicked != nullptr && plate.contains (e.getPosition()))
+            onNameClicked();
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        const auto overName = onNameClicked != nullptr && plate.contains (e.getPosition());
+        setMouseCursor (overName ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    }
+
+    void mouseExit (const juce::MouseEvent&) override
+    {
+        setMouseCursor (juce::MouseCursor::NormalCursor);
+    }
+
     /** Meter ballistics: instant attack, ~25 dB/s release; peak hold for 1.5 s. */
     void updateMeter (float peakGain)
     {
@@ -410,6 +429,7 @@ struct MixerPanel::Strip final : public juce::Component
     ui::Button clickOn { "On", ui::Button::Variant::Standard, true };
     juce::String name;
     juce::Rectangle<int> plate;
+    std::function<void()> onNameClicked;   // track strips only
     float level = -96.0f, peakHold = -96.0f;
     double peakTime = 0.0, lastUpdate = juce::Time::getMillisecondCounterHiRes();
 };
@@ -595,6 +615,7 @@ void MixerPanel::rebuildStrips()
 
             strip->fader.onVolumeChange = [this, trackId] (float decibels) { m_session.setTrackVolume (trackId, UIHelpers::fromFaderDb (decibels)); };
             strip->fader.getFader().onDragStart = [this, trackId] { m_session.selectTrack (trackId); };
+            strip->onNameClicked = [this, trackId] { m_session.selectTrack (trackId); };
             strip->mute.onClick = [this, trackId, stripPtr] { m_session.setTrackMute (trackId, stripPtr->mute.getToggleState()); };
             strip->solo.onClick = [this, trackId, stripPtr] { m_session.setTrackSolo (trackId, stripPtr->solo.getToggleState()); };
             strip->balance.onValueChange = [this, trackId, stripPtr]

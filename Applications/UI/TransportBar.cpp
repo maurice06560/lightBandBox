@@ -13,9 +13,9 @@ TransportBar::TransportBar (Session& session)
     for (auto* caption : { &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption })
         caption->setJustificationType (juce::Justification::centred);
 
-    m_browserToggle.setTooltip ("Show / hide the playlists (Cmd-1)");
-    m_editorToggle.setTooltip ("Show / hide the editor (Cmd-2)");
-    m_mixerToggle.setTooltip ("Show / hide the mixer and submixes (Cmd-3)");
+    m_browserToggle.setTooltip ("Show / hide the playlists (A or Cmd-1)");
+    m_editorToggle.setTooltip ("Show / hide the editor (D or Cmd-2)");
+    m_mixerToggle.setTooltip ("Show / hide the mixer and submixes (X or Cmd-3)");
     m_browserToggle.onClick = [this] { if (onToggleBrowser != nullptr) onToggleBrowser(); };
     m_editorToggle.onClick = [this] { if (onToggleEditor != nullptr) onToggleEditor(); };
     m_mixerToggle.onClick = [this] { if (onToggleMixer != nullptr) onToggleMixer(); };

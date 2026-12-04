@@ -70,6 +70,21 @@ juce::Path IconButton::getIconPath (Icon icon)
             break;
         }
 
+        case Icon::Collapse:
+        case Icon::Expand:
+        {
+            juce::Path chevron;
+            chevron.startNewSubPath (0.1f, 0.7f);
+            chevron.lineTo (0.5f, 0.3f);
+            chevron.lineTo (0.9f, 0.7f);
+            juce::PathStrokeType (0.16f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (p, chevron);
+
+            if (icon == Icon::Expand)
+                p.applyTransform (juce::AffineTransform::verticalFlip (1.0f));
+
+            break;
+        }
+
         case Icon::Metronome:
         {
             // A pyramid body with a swinging arm.
