@@ -11,7 +11,7 @@ namespace
     constexpr int statusHeight = 26;
     constexpr int browserWidth = 240;
     constexpr int editorWidth = 400;
-    constexpr int mixerHeight = 340;
+    constexpr int minArrangementHeight = 160;
     constexpr int gap = 8;
 }
 
@@ -28,7 +28,8 @@ MainComponent::MainComponent (Session& session)
     m_transport.onToggleTuner = [this] { toggleTuner(); };
     m_transport.onToggleBrowser = [this] { setBrowserShown (! m_browserShown); };
     m_transport.onToggleEditor = [this] { setEditorShown (! m_editorShown); };
-    m_transport.setPanelsShown (m_browserShown, m_editorShown);
+    m_transport.onToggleMixer = [this] { setMixerShown (! m_mixerShown); };
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
 
     setWantsKeyboardFocus (true);
     m_session.addListener (this);
@@ -87,6 +88,8 @@ void MainComponent::resized()
 
     m_browser.setVisible (m_browserShown);
     m_editor.setVisible (m_editorShown);
+    m_mixer.setVisible (m_mixerShown);
+    m_submixes.setVisible (m_mixerShown);
 
     if (m_browserShown)
     {
@@ -94,16 +97,21 @@ void MainComponent::resized()
         area.removeFromLeft (gap);
     }
 
-    auto mixerRow = area.removeFromBottom (juce::jmin (mixerHeight, area.getHeight() / 2));
-    m_submixes.setBounds (mixerRow.removeFromRight (SubmixPanel::preferredWidth));
-    mixerRow.removeFromRight (gap);
-    m_mixer.setBounds (mixerRow);
-    area.removeFromBottom (gap);
-
+    // The editor takes the full height on the right; the mixer and submixes
+    // only span the arrangement's width, below it.
     if (m_editorShown)
     {
         m_editor.setBounds (area.removeFromRight (editorWidth));
         area.removeFromRight (gap);
+    }
+
+    if (m_mixerShown)
+    {
+        auto mixerRow = area.removeFromBottom (juce::jlimit (0, MixerPanel::getPreferredHeight(), area.getHeight() - minArrangementHeight - gap));
+        m_submixes.setBounds (mixerRow.removeFromRight (SubmixPanel::preferredWidth));
+        mixerRow.removeFromRight (gap);
+        m_mixer.setBounds (mixerRow);
+        area.removeFromBottom (gap);
     }
 
     m_arrangement.setBounds (area.reduced (1));
@@ -166,6 +174,12 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
         return true;
     }
 
+    if (key == juce::KeyPress ('3', juce::ModifierKeys::commandModifier, 0))
+    {
+        setMixerShown (! m_mixerShown);
+        return true;
+    }
+
     return false;
 }
 
@@ -186,7 +200,7 @@ void MainComponent::setBrowserShown (bool shouldShow)
         return;
 
     m_browserShown = shouldShow;
-    m_transport.setPanelsShown (m_browserShown, m_editorShown);
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
     resized();
     repaint();
 }
@@ -197,7 +211,18 @@ void MainComponent::setEditorShown (bool shouldShow)
         return;
 
     m_editorShown = shouldShow;
-    m_transport.setPanelsShown (m_browserShown, m_editorShown);
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
+    resized();
+    repaint();
+}
+
+void MainComponent::setMixerShown (bool shouldShow)
+{
+    if (shouldShow == m_mixerShown)
+        return;
+
+    m_mixerShown = shouldShow;
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
     resized();
     repaint();
 }

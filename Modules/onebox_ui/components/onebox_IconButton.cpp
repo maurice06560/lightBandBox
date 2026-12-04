@@ -55,6 +55,21 @@ juce::Path IconButton::getIconPath (Icon icon)
             break;
         }
 
+        case Icon::Mixer:
+        {
+            // Three fader slots, each with its cap at a different height
+            const float caps[] { 0.62f, 0.28f, 0.48f };
+
+            for (int i = 0; i < 3; ++i)
+            {
+                const auto x = 0.17f + 0.33f * (float) i;
+                p.addRoundedRectangle (x - 0.04f, 0.0f, 0.08f, 1.0f, 0.04f);
+                p.addRoundedRectangle (x - 0.14f, caps[i] - 0.08f, 0.28f, 0.16f, 0.04f);
+            }
+
+            break;
+        }
+
         case Icon::Metronome:
         {
             // A pyramid body with a swinging arm.

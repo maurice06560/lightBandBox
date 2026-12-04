@@ -7,6 +7,23 @@ namespace
     // Rows the insert area shows at most (the chains themselves have no limit)
     constexpr int maxInsertRows = 4;
 
+    // A strip's fixed parts, from the bottom up: name plate, mute / solo row, fader, balance knob
+    constexpr int plateHeight = 22;
+    constexpr int plateGap = 3;
+    constexpr int buttonsHeight = 24;
+    constexpr int buttonsGap = 2;
+    constexpr int faderHeight = 180;    // the fader keeps this height (times stripScale); only a short window shrinks it
+    constexpr int balanceHeight = 35;
+    constexpr int balanceGap = 2;
+    constexpr int insertsGap = 2;
+    constexpr int scrollBarSpace = 10;  // below the strips while the horizontal scroll bar shows
+
+    // Strips are laid out at these sizes, then drawn this much larger (text included) for legibility
+    constexpr float stripScale = 1.21f;   // 1.1 x 1.1
+    constexpr int stripWidth = 66;      // 60 widened by 1.1 (the height is unchanged)
+    constexpr int stripGap = 3;
+    constexpr int clickGap = 12;        // sets the Metronome and Master strips apart, like Logic's output strips
+
     // Balance knobs show -1..+1 as -100..+100
     constexpr double balanceScale = 100.0;
 }
@@ -325,29 +342,29 @@ struct MixerPanel::Strip final : public juce::Component
 
     void resized() override
     {
+        // Laid out from the bottom, so that a strip taller than needed leaves its spare room on top
         auto area = getLocalBounds();
-        plate = area.removeFromBottom (22).reduced (1, 0);
-        area.removeFromBottom (3);
+        plate = area.removeFromBottom (plateHeight).reduced (1, 0);
+        area.removeFromBottom (plateGap);
 
-        auto buttons = area.removeFromBottom (24);
-        area.removeFromBottom (2);
+        auto buttons = area.removeFromBottom (buttonsHeight);
+        area.removeFromBottom (buttonsGap);
         output.setBounds (buttons.reduced (1, 0));
         clickOn.setBounds (buttons.reduced (1, 0));
         mute.setBounds (buttons.removeFromLeft (buttons.getWidth() / 2).reduced (1, 0));
         solo.setBounds (buttons.reduced (1, 0));
 
-        // Every strip reserves the same height so that the faders line up
-        auto insertArea = area.removeFromTop (InsertSlots::heightFor (insertRows));
-        area.removeFromTop (2);
+        // Every strip reserves the same insert height so that the faders line up
+        const auto insertsHeight = InsertSlots::heightFor (insertRows);
+        const auto faderSpace = area.getHeight() - insertsHeight - insertsGap - balanceHeight - balanceGap;
+        fader.setBounds (area.removeFromBottom (juce::jlimit (0, faderHeight, faderSpace)));
+        area.removeFromBottom (balanceGap);
+
+        balance.setBounds (area.removeFromBottom (balanceHeight).reduced (1, 0));
+        area.removeFromBottom (insertsGap);
 
         if (inserts != nullptr)
-            inserts->setBounds (insertArea);
-
-        auto balanceArea = area.removeFromTop (35);
-        area.removeFromTop (2);
-        balance.setBounds (balanceArea.reduced (1, 0));
-
-        fader.setBounds (area);
+            inserts->setBounds (area.removeFromBottom (insertsHeight));
     }
 
     void paint (juce::Graphics& g) override
@@ -416,6 +433,18 @@ MixerPanel::~MixerPanel()
     m_session.removeListener (this);
 }
 
+int MixerPanel::getPreferredHeight()
+{
+    const auto strip = plateHeight + plateGap + buttonsHeight + buttonsGap + faderHeight
+                     + balanceGap + balanceHeight + insertsGap + InsertSlots::heightFor (maxInsertRows);
+
+    // Panel chrome: the title row and the padding around the content (see ui::Panel::getContentBounds)
+    const auto chrome = (int) ui::LookAndFeel::panelTitleHeight - ui::Panel::padding / 2 + 2 * ui::Panel::padding;
+
+    return chrome + (int) std::ceil ((float) strip * stripScale) + scrollBarSpace;
+}
+
+//==============================================================================
 void MixerPanel::resized()
 {
     m_viewport.setBounds (getContentBounds());
@@ -424,22 +453,23 @@ void MixerPanel::resized()
 
 void MixerPanel::layoutStrips()
 {
-    // Narrow strips, like Logic's mixer: the channel fader switches to its compact layout
-    constexpr int stripWidth = 60;
-    constexpr int stripGap = 3;
-    constexpr int clickGap = 12;   // sets the Metronome and Master strips apart, like Logic's output strips
-    const auto height = m_viewport.getHeight() - (m_viewport.isHorizontalScrollBarShown() ? 10 : 0);
-    m_content.setSize (juce::jmax (m_viewport.getWidth(), (int) m_strips.size() * (stripWidth + stripGap) + 2 * clickGap), juce::jmax (0, height));
+    // Narrow strips, like Logic's mixer: the channel fader switches to its compact layout. Each strip
+    // keeps its unscaled size and is drawn stripScale larger through its transform.
+    const auto height = juce::jmax (0, m_viewport.getHeight() - (m_viewport.isHorizontalScrollBarShown() ? scrollBarSpace : 0));
+    const auto contentWidth = juce::roundToInt ((float) m_strips.size() * (float) (stripWidth + stripGap) * stripScale) + 2 * clickGap;
+    m_content.setSize (juce::jmax (m_viewport.getWidth(), contentWidth), height);
 
-    int x = 0;
+    const auto stripHeight = (int) ((float) height / stripScale);
+    float x = 0.0f;
 
     for (auto& strip : m_strips)
     {
         if (strip->trackId == Strip::clickId || strip->trackId == Strip::masterId)
-            x += clickGap;
+            x += (float) clickGap;
 
-        strip->setBounds (x, 0, stripWidth, m_content.getHeight());
-        x += stripWidth + stripGap;
+        strip->setBounds (0, 0, stripWidth, stripHeight);
+        strip->setTransform (juce::AffineTransform::scale (stripScale).translated ((float) juce::roundToInt (x), 0.0f));
+        x += (float) (stripWidth + stripGap) * stripScale;
     }
 }
 

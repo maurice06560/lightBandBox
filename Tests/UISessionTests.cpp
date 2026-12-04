@@ -1,6 +1,7 @@
 #include "MBoxTestUtilities.h"
 
 #include "../Applications/UI/Session.h"
+#include "Audio/MBoxAudioEngine.h"
 
 //==============================================================================
 // The UI's Session against a real MBoxCoreAudio (null audio device): selection, edits through
@@ -177,6 +178,48 @@ public:
             expect (MBoxTest::waitUntil ([&] { return session.isSelectionLoaded(); }));
             expect (session.editSong ([] (MBoxSong& s) { s.setTotalBar (s.getTotalBar() + 1); return juce::Result::ok(); }).wasOk());
             expect (MBoxTest::waitUntil ([&] { return counter.m_replaced > replacedBefore && session.isSelectionLoaded(); }));
+        }
+
+        beginTest ("A pasted mix reaches the model and the running mix of every chosen bus");
+        {
+            expect (MBoxTest::waitUntil ([&] { return session.isSelectionLoaded(); }));
+
+            int sourceTrack = 0, targetTrack = 0;
+            expect (core.getSongInstance ("Tour", "Opener")->addTrack (std::make_unique<MBoxAudioTrack> (0, "Bass"), &sourceTrack).wasOk());
+            expect (core.getSongInstance ("Tour", "Second")->addTrack (std::make_unique<MBoxAudioTrack> (0, "Bass"), &targetTrack).wasOk());
+            expect (core.songChanged ("Tour", "Opener").wasOk());
+            expect (core.songChanged ("Tour", "Second").wasOk());
+            expect (MBoxTest::waitUntil ([&] { return session.isSelectionLoaded(); }));
+
+            auto* source = core.getSongInstance ("Tour", "Opener");
+            source->getTrackMix (1, sourceTrack)->m_volume = -3.0;
+            source->getTrackMix (2, sourceTrack)->m_volume = -9.0;
+            source->getTrackMix (3, sourceTrack)->m_balance = 0.5;
+            expect (session.copyMix ("Tour", "Opener").wasOk());
+            expect (session.canPasteMix());
+
+            expect (session.pasteMix ("Tour", "Second", { false, true, true }).wasOk());
+            auto* target = core.getSongInstance ("Tour", "Second");
+            expectEquals (target->getTrackMix (1, targetTrack)->m_volume, 0.0);     // bus 1 not chosen
+            expectEquals (target->getTrackMix (2, targetTrack)->m_volume, -9.0);
+            expectEquals (target->getTrackMix (3, targetTrack)->m_balance, 0.5);
+
+            // The rebuild keeps the running mix states: the paste must reach them too
+            expect (MBoxTest::waitUntil ([&] { return session.isSelectionLoaded(); }));
+            auto* player = core.getAudioEngine()->getRenderer().getPublishedPlayer();
+            expect (player != nullptr);
+
+            for (auto& song : player->m_songs)
+            {
+                if (song->m_name != "Second")
+                    continue;
+
+                auto* track = song->findTrack (targetTrack);
+                expect (track != nullptr);
+                expectWithinAbsoluteError (track->m_mix[0]->m_gain.load(), 1.0f, 1.0e-4f);
+                expectWithinAbsoluteError (track->m_mix[1]->m_gain.load(), (float) volumeDbToGain (-9.0), 1.0e-4f);
+                expectWithinAbsoluteError (track->m_mix[2]->m_balance.load(), 0.5f, 1.0e-4f);
+            }
         }
 
         beginTest ("Deleting the selected playlist clears the selection");

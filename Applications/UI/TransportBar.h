@@ -19,10 +19,10 @@ public:
     ~TransportBar() override;
 
     std::function<void()> onShowBanks, onShowAudioDevice, onToggleTuner;
-    std::function<void()> onToggleBrowser, onToggleEditor;
+    std::function<void()> onToggleBrowser, onToggleEditor, onToggleMixer;
 
     /** Lights the panel toggles to match what is shown. */
-    void setPanelsShown (bool browser, bool editor);
+    void setPanelsShown (bool browser, bool editor, bool mixer);
     /** Lights the Tuner button while the tuner is on. */
     void setTunerShown (bool shown);
 
@@ -47,6 +47,7 @@ private:
 
     ui::IconButton m_browserToggle { ui::IconButton::Icon::SidebarLeft, ui::Button::Variant::Standard, true };
     ui::IconButton m_editorToggle { ui::IconButton::Icon::SidebarRight, ui::Button::Variant::Standard, true };
+    ui::IconButton m_mixerToggle { ui::IconButton::Icon::Mixer, ui::Button::Variant::Standard, true };
     ui::IconButton m_play { ui::IconButton::Icon::Play, ui::Button::Variant::Accent };
     ui::IconButton m_stop { ui::IconButton::Icon::Stop };
     ui::IconButton m_metronome { ui::IconButton::Icon::Metronome, ui::Button::Variant::Standard, true };

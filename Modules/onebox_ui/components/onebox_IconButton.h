@@ -18,7 +18,8 @@ public:
         Metronome,
         Tuner,          // a tuning fork
         SidebarLeft,    // show/hide a left-hand panel
-        SidebarRight    // show/hide a right-hand panel
+        SidebarRight,   // show/hide a right-hand panel
+        Mixer           // three faders: show/hide the mixer
     };
 
     explicit IconButton (Icon icon, Variant variant = Variant::Standard, bool isToggle = false);

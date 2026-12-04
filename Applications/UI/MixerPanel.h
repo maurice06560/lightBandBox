@@ -23,6 +23,12 @@ public:
 
     void resized() override;
 
+    /** The height that shows the strips at full size: the fader at its fixed height, the
+        tallest insert area and the horizontal scroll bar. MainComponent gives the mixer row
+        this height (less in a short window, which shrinks the faders).
+    */
+    static int getPreferredHeight();
+
     /** A bus's outputs as shown: "N/A" also when the audio device doesn't have them. */
     static juce::String outputsText (Session& session, std::pair<int, int> outputs);
 

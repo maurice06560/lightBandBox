@@ -172,6 +172,7 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     void rebuildIfLoaded (const juce::String& playlistName);
     void rebuildSongIfLoaded (const juce::String& playlistName, const juce::String& songName);
     void pushMetronomeStates();
+    void pushTrackMixes();
     void unloadPlaylist();
     void pushBusToRenderer (int bus);
     void pushDmxSettings();
@@ -748,6 +749,26 @@ void MBoxCoreAudio::Impl::rebuildSongIfLoaded (const juce::String& playlistName,
 {
     if (m_loadedPlaylist.isNotEmpty() && m_loadedPlaylist.equalsIgnoreCase (playlistName))
         startLoad (m_loadedPlaylist, m_selectedSong, false, songName);
+}
+
+// The track mixes (volume, balance, mute, solo) of the loaded playlist's songs, applied live.
+// A rebuild keeps each track's running mix state, so a mix changed in the model directly (a
+// pasted mix, for one) only reaches the audio through this.
+void MBoxCoreAudio::Impl::pushTrackMixes()
+{
+    auto* player = getRenderer().getPublishedPlayer();
+    auto* playlist = findPlaylist (m_loadedPlaylist);
+
+    if (player == nullptr || playlist == nullptr)
+        return;
+
+    for (auto& runtimeSong : player->m_songs)
+        if (auto* song = playlist->getSongInstance (runtimeSong->m_name))
+            for (auto& track : runtimeSong->m_tracks)
+                for (int bus = 1; bus <= numberOfMixBus; ++bus)
+                    if (const auto* trackMix = song->getTrackMix (bus, track.m_trackId))
+                        if (auto& state = track.m_mix[(size_t) bus - 1])
+                            state->setFrom (*trackMix);
 }
 
 // Only reached by removing the loaded playlist (or its last song), a setup operation: the

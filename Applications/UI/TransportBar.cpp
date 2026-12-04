@@ -4,7 +4,7 @@
 TransportBar::TransportBar (Session& session)
     : m_session (session)
 {
-    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption,
+    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_mixerToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption,
                                                               &m_position, &m_time, &m_tempo, &m_signature,
                                                               &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption,
                                                               &m_save, &m_banks, &m_audio, &m_tuner, &m_analysis })
@@ -15,8 +15,10 @@ TransportBar::TransportBar (Session& session)
 
     m_browserToggle.setTooltip ("Show / hide the playlists (Cmd-1)");
     m_editorToggle.setTooltip ("Show / hide the editor (Cmd-2)");
+    m_mixerToggle.setTooltip ("Show / hide the mixer and submixes (Cmd-3)");
     m_browserToggle.onClick = [this] { if (onToggleBrowser != nullptr) onToggleBrowser(); };
     m_editorToggle.onClick = [this] { if (onToggleEditor != nullptr) onToggleEditor(); };
+    m_mixerToggle.onClick = [this] { if (onToggleMixer != nullptr) onToggleMixer(); };
 
     m_play.setTooltip ("Play from the edit cursor / pause / resume (space); Ctrl-Space restarts from the edit cursor");
     m_stop.setTooltip ("Stop (S); the next play starts again from the edit cursor");
@@ -70,8 +72,9 @@ TransportBar::~TransportBar()
     m_session.removeListener (this);
 }
 
-void TransportBar::setPanelsShown (bool browser, bool editor)
+void TransportBar::setPanelsShown (bool browser, bool editor, bool mixer)
 {
+    m_mixerToggle.setToggleState (mixer, juce::dontSendNotification);
     m_browserToggle.setToggleState (browser, juce::dontSendNotification);
     m_editorToggle.setToggleState (editor, juce::dontSendNotification);
 }
@@ -155,6 +158,8 @@ void TransportBar::resized()
     m_browserToggle.setBounds (area.removeFromLeft (48));
     area.removeFromLeft (16);
     m_editorToggle.setBounds (area.removeFromRight (48));
+    area.removeFromRight (8);
+    m_mixerToggle.setBounds (area.removeFromRight (48));
     area.removeFromRight (16);
 
     m_play.setBounds (area.removeFromLeft (64));
