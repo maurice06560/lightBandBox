@@ -2,6 +2,7 @@
 
 #include "MBoxBank.h"
 #include "MBoxTypes.h"
+#include "../Analysis/MBoxAnalysisTypes.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 
@@ -42,6 +43,11 @@ public:
     void setName (const juce::String& name);
     juce::String getName() const;
 
+    // What the track plays, for the analysis: it picks each capture point's profile. Only
+    // audio and physical tracks have one (the others stay Unknown, "generic").
+    MBoxInstrumentType getInstrumentType() const noexcept  { return m_instrumentType; }
+    void setInstrumentType (MBoxInstrumentType type) noexcept  { m_instrumentType = type; }
+
 protected:
     MBoxTrack (const MBoxTrack&) = default;
 
@@ -50,6 +56,7 @@ private:
 
     int m_id { 1 };
     juce::String m_name;
+    MBoxInstrumentType m_instrumentType { MBoxInstrumentType::Unknown };
 };
 
 //==============================================================================

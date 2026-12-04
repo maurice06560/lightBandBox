@@ -23,6 +23,9 @@ struct MBoxEffect
     juce::String m_version;
     juce::MemoryBlock m_state;    // AudioProcessor::getStateInformation()
     bool m_bypassed { false };
+    // A stable id (a UUID) for addressing this effect over the API, whatever its position in
+    // its chain. Not part of equality: it doesn't change what is heard.
+    juce::String m_instanceId { juce::Uuid().toString() };
 
     // Takes the identity from a scanned plugin description, with an empty state
     static MBoxEffect fromDescription (const juce::PluginDescription& description);

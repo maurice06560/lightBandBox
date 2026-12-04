@@ -4,7 +4,11 @@
 #include "UIHelpers.h"
 
 /** Top bar: transport buttons, position readouts (bar, time, tempo and signature at the playhead),
-    metronome toggle, and the app actions (Save, Banks, Audio device, Tuner).
+    metronome toggle, and the app actions (Save, Banks, Audio device, Tuner, Analysis).
+
+    Analysis mode (Docs/AnalysisUIPlan.md §2): the Analysis toggle lights red; Play (red too)
+    is enabled once the analysis end is set and starts the analysis; Stop is enabled only
+    during the capture, which it ends early; the song caption shows the analysis' progress.
 */
 class TransportBar final : public juce::Component,
                            private Session::Listener,
@@ -15,15 +19,17 @@ public:
     ~TransportBar() override;
 
     std::function<void()> onShowBanks, onShowAudioDevice, onToggleTuner;
-    std::function<void()> onToggleBrowser, onToggleEditor;
+    std::function<void()> onToggleBrowser, onToggleEditor, onToggleMixer;
 
     /** Lights the panel toggles to match what is shown. */
-    void setPanelsShown (bool browser, bool editor);
+    void setPanelsShown (bool browser, bool editor, bool mixer);
     /** Lights the Tuner button while the tuner is on. */
     void setTunerShown (bool shown);
 
     void togglePlayPause();
     void stop();
+    /** Leaves analysis mode, asking first while an analysis captures (it is stopped, its results kept). */
+    void leaveAnalysisMode();
 
     void resized() override;
     void paint (juce::Graphics&) override;
@@ -31,6 +37,9 @@ public:
 private:
     void sessionChanged() override;
     void sessionMixChanged() override {}
+    void sessionAnalysisChanged() override  { sessionChanged(); }
+    void updateButtons();
+    juce::String analysisCaption() const;
     void timerCallback() override;
     void updateReadouts();
 
@@ -38,6 +47,7 @@ private:
 
     ui::IconButton m_browserToggle { ui::IconButton::Icon::SidebarLeft, ui::Button::Variant::Standard, true };
     ui::IconButton m_editorToggle { ui::IconButton::Icon::SidebarRight, ui::Button::Variant::Standard, true };
+    ui::IconButton m_mixerToggle { ui::IconButton::Icon::Mixer, ui::Button::Variant::Standard, true };
     ui::IconButton m_play { ui::IconButton::Icon::Play, ui::Button::Variant::Accent };
     ui::IconButton m_stop { ui::IconButton::Icon::Stop };
     ui::IconButton m_metronome { ui::IconButton::Icon::Metronome, ui::Button::Variant::Standard, true };
@@ -74,6 +84,16 @@ private:
     ui::Button m_banks { "Banks" };
     ui::Button m_audio { "Audio" };
     ui::Button m_tuner { "Tuner", ui::Button::Variant::Standard, true };
+
+    /** A toggle that lights in the warm (red) accent: analysis mode is record-like. */
+    class WarmToggle final : public ui::Button
+    {
+    public:
+        WarmToggle (const juce::String& text, ui::Button::Variant variant, bool isToggle);
+        void lookAndFeelChanged() override;
+    };
+
+    WarmToggle m_analysis { "Analysis", ui::Button::Variant::Standard, true };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TransportBar)
 };

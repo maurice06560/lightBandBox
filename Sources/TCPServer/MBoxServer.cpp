@@ -1,4 +1,5 @@
 #include "MBoxServer.h"
+#include "../Analysis/MBoxAnalysisJson.h"
 
 namespace
 {
@@ -138,7 +139,7 @@ public:
     bool isDead() const noexcept   { return m_dead; }
 
     // Message thread
-    bool m_helloDone { false };
+    MBoxServer::Session m_session;
 
     // Writes one line. Called from the message thread.
     void send (const juce::String& line)
@@ -227,7 +228,7 @@ private:
             }
 
             if (client != nullptr && ! client->isDead())
-                client->send (s->handleRequestLine (line, client->m_helloDone));
+                client->send (s->handleRequestLine (line, client->m_session));
         });
     }
 
@@ -369,10 +370,12 @@ void MBoxServer::broadcast (const MBoxEvent& event)
     set (message, "data", data);
     const auto line = toCompactJson (message);
 
+    // Analysis events only go to the clients that asked for them (the ESP32 doesn't)
+    const auto analysisEvent = juce::String (event.m_name).startsWith ("analysis");
     const juce::ScopedLock lock (m_clientsLock);
 
     for (auto& client : m_clients)
-        if (client->m_helloDone && ! client->isDead())
+        if (client->m_session.m_helloDone && (! analysisEvent || client->m_session.m_analysisEvents) && ! client->isDead())
             client->send (line);
 }
 
@@ -382,6 +385,417 @@ void MBoxServer::broadcast (const MBoxEvent& event)
 //==============================================================================
 namespace
 {
+    //==========================================================================
+    // Analysis methods
+    //==========================================================================
+    template <typename Enum>
+    bool getEnum (const juce::var& params, const char* name, Enum& value)
+    {
+        return params[name].isString() && fromString (params[name].toString().toStdString(), value);
+    }
+
+    bool getInt64 (const juce::var& params, const char* name, std::int64_t& value)
+    {
+        const auto& item = params[name];
+
+        if (! (item.isInt() || item.isInt64() || (item.isDouble() && std::floor ((double) item) == (double) item)))
+            return false;
+
+        value = (std::int64_t) (juce::int64) item;
+        return true;
+    }
+
+    std::vector<MBoxMeasurementType> getMeasurementTypes (const juce::var& params)
+    {
+        std::vector<MBoxMeasurementType> types;
+
+        if (const auto* list = params["measurementTypes"].getArray())
+            for (const auto& item : *list)
+                if (MBoxMeasurementType type; fromString (item.toString().toStdString(), type))
+                    types.push_back (type);
+
+        return types;
+    }
+
+    // A page of a list: items [offset, offset + limit), with the total and the next offset
+    template <typename T, typename Convert>
+    juce::var page (const std::vector<T>& items, const juce::var& params, const char* name, int defaultLimit, Convert&& convert)
+    {
+        int offset = 0, limit = defaultLimit;
+        getInt (params, "offset", offset);
+        getInt (params, "limit", limit);
+        offset = juce::jmax (0, offset);
+        limit = juce::jlimit (1, 1000, limit);
+
+        juce::Array<juce::var> list;
+
+        for (int i = offset; i < (int) items.size() && i < offset + limit; ++i)
+            list.add (convert (items[(size_t) i]));
+
+        auto result = makeObject();
+        set (result, name, list);
+        set (result, "total", (int) items.size());
+        set (result, "nextOffset", offset + limit < (int) items.size() ? juce::var (offset + limit) : juce::var());
+        return result;
+    }
+
+    juce::var profileSummary (const MBoxAnalysisProfile& profile)
+    {
+        auto json = MBoxAnalysisJson::toJson (profile);
+        json.getDynamicObject()->removeProperty ("algorithms");
+        return json;
+    }
+
+    std::optional<Outcome> dispatchAnalysis (MBoxCoreAudio& core, const juce::String& method, const juce::var& params)
+    {
+        namespace M = MBoxComAPI::Method;
+
+        auto badParameters = [&] (const juce::String& expected)
+        {
+            return Outcome::error (MBoxComAPI::badParameters, method + " needs " + expected);
+        };
+
+        auto withSong = [&] (const std::function<Outcome (const std::string&, const std::string&)>& handle)
+        {
+            std::string playlist, song;
+
+            if (! getString (params, "playlist", playlist) || ! getString (params, "song", song))
+                return badParameters ("playlist and song");
+
+            return handle (playlist, song);
+        };
+
+        if (method == M::getAnalysisProfiles)
+        {
+            MBoxInstrumentType instrument {};
+            MBoxAnalysisPoint point {};
+            const auto filtered = getEnum (params, "instrumentType", instrument) && getEnum (params, "analysisPoint", point);
+            const auto profiles = filtered ? core.getApplicableAnalysisProfiles (instrument, point) : core.getAnalysisProfiles();
+            bool withAlgorithms = false;
+            getBool (params, "withAlgorithms", withAlgorithms);
+
+            return Outcome::ok (page (profiles, params, "profiles", 50, [&] (const MBoxAnalysisProfile& p)
+            {
+                return withAlgorithms ? MBoxAnalysisJson::toJson (p) : profileSummary (p);
+            }));
+        }
+
+        if (method == M::getAnalysisProfile)
+        {
+            std::int64_t id = 0;
+            int version = 0;
+
+            if (! getInt64 (params, "profileId", id))
+                return badParameters ("profileId");
+
+            getInt (params, "version", version);
+            const auto profile = core.getAnalysisProfile (id, version);
+
+            if (! profile.has_value())
+                return Outcome::error (MBoxComAPI::rejected, "No analysis profile " + juce::String (id));
+
+            auto result = makeObject();
+            set (result, "profile", MBoxAnalysisJson::toJson (*profile));
+            return Outcome::ok (result);
+        }
+
+        if (method == M::getApplicableAnalysisProfiles)
+        {
+            MBoxInstrumentType instrument {};
+            MBoxAnalysisPoint point {};
+
+            if (! getEnum (params, "instrumentType", instrument) || ! getEnum (params, "analysisPoint", point))
+                return badParameters ("instrumentType and analysisPoint");
+
+            juce::Array<juce::var> list;
+
+            for (const auto& profile : core.getApplicableAnalysisProfiles (instrument, point))
+                list.add (profileSummary (profile));
+
+            auto result = makeObject();
+            set (result, "profiles", list);
+            return Outcome::ok (result);
+        }
+
+        if (method == M::createAnalysisProfile || method == M::updateAnalysisProfile)
+        {
+            MBoxAnalysisProfile profile;
+
+            if (const auto parsed = MBoxAnalysisJson::fromJson (params["profile"], profile); parsed.failed())
+                return Outcome::error (MBoxComAPI::badParameters, parsed.getErrorMessage());
+
+            MBoxResult outcome;
+
+            if (method == M::updateAnalysisProfile)
+            {
+                if (! getInt64 (params, "profileId", profile.m_profileId))
+                    return badParameters ("profileId");
+
+                outcome = core.updateAnalysisProfile (profile);
+            }
+            else
+            {
+                outcome = core.createAnalysisProfile (profile);
+            }
+
+            if (! outcome.wasOk())
+                return Outcome::from (outcome);
+
+            auto result = makeObject();
+            set (result, "profile", MBoxAnalysisJson::toJson (profile));
+            return Outcome::ok (result);
+        }
+
+        if (method == M::getAnalysisConfiguration)
+        {
+            return withSong ([&] (const auto& playlist, const auto& song)
+            {
+                if (core.getSongInstance (playlist, song) == nullptr)
+                    return Outcome::error (MBoxComAPI::rejected, "No song " + juce::String (song) + " in playlist " + juce::String (playlist));
+
+                auto result = makeObject();
+                set (result, "configuration", MBoxAnalysisJson::toJson (core.getAnalysisConfiguration (playlist, song)));
+                return Outcome::ok (result);
+            });
+        }
+
+        if (method == M::setAnalysisConfiguration)
+        {
+            MBoxAnalysisConfiguration configuration;
+
+            if (const auto parsed = MBoxAnalysisJson::fromJson (params["configuration"], configuration); parsed.failed())
+                return Outcome::error (MBoxComAPI::badParameters, parsed.getErrorMessage());
+
+            if (const auto outcome = core.setAnalysisConfiguration (configuration); ! outcome.wasOk())
+                return Outcome::from (outcome);
+
+            auto result = makeObject();
+            set (result, "configuration", MBoxAnalysisJson::toJson (core.getAnalysisConfiguration (configuration.m_playlistName,
+                                                                                                    configuration.m_songName)));
+            return Outcome::ok (result);
+        }
+
+        if (method == M::setAnalysisRange)
+        {
+            return withSong ([&] (const auto& playlist, const auto& song)
+            {
+                std::string start, end;
+
+                if (! getString (params, "start", start) || ! getString (params, "end", end))
+                    return badParameters ("start and end");
+
+                return Outcome::from (core.setAnalysisRange (playlist, song, start, end));
+            });
+        }
+
+        if (method == M::getAnalysisTaps)
+        {
+            return withSong ([&] (const auto& playlist, const auto& song)
+            {
+                juce::Array<juce::var> taps;
+
+                for (const auto& tap : core.getAvailableAnalysisTaps (playlist, song))
+                    taps.add (MBoxAnalysisJson::toJson (tap));
+
+                auto result = makeObject();
+                set (result, "taps", taps);
+                return Outcome::ok (result);
+            });
+        }
+
+        if (method == M::setAnalysisTapProfile || method == M::enableAnalysisTap)
+        {
+            return withSong ([&] (const auto& playlist, const auto& song)
+            {
+                std::int64_t tapId = 0;
+
+                if (! getInt64 (params, "tapId", tapId))
+                    return badParameters ("tapId");
+
+                if (method == M::enableAnalysisTap)
+                {
+                    bool enabled = true;
+                    return getBool (params, "enabled", enabled) ? Outcome::from (core.setAnalysisTapEnabled (playlist, song, tapId, enabled))
+                                                                : badParameters ("enabled");
+                }
+
+                MBoxInstrumentType instrument {};
+                std::int64_t profileId = 0;
+                int version = 0;
+
+                if (! getEnum (params, "instrumentType", instrument))
+                    return badParameters ("instrumentType");
+
+                getInt64 (params, "profileId", profileId);
+                getInt (params, "profileVersion", version);
+                return Outcome::from (core.setAnalysisTapProfile (playlist, song, tapId, instrument, profileId, version));
+            });
+        }
+
+        if (method == M::enableAnalysis)
+        {
+            bool enabled = true;
+            return getBool (params, "enabled", enabled) ? Outcome::from (core.setAnalysisEnabled (enabled)) : badParameters ("enabled");
+        }
+
+        if (method == M::startAnalysis)   return Outcome::from (core.startAnalysis());
+        if (method == M::cancelAnalysis)  return Outcome::from (core.cancelAnalysis());
+
+        if (method == M::getAnalysisState || method == M::getAnalysisProgress)
+            return Outcome::ok (MBoxAnalysisJson::toJson (core.getAnalysisProgress()));
+
+        if (method == M::getAnalysisSessions)
+        {
+            return withSong ([&] (const auto& playlist, const auto& song)
+            {
+                return Outcome::ok (page (core.getAnalysisSessions (playlist, song), params, "sessions", 50,
+                                          [] (const auto& session) { return MBoxAnalysisJson::toJson (session); }));
+            });
+        }
+
+        if (method == M::getAnalysisSession || method == M::getCrossTrackResults || method == M::deleteAnalysisSession
+            || method == M::getAnalysisResults)
+        {
+            std::int64_t sessionId = 0;
+
+            if (! getInt64 (params, "sessionId", sessionId))
+                return badParameters ("sessionId");
+
+            if (method == M::deleteAnalysisSession)
+                return Outcome::from (core.deleteAnalysisSession (sessionId));
+
+            auto result = makeObject();
+
+            if (method == M::getAnalysisSession)
+            {
+                const auto session = core.getAnalysisSession (sessionId);
+
+                if (! session.has_value())
+                    return Outcome::error (MBoxComAPI::rejected, "No analysis session " + juce::String (sessionId));
+
+                set (result, "session", MBoxAnalysisJson::toJson (*session));
+                return Outcome::ok (result);
+            }
+
+            juce::Array<juce::var> list;
+
+            if (method == M::getCrossTrackResults)
+            {
+                for (const auto& x : core.getCrossTrackResults (sessionId))
+                    list.add (MBoxAnalysisJson::toJson (x));
+            }
+            else
+            {
+                MBoxAnalysisResultFilter filter;
+                int number = 0;
+                MBoxAnalysisPoint point {};
+                MBoxAnalysisSourceType sourceType {};
+
+                if (getInt (params, "trackId", number))   filter.m_trackId = number;
+                if (getInt (params, "bus", number))       filter.m_bus = number;
+                if (getEnum (params, "analysisPoint", point))     filter.m_analysisPoint = point;
+                if (getEnum (params, "sourceType", sourceType))   filter.m_sourceType = sourceType;
+                filter.m_measurementTypes = getMeasurementTypes (params);
+                getBool (params, "includeFrequencyBands", filter.m_includeFrequencyBands);
+                filter.m_includeSpectra = true;   // their metadata and ids; bins by getAnalysisSpectrum
+
+                // The summaries' measurements only on request: a session's results can be
+                // larger than one message (getAnalysisSummary reads one result)
+                bool includeSummary = false;
+                getBool (params, "includeSummary", includeSummary);
+
+                for (const auto& r : core.getAnalysisResults (sessionId, filter))
+                {
+                    auto json = MBoxAnalysisJson::toJson (r);
+
+                    if (! includeSummary)
+                        for (const auto* name : { "measurements", "frequencyBands", "spectra" })
+                            json["summary"].getDynamicObject()->removeProperty (name);
+
+                    list.add (json);
+                }
+            }
+
+            set (result, "results", list);
+            return Outcome::ok (result);
+        }
+
+        if (method == M::getAnalysisSummary)
+        {
+            std::int64_t resultId = 0;
+
+            if (! getInt64 (params, "resultId", resultId))
+                return badParameters ("resultId");
+
+            MBoxAnalysisResultFilter filter;
+            filter.m_measurementTypes = getMeasurementTypes (params);
+            filter.m_includeSpectra = true;
+            getBool (params, "includeFrequencyBands", filter.m_includeFrequencyBands);
+            const auto r = core.getAnalysisResult (resultId, filter);
+
+            if (! r.has_value())
+                return Outcome::error (MBoxComAPI::rejected, "No analysis result " + juce::String (resultId));
+
+            auto result = makeObject();
+            set (result, "result", MBoxAnalysisJson::toJson (*r));
+            return Outcome::ok (result);
+        }
+
+        if (method == M::getAnalysisFrames)
+        {
+            std::int64_t resultId = 0;
+
+            if (! getInt64 (params, "resultId", resultId))
+                return badParameters ("resultId");
+
+            MBoxAnalysisFrameQuery query;
+            MBoxAnalysisAggregationMode mode {};
+            std::int64_t sample = 0;
+
+            if (getEnum (params, "aggregationMode", mode))  query.m_aggregationMode = mode;
+            if (getInt64 (params, "fromSample", sample))    query.m_fromSample = sample;
+            if (getInt64 (params, "toSample", sample))      query.m_toSample = sample;
+            query.m_measurementTypes = getMeasurementTypes (params);
+            getBool (params, "includeFrequencyBands", query.m_includeFrequencyBands);
+            query.m_limit = 50;
+            getInt (params, "offset", query.m_offset);
+            getInt (params, "limit", query.m_limit);
+            query.m_offset = juce::jmax (0, query.m_offset);
+            query.m_limit = juce::jlimit (1, 1000, query.m_limit);
+
+            int total = 0;
+            juce::Array<juce::var> frames;
+
+            for (const auto& frame : core.getAnalysisFrames (resultId, query, &total))
+                frames.add (MBoxAnalysisJson::toJson (frame));
+
+            auto result = makeObject();
+            set (result, "frames", frames);
+            set (result, "total", total);
+            set (result, "nextOffset", query.m_offset + query.m_limit < total ? juce::var (query.m_offset + query.m_limit) : juce::var());
+            return Outcome::ok (result);
+        }
+
+        if (method == M::getAnalysisSpectrum)
+        {
+            std::int64_t spectrumId = 0;
+
+            if (! getInt64 (params, "spectrumId", spectrumId))
+                return badParameters ("spectrumId");
+
+            const auto spectrum = core.getAnalysisSpectrum (spectrumId);
+
+            if (! spectrum.has_value())
+                return Outcome::error (MBoxComAPI::rejected, "No spectrum " + juce::String (spectrumId));
+
+            auto result = makeObject();
+            set (result, "spectrum", MBoxAnalysisJson::toJson (*spectrum, true));
+            return Outcome::ok (result);
+        }
+
+        return std::nullopt;
+    }
+
     Outcome dispatch (MBoxCoreAudio& core, const juce::String& method, const juce::var& params)
     {
         namespace M = MBoxComAPI::Method;
@@ -548,6 +962,18 @@ namespace
             return getBool (params, "solo", flag) ? Outcome::from (core.setTrackSolo (bus, track, flag)) : badParameters ("solo");
         }
 
+        if (method == M::setTrackInstrument)
+        {
+            int track = 0;
+            std::string name;
+            MBoxInstrumentType instrument {};
+
+            if (! getInt (params, "track", track) || ! getString (params, "instrument", name) || ! fromString (name, instrument))
+                return badParameters ("track and instrument");
+
+            return Outcome::from (core.setTrackInstrument (track, instrument));
+        }
+
         if (method == M::setTrackMonitor)
         {
             int track = 0;
@@ -587,7 +1013,32 @@ namespace
             return Outcome::from (core.setMetronomeState (state));
         }
 
-        if (method == M::getEffects || method == M::getEffectParameters || method == M::setEffectParameter || method == M::setEffectBypass)
+        if (method == M::getAvailableEffects)
+        {
+            juce::Array<juce::var> effects;
+
+            for (const auto& effect : core.getAvailableEffects())
+            {
+                auto entry = makeObject();
+                set (entry, "name", juce::String (effect.m_name));
+                set (entry, "manufacturer", juce::String (effect.m_manufacturer));
+                set (entry, "format", juce::String (effect.m_format));
+                set (entry, "category", juce::String (effect.m_category));
+                set (entry, "identifier", juce::String (effect.m_identifier));
+                set (entry, "uniqueId", effect.m_uniqueId);
+                set (entry, "numInputs", effect.m_numInputs);
+                set (entry, "numOutputs", effect.m_numOutputs);
+                effects.add (entry);
+            }
+
+            auto result = makeObject();
+            set (result, "effects", effects);
+            return Outcome::ok (result);
+        }
+
+        if (method == M::getEffects || method == M::getEffectParameters || method == M::setEffectParameter || method == M::setEffectBypass
+            || method == M::setEffectParameters || method == M::addEffect || method == M::removeEffect || method == M::moveEffect
+            || method == M::getEffectPresets || method == M::loadEffectPreset)
         {
             MBoxEffectTarget target;
 
@@ -601,8 +1052,12 @@ namespace
                 for (const auto& effect : core.getEffects (target))
                 {
                     auto entry = makeObject();
+                    set (entry, "instanceId", juce::String (effect.m_instanceId));
                     set (entry, "name", juce::String (effect.m_name));
                     set (entry, "manufacturer", juce::String (effect.m_manufacturer));
+                    set (entry, "format", juce::String (effect.m_format));
+                    set (entry, "category", juce::String (effect.m_category));
+                    set (entry, "position", effect.m_position);
                     set (entry, "bypassed", effect.m_bypassed);
                     effects.add (entry);
                 }
@@ -612,10 +1067,37 @@ namespace
                 return Outcome::ok (result);
             }
 
-            int effect = 0;
+            if (method == M::addEffect)
+            {
+                const auto& pluginJson = params["plugin"];
+                MBoxAvailableEffect plugin;
+                int position = -1;
 
-            if (! getInt (params, "effect", effect))
-                return badParameters ("effect");
+                if (! getString (pluginJson, "name", plugin.m_name) || ! getString (pluginJson, "manufacturer", plugin.m_manufacturer)
+                    || ! getString (pluginJson, "format", plugin.m_format))
+                    return badParameters ("plugin: {name, manufacturer, format}");
+
+                getInt (pluginJson, "uniqueId", plugin.m_uniqueId);
+                getInt (params, "position", position);
+                std::string instanceId;
+                auto outcome = Outcome::from (core.addEffect (target, plugin, position, &instanceId));
+
+                if (outcome.m_code == 0)
+                    set (outcome.m_result, "instanceId", juce::String (instanceId));
+
+                return outcome;
+            }
+
+            // "effect": a 0-based index, or an instance id
+            int effect = -1;
+
+            if (params["effect"].isString())
+                effect = core.findEffect (target, params["effect"].toString().toStdString());
+            else if (! getInt (params, "effect", effect))
+                return badParameters ("effect (an index or an instanceId)");
+
+            if (effect < 0)
+                return Outcome::error (MBoxComAPI::rejected, "No effect " + params["effect"].toString() + " there");
 
             if (method == M::getEffectParameters)
             {
@@ -627,6 +1109,16 @@ namespace
                     set (entry, "id", juce::String (parameter.m_id));
                     set (entry, "name", juce::String (parameter.m_name));
                     set (entry, "value", parameter.m_value);
+                    set (entry, "text", juce::String (parameter.m_text));
+                    set (entry, "label", juce::String (parameter.m_label));
+                    set (entry, "default", parameter.m_defaultValue);
+                    set (entry, "numSteps", parameter.m_numSteps);
+                    set (entry, "discrete", parameter.m_discrete);
+                    set (entry, "boolean", parameter.m_boolean);
+                    set (entry, "automatable", parameter.m_automatable);
+                    set (entry, "valueStrings", namesToJson (parameter.m_valueStrings));
+                    set (entry, "physicalValue", MBoxAnalysisJson::number (parameter.m_physicalValue));
+                    set (entry, "physicalUnit", parameter.m_physicalValue.has_value() ? juce::var (juce::String (parameter.m_physicalUnit)) : juce::var());
                     parameters.add (entry);
                 }
 
@@ -642,6 +1134,62 @@ namespace
                                                               : badParameters ("bypassed");
             }
 
+            if (method == M::setEffectParameters)
+            {
+                std::vector<std::pair<std::string, float>> values;
+                const auto* list = params["values"].getArray();
+
+                if (list == nullptr)
+                    return badParameters ("values: [{parameterId, value}]");
+
+                for (const auto& item : *list)
+                {
+                    std::string id;
+                    double value = 0.0;
+
+                    if (! getString (item, "parameterId", id) || ! getDouble (item, "value", value))
+                        return badParameters ("values: [{parameterId, value}]");
+
+                    values.emplace_back (id, (float) value);
+                }
+
+                return Outcome::from (core.setEffectParameters (target, effect, values));
+            }
+
+            if (method == M::removeEffect)
+                return Outcome::from (core.removeEffect (target, effect));
+
+            if (method == M::moveEffect)
+            {
+                int position = 0;
+                return getInt (params, "position", position) ? Outcome::from (core.moveEffect (target, effect, position))
+                                                             : badParameters ("position");
+            }
+
+            if (method == M::getEffectPresets)
+            {
+                juce::Array<juce::var> presets;
+
+                for (const auto& preset : core.getEffectPresets (target, effect))
+                {
+                    auto entry = makeObject();
+                    set (entry, "index", preset.m_index);
+                    set (entry, "name", juce::String (preset.m_name));
+                    presets.add (entry);
+                }
+
+                auto result = makeObject();
+                set (result, "presets", presets);
+                return Outcome::ok (result);
+            }
+
+            if (method == M::loadEffectPreset)
+            {
+                int preset = 0;
+                return getInt (params, "preset", preset) ? Outcome::from (core.loadEffectPreset (target, effect, preset))
+                                                         : badParameters ("preset");
+            }
+
             std::string parameterId;
             double value = 0.0;
 
@@ -650,6 +1198,9 @@ namespace
 
             return Outcome::from (core.setEffectParameter (target, effect, parameterId, (float) value));
         }
+
+        if (auto outcome = dispatchAnalysis (core, method, params))
+            return *outcome;
 
         return Outcome::error (MBoxComAPI::unknownMethod, "Unknown method " + method);
     }
@@ -660,6 +1211,16 @@ namespace
 //==============================================================================
 juce::String MBoxServer::handleRequestLine (const juce::String& line, bool& helloDone)
 {
+    Session session;
+    session.m_helloDone = helloDone;
+    const auto response = handleRequestLine (line, session);
+    helloDone = session.m_helloDone;
+    return response;
+}
+
+juce::String MBoxServer::handleRequestLine (const juce::String& line, Session& session)
+{
+    auto& helloDone = session.m_helloDone;
     juce::var request;
     auto response = makeObject();
 
@@ -698,9 +1259,24 @@ juce::String MBoxServer::handleRequestLine (const juce::String& line, bool& hell
                                   + juce::String (MBoxComAPI::protocolVersion) + ")");
 
         helloDone = true;
+        juce::Array<juce::var> accepted;
+
+        if (const auto* features = params["features"].getArray())
+        {
+            for (const auto& feature : *features)
+            {
+                if (feature.toString() == MBoxComAPI::Feature::analysis)
+                {
+                    session.m_analysisEvents = true;
+                    accepted.add (feature);
+                }
+            }
+        }
+
         auto result = makeObject();
         set (result, "protocolVersion", MBoxComAPI::protocolVersion);
         set (result, "server", "MBox " MBOX_VERSION_STRING);
+        set (result, "features", accepted);
         set (response, "result", result);
         return toCompactJson (response);
     }
@@ -714,6 +1290,14 @@ juce::String MBoxServer::handleRequestLine (const juce::String& line, bool& hell
         return sendError (outcome.m_code, outcome.m_message);
 
     set (response, "result", outcome.m_result);
-    return toCompactJson (response);
+    const auto text = toCompactJson (response);
+
+    // Never more than a client can take in one line
+    if ((int) text.getNumBytesAsUTF8() > MBoxComAPI::maxMessageBytes)
+        return response.getDynamicObject()->removeProperty ("result"), sendError (MBoxComAPI::responseTooLarge,
+                          "Response too large (" + juce::String ((int) text.getNumBytesAsUTF8())
+                              + " bytes): ask for less with offset/limit or measurementTypes");
+
+    return text;
 }
 

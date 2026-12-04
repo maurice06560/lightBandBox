@@ -44,6 +44,14 @@ namespace
 
         return juce::File::isAbsolutePath (path) ? juce::File (path) : base.getChildFile (path);
     }
+
+    // A missing or unknown name reads as unknown ("generic"), so older files load unchanged
+    MBoxInstrumentType readInstrument (const juce::var& entry)
+    {
+        auto type = MBoxInstrumentType::Unknown;
+        fromString (get (entry, "instrument").toString().toStdString(), type);
+        return type;
+    }
 }
 
 //==============================================================================
@@ -144,6 +152,7 @@ juce::var MBoxStorage::effectsToJson (const std::vector<MBoxEffect>& effects)
         set (json, "version", effect.m_version);
         set (json, "state", effect.m_state.toBase64Encoding());
         set (json, "bypassed", effect.m_bypassed);
+        set (json, "instanceId", effect.m_instanceId);
         list.add (json);
     }
 
@@ -170,6 +179,10 @@ juce::Result MBoxStorage::effectsFromJson (const juce::var& json, std::vector<MB
         effect.m_uniqueId     = get (item, "uniqueId", 0);
         effect.m_version      = get (item, "version").toString();
         effect.m_bypassed     = get (item, "bypassed", false);
+
+        // Files written before instance ids existed get new ones
+        if (const auto instanceId = get (item, "instanceId").toString(); instanceId.isNotEmpty())
+            effect.m_instanceId = instanceId;
 
         if (! effect.m_state.fromBase64Encoding (get (item, "state").toString()))
             return juce::Result::fail ("Effect " + effect.m_name + ": invalid state data");
@@ -506,6 +519,9 @@ juce::var MBoxStorage::tracksToJson (const MBoxSong& song, const juce::File& tra
         set (entry, "name", track->getName());
         set (entry, "type", juce::String (toString (track->getType())));
 
+        if (track->getInstrumentType() != MBoxInstrumentType::Unknown)
+            set (entry, "instrument", juce::String (toString (track->getInstrumentType())));
+
         if (const auto* audio = dynamic_cast<const MBoxAudioTrack*> (track.get()))
         {
             set (entry, "audioStart", positionToJson (audio->getAudioStart()));
@@ -615,11 +631,13 @@ juce::Result MBoxStorage::tracksFromJson (const juce::var& json, MBoxSong& song,
             audio->setAudioStart (start);
             audio->setFilename (fromStoredPath (get (entry, "file").toString(), tracksDirectory),
                                 (juce::int64) get (entry, "lengthInFrames", 0));
+            audio->setInstrumentType (readInstrument (entry));
             song.addTrackForStorage (std::move (audio));
         }
         else if (type == TrackType::Physical)
         {
             auto physical = std::make_unique<MBoxPhysicalTrack> (id, name);
+            physical->setInstrumentType (readInstrument (entry));
             physical->setPhysicalInput (get (entry, "physicalInput", 0));
             physical->setDIOutput (get (entry, "diOutput", -1));
             physical->setMonitored (get (entry, "monitor", false));

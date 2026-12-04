@@ -55,6 +55,36 @@ juce::Path IconButton::getIconPath (Icon icon)
             break;
         }
 
+        case Icon::Mixer:
+        {
+            // Three fader slots, each with its cap at a different height
+            const float caps[] { 0.62f, 0.28f, 0.48f };
+
+            for (int i = 0; i < 3; ++i)
+            {
+                const auto x = 0.17f + 0.33f * (float) i;
+                p.addRoundedRectangle (x - 0.04f, 0.0f, 0.08f, 1.0f, 0.04f);
+                p.addRoundedRectangle (x - 0.14f, caps[i] - 0.08f, 0.28f, 0.16f, 0.04f);
+            }
+
+            break;
+        }
+
+        case Icon::Collapse:
+        case Icon::Expand:
+        {
+            juce::Path chevron;
+            chevron.startNewSubPath (0.1f, 0.7f);
+            chevron.lineTo (0.5f, 0.3f);
+            chevron.lineTo (0.9f, 0.7f);
+            juce::PathStrokeType (0.16f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (p, chevron);
+
+            if (icon == Icon::Expand)
+                p.applyTransform (juce::AffineTransform::verticalFlip (1.0f));
+
+            break;
+        }
+
         case Icon::Metronome:
         {
             // A pyramid body with a swinging arm.

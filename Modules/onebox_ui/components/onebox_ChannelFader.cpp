@@ -44,6 +44,7 @@ ChannelFader::ChannelFader()
     fader.setValue (0.0, juce::dontSendNotification);
     fader.setDoubleClickReturnValue (true, 0.0);
     fader.setSliderSnapsToMousePosition (false);   // grab the cap, don't jump to the click
+    fader.setScrollWheelEnabled (false);           // only a drag moves it: the wheel / trackpad scrolls what holds it
     fader.setTextValueSuffix (" dB");
     fader.addListener (this);
     addAndMakeVisible (fader);
@@ -168,7 +169,7 @@ void ChannelFader::resized()
 
     auto meter = area.removeFromRight (compact ? 5 : 10);
     area.removeFromRight (compact ? 2 : 3);
-    auto scale = area.removeFromRight (compact ? 15 : 24);
+    auto scale = area.removeFromRight (compact ? 19 : 24);   // room for the scale labels at a readable size
     area.removeFromRight (compact ? 1 : 2);
     auto ruler = area.removeFromLeft (compact ? 7 : 14);
     fader.setBounds (area);
@@ -215,7 +216,11 @@ void ChannelFader::sliderValueChanged (juce::Slider*)
 
 void ChannelFader::updateReadouts()
 {
-    gainReadout.setText (decibelsToText (fader.getValue()), juce::dontSendNotification);
+    // Label::setText() closes an open editor, discarding what is typed: leave it alone while edited
+    // (the meter calls this many times a second)
+    if (! gainReadout.isBeingEdited())
+        gainReadout.setText (decibelsToText (fader.getValue()), juce::dontSendNotification);
+
     peakReadout.setText (meterPeakDb > minDecibels ? decibelsToText (meterPeakDb) : juce::String(),
                          juce::dontSendNotification);
 }

@@ -21,7 +21,11 @@
     The horizontal axis is in beats (constant tempo = constant speed), so bars of different
     signatures have different widths, as in Logic.
 
-    Click: select a track / move the edit cursor. Drag a WAV region left or right to move it (smoothly, to the
+    Analysis mode (Docs/AnalysisUIPlan.md §2): the edit cursor is red (the analysis start); a drag in
+    the ruler sets the analysis end, its flag can be dragged, and outside the range is darkened.
+
+    Click: select a track / move the edit cursor. Shift-click adds the range of tracks from the last
+    clicked one; Cmd-click adds or removes one track (the mixer's selected faders move together). Drag a WAV region left or right to move it (smoothly, to the
     tick; hold Shift to snap to beats). Double-click a lane to add an entry there (tempo, signature,
     bankslot switch, cue clicks, a MIDI note, a DMX fade) or to place a WAV; double-click a track header to rename the track.
     Wheel scrolls; shift-wheel scrolls sideways; cmd/ctrl-wheel zooms. Zoom goes from the whole song
@@ -43,6 +47,10 @@ public:
     static constexpr int signatureLaneHeight = 30;
     static constexpr int trackHeight = 68;
     static constexpr int scrollBarSize = 10;
+
+    /** Shows or collapses the Tempo and Signature lanes (the button right of the zoom, G). */
+    void setGlobalLanesShown (bool shouldShow);
+    bool areGlobalLanesShown() const noexcept { return m_globalLanesShown; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -73,6 +81,7 @@ private:
     };
 
     void sessionChanged() override;
+    void sessionAnalysisChanged() override  { repaint(); }
 
     /** Track headers show the volume and mute / solo; muted regions are greyed. */
 
@@ -83,7 +92,10 @@ private:
 
     // Geometry
     juce::Rectangle<int> timelineArea() const;   // right of the headers, left of the vertical scrollbar, above the horizontal one
-    int tracksTop() const noexcept { return rulerHeight + tempoLaneHeight + signatureLaneHeight; }
+    int tracksTop() const noexcept { return rulerHeight + tempoHeight() + signatureHeight(); }
+    /** The tempo and signature lanes' heights as shown: 0 while collapsed. */
+    int tempoHeight() const noexcept     { return m_globalLanesShown ? tempoLaneHeight : 0; }
+    int signatureHeight() const noexcept { return m_globalLanesShown ? signatureLaneHeight : 0; }
     float xForBeats (double beats) const;
     double beatsForX (float x) const;
     double visibleBeats() const;
@@ -111,6 +123,10 @@ private:
     void paintTrackHeader (juce::Graphics&, juce::Rectangle<int> area, const MBoxTrack&, int index, bool selected);
     void paintTrackLane (juce::Graphics&, juce::Rectangle<int> area, const MBoxTrack&, bool selected);
     void paintWavRegion (juce::Graphics&, juce::Rectangle<int> lane, const MBoxAudioTrack&, bool greyed);
+    /** Asks for a new physical track's name, instrument (suggested by the name) and input (the
+        lowest one the song's physical tracks leave free, else the last), then adds it.
+    */
+    void askForPhysicalTrack();
     void paintBankRegions (juce::Graphics&, juce::Rectangle<int> lane, const MBoxPhysicalTrack&, bool greyed);
     void paintInfoClicks (juce::Graphics&, juce::Rectangle<int> lane, const MBoxInfoTrack&, bool greyed);
     /** Notes as a piano roll over the track's range of notes; other events as labelled markers along the bottom. */
@@ -167,6 +183,21 @@ private:
     };
 
     std::optional<WavDrag> m_wavDrag;
+
+    /** Analysis mode: a drag in the ruler sets the analysis end (or moves it, from its flag). */
+    struct AnalysisDrag
+    {
+        bool active = false;   // past the 3-pixel threshold (or grabbed by the end flag)
+        std::optional<Bar> preview;
+    };
+
+    std::optional<AnalysisDrag> m_analysisDrag;
+    /** The analysis end drawn: the drag's preview while dragging, else the session's. */
+    std::optional<Bar> shownAnalysisEnd() const;
+    /** The analysis end flag's x, if any end is shown. */
+    std::optional<float> analysisEndX() const;
+    /** The end under a ruler drag: snapped to beats (to bars with Shift), constrained by the session. */
+    std::optional<Bar> analysisEndAt (const juce::MouseEvent&);
     double m_scrollBeats = 0.0;
     int m_scrollY = 0;
     float m_lastPlayheadX = -1.0f;
@@ -181,6 +212,8 @@ private:
     ui::IconButton m_removeTrack { ui::IconButton::Icon::Minus };
     ui::Label m_zoomCaption { "Zoom", ui::Label::Style::Caption };
     ui::Fader m_zoom { ui::Fader::Orientation::Horizontal };
+    ui::IconButton m_globalLanesToggle { ui::IconButton::Icon::Expand, ui::Button::Variant::Standard, true };
+    bool m_globalLanesShown = false;   // the Tempo and Signature lanes; collapsed at startup
 
     juce::AudioFormatManager m_formats;
     juce::AudioThumbnailCache m_thumbnailCache { 32 };

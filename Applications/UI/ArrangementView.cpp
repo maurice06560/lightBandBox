@@ -1,4 +1,5 @@
 #include "ArrangementView.h"
+#include "AnalysisHelpers.h"
 
 namespace
 {
@@ -74,7 +75,7 @@ ArrangementView::ArrangementView (Session& session)
 {
     m_formats.registerBasicFormats();
 
-    for (auto* c : std::initializer_list<juce::Component*> { &m_horizontal, &m_vertical, &m_addTrack, &m_removeTrack, &m_zoomCaption, &m_zoom })
+    for (auto* c : std::initializer_list<juce::Component*> { &m_horizontal, &m_vertical, &m_addTrack, &m_removeTrack, &m_zoomCaption, &m_zoom, &m_globalLanesToggle })
         addAndMakeVisible (c);
 
     m_horizontal.addListener (this);
@@ -94,6 +95,10 @@ ArrangementView::ArrangementView (Session& session)
     m_zoom.setSliderSnapsToMousePosition (true);
     m_zoom.setTooltip ("Left: the whole song. Right: one bar.");
     m_zoom.onValueChange = [this] { setZoomProportion (m_zoom.getValue(), cursorX()); };
+
+    m_globalLanesToggle.setToggleState (m_globalLanesShown, juce::dontSendNotification);
+    m_globalLanesToggle.setTooltip ("Collapse / show the Tempo and Signature lanes (G)");
+    m_globalLanesToggle.onClick = [this] { setGlobalLanesShown (! m_globalLanesShown); };
 
     m_session.addListener (this);
     sessionChanged();
@@ -336,7 +341,7 @@ ArrangementView::Hit ArrangementView::hitAt (juce::Point<float> p) const
 
     if (p.y < (float) rulerHeight)
         hit.zone = p.x >= (float) headerWidth ? Zone::Ruler : Zone::None;
-    else if (p.y < (float) (rulerHeight + tempoLaneHeight))
+    else if (p.y < (float) (rulerHeight + tempoHeight()))
         hit.zone = p.x >= (float) headerWidth ? Zone::TempoLane : Zone::None;
     else if (p.y < (float) tracksTop())
         hit.zone = p.x >= (float) headerWidth ? Zone::SignatureLane : Zone::None;
@@ -440,6 +445,8 @@ void ArrangementView::resized()
     m_removeTrack.setBounds (corner.removeFromLeft (34));
     corner.removeFromLeft (10);
     m_zoomCaption.setBounds (corner.removeFromLeft (36));
+    m_globalLanesToggle.setBounds (corner.removeFromRight (24));
+    corner.removeFromRight (6);
     m_zoom.setBounds (corner);
 
     m_horizontal.setBounds (headerWidth, getHeight() - scrollBarSize, getWidth() - headerWidth - scrollBarSize, scrollBarSize);
@@ -448,6 +455,20 @@ void ArrangementView::resized()
     updateScrollBars();
 }
 
+void ArrangementView::setGlobalLanesShown (bool shouldShow)
+{
+    m_globalLanesToggle.setToggleState (shouldShow, juce::dontSendNotification);
+
+    if (shouldShow == m_globalLanesShown)
+        return;
+
+    m_globalLanesShown = shouldShow;
+    m_globalLanesToggle.setIcon (shouldShow ? ui::IconButton::Icon::Collapse : ui::IconButton::Icon::Expand);
+    resized();   // the track lanes and the vertical scrollbar move up or down
+    repaint();
+}
+
+//==============================================================================
 void ArrangementView::paint (juce::Graphics& g)
 {
     const auto& palette = ui::getTheme (*this).getPalette();
@@ -472,10 +493,13 @@ void ArrangementView::paint (juce::Graphics& g)
     // The global lanes end where the track lanes do, left of the vertical scrollbar.
     const auto laneWidth = timelineArea().getWidth();
     paintRuler (g, { headerWidth, 0, laneWidth, rulerHeight });
-    paintTempoLane (g, { 0, rulerHeight, headerWidth, tempoLaneHeight },
-                    { headerWidth, rulerHeight, laneWidth, tempoLaneHeight });
-    paintSignatureLane (g, { 0, rulerHeight + tempoLaneHeight, headerWidth, signatureLaneHeight },
-                        { headerWidth, rulerHeight + tempoLaneHeight, laneWidth, signatureLaneHeight });
+    if (m_globalLanesShown)
+    {
+        paintTempoLane (g, { 0, rulerHeight, headerWidth, tempoLaneHeight },
+                        { headerWidth, rulerHeight, laneWidth, tempoLaneHeight });
+        paintSignatureLane (g, { 0, rulerHeight + tempoLaneHeight, headerWidth, signatureLaneHeight },
+                            { headerWidth, rulerHeight + tempoLaneHeight, laneWidth, signatureLaneHeight });
+    }
 
     // Corner above the headers
     g.setColour (palette.panelFill.brighter (0.02f));
@@ -487,7 +511,8 @@ void ArrangementView::paint (juce::Graphics& g)
     g.fillRect (0, tracksTop() - 1, getWidth(), 2);
     g.setColour (palette.panelBorder);
     g.fillRect (0, rulerHeight - 1, getWidth(), 1);
-    g.fillRect (0, rulerHeight + tempoLaneHeight - 1, getWidth(), 1);
+    if (m_globalLanesShown)
+        g.fillRect (0, rulerHeight + tempoLaneHeight - 1, getWidth(), 1);
 
     paintPlayheadAndCursor (g);
 }
@@ -531,6 +556,37 @@ void ArrangementView::paintPastEnd (juce::Graphics& g, juce::Rectangle<int> area
     if (song == nullptr)
         return;
 
+    // Analysis mode: what isn't analysed is darkened; while capturing, the part done is tinted
+    if (m_session.isAnalysisMode())
+    {
+        const auto& palette = ui::getTheme (*this).getPalette();
+        const auto startX = xForBeats (m_tempoMap->toBeats (m_session.getAnalysisStart()));
+        const auto end = shownAnalysisEnd();
+        const auto endX = end.has_value() ? xForBeats (m_tempoMap->toBeats (*end)) : startX;
+        const auto top = (float) area.getY(), height = (float) area.getHeight();
+        g.setColour (juce::Colours::black.withAlpha (0.45f));
+
+        if (startX > (float) area.getX())
+            g.fillRect (juce::Rectangle<float> ((float) area.getX(), top, juce::jmin (startX, (float) area.getRight()) - (float) area.getX(), height));
+
+        if (endX < (float) area.getRight())
+        {
+            const auto from = juce::jmax (endX, (float) area.getX());
+            g.fillRect (juce::Rectangle<float> (from, top, (float) area.getRight() - from, height));
+        }
+
+        if (m_session.isAnalysisCapturing())
+        {
+            if (const auto playhead = playheadX(); playhead > startX)
+            {
+                g.setColour (palette.accentWarm.withAlpha (0.08f));
+                g.fillRect (juce::Rectangle<float> (startX, top, juce::jmin (playhead, endX) - startX, height));
+            }
+        }
+
+        return;
+    }
+
     // Outside the locators is outside what plays
     const auto endX = xForBeats (m_tempoMap->toBeats (song->getRightLocator()));
 
@@ -568,10 +624,29 @@ void ArrangementView::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
     const auto band = juce::Rectangle<float> (juce::jmax ((float) area.getX(), startX), (float) area.getY() + 2.0f,
                                               0.0f, 14.0f).withRight (juce::jmin ((float) area.getRight(), endX));
 
-    if (band.getWidth() > 0.0f)
+    const auto analysis = m_session.isAnalysisMode();
+
+    if (band.getWidth() > 0.0f && ! analysis)
     {
         g.setColour (palette.accent.withAlpha (0.22f));
         g.fillRoundedRectangle (band, 3.0f);
+    }
+
+    // Analysis mode: the analysed range instead, in red
+    if (analysis)
+    {
+        if (const auto analysisEnd = analysisEndX())
+        {
+            const auto analysisStart = xForBeats (m_tempoMap->toBeats (m_session.getAnalysisStart()));
+            const auto analysisBand = juce::Rectangle<float> (juce::jmax ((float) area.getX(), analysisStart), (float) area.getY() + 2.0f, 0.0f, 14.0f)
+                                          .withRight (juce::jmin ((float) area.getRight(), *analysisEnd));
+
+            if (analysisBand.getWidth() > 0.0f)
+            {
+                g.setColour (palette.accentWarm.withAlpha (0.35f));
+                g.fillRoundedRectangle (analysisBand, 3.0f);
+            }
+        }
     }
 
     juce::Graphics::ScopedSaveState state (g);
@@ -624,11 +699,13 @@ void ArrangementView::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
     }
 
     // The locators. The end marker's label goes left of its line, so a ruler number never hides it.
+    // In analysis mode they step back (dimmed): red is the analysis range's.
     g.setFont (ui::LookAndFeel::makeFont (10.0f, true).withExtraKerningFactor (0.1f));
+    const auto locatorColour = analysis ? palette.textDim : palette.accentWarm;
 
     if (song->getLeftLocator() != Bar {} && startX >= (float) area.getX() && startX <= (float) area.getRight())
     {
-        g.setColour (palette.accentWarm);
+        g.setColour (locatorColour);
         g.fillRect (juce::Rectangle<float> (startX - 1.0f, (float) area.getY(), 2.0f, (float) area.getHeight()));
         g.drawText ("START", juce::Rectangle<float> (startX + 4.0f, (float) area.getBottom() - 15.0f, 40.0f, 12.0f),
                     juce::Justification::centredLeft, false);
@@ -636,11 +713,53 @@ void ArrangementView::paintRuler (juce::Graphics& g, juce::Rectangle<int> area)
 
     if (endX >= (float) area.getX() && endX <= (float) area.getRight())
     {
-        g.setColour (palette.accentWarm);
+        g.setColour (locatorColour);
         g.fillRect (juce::Rectangle<float> (endX - 1.0f, (float) area.getY(), 2.0f, (float) area.getHeight()));
         g.drawText ("END", juce::Rectangle<float> (endX - 34.0f, (float) area.getBottom() - 15.0f, 30.0f, 12.0f),
                     juce::Justification::centredRight, false);
     }
+
+    // The analysis end: a red line with a grip, labelled
+    if (const auto analysisEnd = analysisEndX(); analysis && analysisEnd.has_value()
+                                                 && *analysisEnd >= (float) area.getX() && *analysisEnd <= (float) area.getRight())
+    {
+        const auto x = *analysisEnd;
+        g.setColour (palette.accentWarm);
+        g.fillRect (juce::Rectangle<float> (x - 1.0f, (float) area.getY(), 2.0f, (float) area.getHeight()));
+        g.fillRoundedRectangle (juce::Rectangle<float> (x - 4.0f, (float) area.getY() + 1.0f, 8.0f, 16.0f), 2.0f);
+        g.drawText ("ANALYSIS END", juce::Rectangle<float> (x - 84.0f, (float) area.getBottom() - 15.0f, 80.0f, 12.0f),
+                    juce::Justification::centredRight, false);
+    }
+}
+
+std::optional<Bar> ArrangementView::shownAnalysisEnd() const
+{
+    if (m_analysisDrag.has_value() && m_analysisDrag->active && m_analysisDrag->preview.has_value())
+        return m_analysisDrag->preview;
+
+    return m_session.getAnalysisEnd();
+}
+
+std::optional<float> ArrangementView::analysisEndX() const
+{
+    const auto end = shownAnalysisEnd();
+
+    if (! end.has_value() || m_tempoMap == nullptr)
+        return std::nullopt;
+
+    return xForBeats (m_tempoMap->toBeats (*end));
+}
+
+std::optional<Bar> ArrangementView::analysisEndAt (const juce::MouseEvent& e)
+{
+    const auto beats = beatsForX (e.position.x);
+
+    // Past the song's last bar: its end (the right locator caps it anyway)
+    if (beats >= m_tempoMap->getLengthInBeats())
+        if (auto* song = m_session.getSelectedSong())
+            return m_session.constrainAnalysisEnd (song->getRightLocator());
+
+    return m_session.constrainAnalysisEnd (barAt (beats, ! e.mods.isShiftDown()));
 }
 
 void ArrangementView::paintTempoLane (juce::Graphics& g, juce::Rectangle<int> header, juce::Rectangle<int> lane)
@@ -804,7 +923,7 @@ void ArrangementView::paintTracks (juce::Graphics& g)
         if (row.getBottom() < area.getY() || row.getY() > area.getBottom())
             continue;
 
-        const auto selected = tracks[i]->getId() == m_session.getSelectedTrackId();
+        const auto selected = m_session.isTrackSelected (tracks[i]->getId());
         paintTrackHeader (g, row.withWidth (headerWidth), *tracks[i], (int) i, selected);
         paintTrackLane (g, row.withTrimmedLeft (headerWidth), *tracks[i], selected);
     }
@@ -885,6 +1004,9 @@ void ArrangementView::paintTrackHeader (juce::Graphics& g, juce::Rectangle<int> 
         detail = "DMX, " + juce::String ((int) dmx->getCues().size()) + (dmx->getCues().size() == 1 ? " cue" : " cues");
     else
         detail = "Cue clicks";
+
+    if ((type == TrackType::Audio || type == TrackType::Physical) && track.getInstrumentType() != MBoxInstrumentType::Unknown)
+        detail = AnalysisHelpers::instrumentName (track.getInstrumentType()) + "  |  " + detail;
 
     g.setColour (palette.textDim.brighter (0.3f));
     g.setFont (ui::LookAndFeel::makeFont (11.5f));
@@ -1525,13 +1647,16 @@ void ArrangementView::paintPlayheadAndCursor (juce::Graphics& g)
     juce::Graphics::ScopedSaveState state (g);
     g.reduceClipRegion (timeline);
 
-    // Edit cursor: a thin accent line with a small flag in the ruler.
+    // Edit cursor: a thin accent line with a small flag in the ruler. Red in analysis mode, where
+    // it is the analysis start.
+    const auto cursorColour = m_session.isAnalysisMode() ? palette.accentWarm : palette.accent;
     const auto cursorX = xForBeats (m_tempoMap->toBeats (m_session.getCursor()));
-    g.setColour (palette.accent.withAlpha (0.45f));
-    g.fillRect (juce::Rectangle<float> (cursorX, (float) rulerHeight, 1.0f, (float) (timeline.getHeight() - rulerHeight)));
+    g.setColour (cursorColour.withAlpha (m_session.isAnalysisMode() ? 0.8f : 0.45f));
+    g.fillRect (juce::Rectangle<float> (cursorX, (float) rulerHeight, m_session.isAnalysisMode() ? 2.0f : 1.0f,
+                                        (float) (timeline.getHeight() - rulerHeight)));
     juce::Path flag;
     flag.addTriangle (cursorX - 5.0f, (float) rulerHeight - 9.0f, cursorX + 5.0f, (float) rulerHeight - 9.0f, cursorX, (float) rulerHeight - 2.0f);
-    g.setColour (palette.accent);
+    g.setColour (cursorColour);
     g.fillPath (flag);
 
     // Playhead: white line with a triangular head, like Logic.
@@ -1561,7 +1686,11 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
 
     if (auto* track = wavRegionAt (e.position); track != nullptr && ! e.mods.isPopupMenu())
     {
-        m_session.selectTrack (track->getId());
+        // Shift / Cmd add the track to the selection (the drag still works, Shift snapping to beats)
+        if (! (e.mods.isShiftDown() || e.mods.isCommandDown()))
+            m_session.selectTrack (track->getId());
+        else if (! m_session.isTrackSelected (track->getId()))
+            m_session.clickTrack (track->getId(), e.mods);
 
         if (m_session.canEdit())
         {
@@ -1570,6 +1699,24 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
         }
 
+        return;
+    }
+
+    // Analysis mode: the ruler sets the range. Its end flag is dragged; elsewhere a click moves
+    // the start (the cursor) and a drag from there sets the end.
+    if (hit.zone == Zone::Ruler && m_session.isAnalysisMode())
+    {
+        if (m_session.isAnalysisBusy())
+            return;
+
+        if (const auto endX = analysisEndX(); endX.has_value() && std::abs (e.position.x - *endX) <= 6.0f)
+        {
+            m_analysisDrag = AnalysisDrag { true, m_session.getAnalysisEnd() };
+            return;
+        }
+
+        m_session.setCursor (barAt (hit.beats, false));
+        m_analysisDrag = AnalysisDrag {};
         return;
     }
 
@@ -1600,15 +1747,26 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
             else if (button == HeaderButton::monitor && physical != nullptr)
                 m_session.setTrackMonitor (trackId, ! physical->isMonitored());
             else
-                m_session.selectTrack (trackId);
+                m_session.clickTrack (trackId, e.mods);
 
             break;
         }
 
         case Zone::TrackLane:
-            m_session.selectTrack (song->getTracks()[(size_t) hit.trackIndex]->getId());
+        {
+            // Shift / Cmd-click change the selection without moving the cursor
+            const auto trackId = song->getTracks()[(size_t) hit.trackIndex]->getId();
+
+            if (e.mods.isShiftDown() || e.mods.isCommandDown())
+            {
+                m_session.clickTrack (trackId, e.mods);
+                break;
+            }
+
+            m_session.selectTrack (trackId);
             m_session.setCursor (barAt (hit.beats, false));
             break;
+        }
 
         case Zone::None:
             break;
@@ -1617,6 +1775,21 @@ void ArrangementView::mouseDown (const juce::MouseEvent& e)
 
 void ArrangementView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (m_analysisDrag.has_value() && m_tempoMap != nullptr)
+    {
+        if (! m_analysisDrag->active && e.getDistanceFromDragStart() < 3)
+            return;
+
+        m_analysisDrag->active = true;
+
+        if (const auto end = analysisEndAt (e))
+            m_analysisDrag->preview = end;
+
+        setMouseCursor (juce::MouseCursor::LeftRightResizeCursor);
+        repaint();
+        return;
+    }
+
     if (! m_wavDrag.has_value() || m_tempoMap == nullptr)
         return;
 
@@ -1649,6 +1822,19 @@ void ArrangementView::mouseDrag (const juce::MouseEvent& e)
 
 void ArrangementView::mouseUp (const juce::MouseEvent&)
 {
+    if (m_analysisDrag.has_value())
+    {
+        const auto drag = *m_analysisDrag;
+        m_analysisDrag.reset();
+        setMouseCursor (juce::MouseCursor::NormalCursor);
+
+        if (drag.active && drag.preview.has_value() && drag.preview != m_session.getAnalysisEnd())
+            m_session.setAnalysisEnd (drag.preview);
+
+        repaint();
+        return;
+    }
+
     if (! m_wavDrag.has_value())
         return;
 
@@ -1667,6 +1853,15 @@ void ArrangementView::mouseUp (const juce::MouseEvent&)
 
 void ArrangementView::mouseMove (const juce::MouseEvent& e)
 {
+    // The analysis end's flag can be grabbed
+    if (m_session.isAnalysisMode() && ! m_session.isAnalysisBusy() && e.position.y < (float) rulerHeight)
+    {
+        const auto endX = analysisEndX();
+        const auto overFlag = endX.has_value() && std::abs (e.position.x - *endX) <= 6.0f;
+        setMouseCursor (overFlag ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+        return;
+    }
+
     // No grab cursor while playback locks editing: the region can't be moved then.
     const auto overRegion = wavRegionAt (e.position) != nullptr && ! m_session.isEditLocked();
     setMouseCursor (overRegion ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
@@ -1848,12 +2043,144 @@ void ArrangementView::addTrack()
             m_session.selectTrack (newId);
     };
 
-    menu.addItem ("Physical input", [add] { add ([] { return std::make_unique<MBoxPhysicalTrack> (0, "Input"); }, "Physical track added"); });
+    menu.addItem ("Physical input", [this] { askForPhysicalTrack(); });
     menu.addItem ("Audio", [add] { add ([] { return std::make_unique<MBoxAudioTrack> (0, "Audio"); }, "Audio track added"); });
     menu.addItem ("Cue clicks", [add] { add ([] { return std::make_unique<MBoxInfoTrack> (0, "Cues"); }, "Cue click track added"); });
     menu.addItem ("MIDI", [add] { add ([] { return std::make_unique<MBoxMidiTrack> (0, "MIDI"); }, "MIDI track added"); });
     menu.addItem ("DMX lights", [add] { add ([] { return std::make_unique<MBoxDMXTrack> (0, "Lights"); }, "DMX track added"); });
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&m_addTrack));
+}
+
+void ArrangementView::askForPhysicalTrack()
+{
+    const auto* song = m_session.getSelectedSong();
+
+    if (song == nullptr)
+        return;
+
+    // Name: "Input <id>", the id the song will give the track
+    int nextId = 1;
+    std::set<int> usedInputs;
+
+    for (const auto& track : song->getTracks())
+    {
+        nextId = juce::jmax (nextId, track->getId() + 1);
+
+        if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (track.get()))
+            usedInputs.insert (physical->getPhysicalInput());
+    }
+
+    // Instrument: Generic, then the instruments the analysis has a profile for (as in the Track editor)
+    std::set<MBoxInstrumentType> withProfile;
+
+    for (const auto& profile : m_session.getCore().getAnalysisProfiles())
+        withProfile.insert (profile.m_instrumentType);
+
+    // Input: the audio interface's inputs (1..8 when no device is open), named as in the Track editor
+    const auto device = m_session.getCore().getCurrentDevice();
+    const auto numInputs = device.m_numInputs > 0 ? device.m_numInputs : 8;
+    juce::StringArray inputs;
+
+    for (int channel = 0; channel < numInputs; ++channel)
+        inputs.add (juce::String (channel + 1) + "   " + (channel < device.m_numInputs ? juce::String (device.m_inputNames[(size_t) channel])
+                                                                                      : "Input " + juce::String (channel + 1)));
+
+    // The lowest input no physical track of the song uses yet; the last one when all are taken
+    auto defaultInput = numInputs - 1;
+
+    for (int channel = 0; channel < numInputs; ++channel)
+    {
+        if (usedInputs.count (channel) == 0)
+        {
+            defaultInput = channel;
+            break;
+        }
+    }
+
+    auto* window = new juce::AlertWindow ("Add a physical track", {}, juce::MessageBoxIconType::NoIcon);
+    window->addTextEditor ("name", "Input " + juce::String (nextId), "Name:");
+    window->addComboBox ("instrument", {}, "Instrument:");
+    window->addComboBox ("input", inputs, "Physical input:");
+    window->addButton ("Add", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    window->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+
+    auto* name = window->getTextEditor ("name");
+    auto* instrument = window->getComboBoxComponent ("instrument");
+    auto* input = window->getComboBoxComponent ("input");
+
+    // Combo ids are the instrument type + 1
+    instrument->addItem (AnalysisHelpers::instrumentName (MBoxInstrumentType::Unknown), (int) MBoxInstrumentType::Unknown + 1);
+
+    for (const auto& group : AnalysisHelpers::instrumentGroups())
+    {
+        bool headed = false;
+
+        for (auto type : group.m_types)
+        {
+            if (withProfile.count (type) == 0)
+                continue;
+
+            if (! headed)
+            {
+                instrument->addSectionHeading (group.m_name);
+                headed = true;
+            }
+
+            instrument->addItem (AnalysisHelpers::instrumentName (type), (int) type + 1);
+        }
+    }
+
+    instrument->setSelectedId ((int) MBoxInstrumentType::Unknown + 1, juce::dontSendNotification);
+    input->setSelectedItemIndex (defaultInput, juce::dontSendNotification);
+
+    // The instrument follows the name (Generic when it suggests none) until it is picked by hand
+    auto pickedByHand = std::make_shared<bool> (false);
+    instrument->onChange = [pickedByHand] { *pickedByHand = true; };
+    name->onTextChange = [name, instrument, pickedByHand, withProfile]
+    {
+        if (*pickedByHand)
+            return;
+
+        auto suggestion = suggestInstrumentType (name->getText().trim().toStdString());
+
+        if (withProfile.count (suggestion) == 0)
+            suggestion = MBoxInstrumentType::Unknown;
+
+        instrument->setSelectedId ((int) suggestion + 1, juce::dontSendNotification);
+    };
+    name->selectAll();
+
+    window->enterModalState (true, juce::ModalCallbackFunction::create (
+        [safe = juce::Component::SafePointer<ArrangementView> (this), window] (int result)
+        {
+            if (result != 1 || safe == nullptr)
+                return;
+
+            auto trackName = window->getTextEditorContents ("name").trim();
+            const auto type = (MBoxInstrumentType) juce::jmax (0, window->getComboBoxComponent ("instrument")->getSelectedId() - 1);
+            const auto channel = juce::jmax (0, window->getComboBoxComponent ("input")->getSelectedItemIndex());
+
+            if (trackName.isEmpty())
+                trackName = "Input";
+
+            auto& session = safe->m_session;
+            int newId = 0;
+            const auto added = session.editSong ([&] (MBoxSong& s)
+                                                 {
+                                                     auto track = std::make_unique<MBoxPhysicalTrack> (0, trackName);
+                                                     track->setPhysicalInput (channel);
+                                                     return s.addTrack (std::move (track), &newId);
+                                                 },
+                                                 trackName + " added on input " + juce::String (channel + 1));
+
+            if (! added.wasOk())
+                return;
+
+            if (type != MBoxInstrumentType::Unknown)
+                session.setTrackInstrument (newId, type);
+
+            session.selectTrack (newId);
+        }), true);
 }
 
 void ArrangementView::removeSelectedTrack()

@@ -1,6 +1,7 @@
 #include "OneBoxBandApplication.h"
 
 #include "MainComponent.h"
+#include "AnalysisResultsWindow.h"
 #include "Session.h"
 #include "StartupSplash.h"
 
@@ -38,6 +39,18 @@ void OneBoxBandApplication::initialise (const juce::String& commandLine)
     if (const auto index = arguments.indexOf ("--track"); index >= 0 && index + 1 < arguments.size())
         m_snapshotTrack = arguments[index + 1].getIntValue();
 
+    m_noAudio = arguments.contains ("--no-audio");
+
+    if (arguments.contains ("--analysis-mode"))      m_snapshotAnalysis = "mode";
+    if (arguments.contains ("--analysis-profiles"))  m_snapshotAnalysis = "profiles";
+    if (arguments.contains ("--analysis-tab"))       m_snapshotAnalysis = "tab";
+
+    if (const auto index = arguments.indexOf ("--analysis-run"); index >= 0)
+    {
+        m_snapshotAnalysis = "run";
+        m_snapshotResultsTab = juce::jmax (0, juce::StringArray { "overview", "timeline", "spectrum", "masking" }.indexOf (arguments[index + 1]));
+    }
+
     // Everything without a look and feel of its own (alert windows, popups) uses the OneBox theme
     juce::LookAndFeel::setDefaultLookAndFeel (&onebox::ui::LookAndFeel::getShared());
 
@@ -52,7 +65,9 @@ void OneBoxBandApplication::initialise (const juce::String& commandLine)
 //==============================================================================
 void OneBoxBandApplication::createCore()
 {
-    m_core = std::make_unique<MBoxCoreAudio>();
+    MBoxCoreOptions options;
+    options.m_openAudioDevice = ! m_noAudio;
+    m_core = std::make_unique<MBoxCoreAudio> (options);
 
     const auto result = m_core->getInitialisationResult();
 
@@ -100,7 +115,13 @@ void OneBoxBandApplication::openMainWindowWhenLoaded()
 void OneBoxBandApplication::openMainWindow()
 {
     m_mainWindow = std::make_unique<onebox::ui::Window> (getApplicationName());
-    m_mainWindow->setContent (std::make_unique<MainComponent> (*m_session), 1440, 900);
+    // 1656 = 1440 widened by 15%, kept within the screen
+    auto width = 1656;
+
+    if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+        width = juce::jmin (width, (int) display->userBounds.getWidth());
+
+    m_mainWindow->setContent (std::make_unique<MainComponent> (*m_session), width, 900);
     m_mainWindow->setVisible (true);
 
     m_splash.reset();
@@ -132,20 +153,73 @@ void OneBoxBandApplication::takeSnapshotWhenReady (int attemptsLeft)
     if (m_snapshotBanks && main != nullptr)
         main->showBanks();
 
+    // Analysis: the mode with a range set, a run then its results, the profiles, the tab
+    if (m_snapshotAnalysis.isNotEmpty() && main != nullptr && m_session->getSelectedSong() != nullptr)
+    {
+        if (m_snapshotAnalysis == "mode" || m_snapshotAnalysis == "run")
+        {
+            m_session->setCursor ({ 2, 1, 1, 0 });
+            m_session->setAnalysisMode (true);
+            m_session->setAnalysisEnd (Bar { 6, 1, 1, 0 });
+        }
+
+        if (m_snapshotAnalysis == "run")
+        {
+            m_session->play();
+            snapshotAnalysisWhenDone (400);
+            return;
+        }
+
+        if (m_snapshotAnalysis == "profiles")
+            main->showAnalysisProfile (0);
+
+        if (m_snapshotAnalysis == "tab")
+            m_session->showInList (Session::ListTab::Analysis, {});
+    }
+
     juce::Timer::callAfterDelay (500, [this, main]
     {
-        juce::Component* content = m_snapshotBanks && main != nullptr ? main->getBanksContent() : m_mainWindow->getContent();
-        const auto image = content->createComponentSnapshot (content->getLocalBounds(), true, 1.0f);
-
-        m_snapshotFile.deleteFile();
-        juce::FileOutputStream stream (m_snapshotFile);
-        juce::PNGImageFormat png;
-
-        if (! stream.openedOk() || ! png.writeImageToStream (image, stream))
-            setApplicationReturnValue (1);
-
-        quit();
+        juce::Component* content = m_snapshotBanks && main != nullptr ? main->getBanksContent()
+                                 : m_snapshotAnalysis == "profiles" && main != nullptr ? main->getAnalysisProfilesContent()
+                                                                                       : m_mainWindow->getContent();
+        writeSnapshot (*content);
     });
+}
+
+// Every 100 ms until the analysis' results window is open, then renders it
+void OneBoxBandApplication::snapshotAnalysisWhenDone (int attemptsLeft)
+{
+    auto* main = dynamic_cast<MainComponent*> (m_mainWindow->getContent());
+    auto* results = main != nullptr ? dynamic_cast<AnalysisResultsPanel*> (main->getAnalysisResultsContent()) : nullptr;
+
+    if (results == nullptr && attemptsLeft > 0)
+    {
+        juce::Timer::callAfterDelay (100, [this, attemptsLeft] { snapshotAnalysisWhenDone (attemptsLeft - 1); });
+        return;
+    }
+
+    if (results == nullptr)
+    {
+        writeSnapshot (*m_mainWindow->getContent());
+        return;
+    }
+
+    results->showTab (m_snapshotResultsTab);
+    juce::Timer::callAfterDelay (500, [this, results] { writeSnapshot (*results); });
+}
+
+void OneBoxBandApplication::writeSnapshot (juce::Component& content)
+{
+    const auto image = content.createComponentSnapshot (content.getLocalBounds(), true, 1.0f);
+
+    m_snapshotFile.deleteFile();
+    juce::FileOutputStream stream (m_snapshotFile);
+    juce::PNGImageFormat png;
+
+    if (! stream.openedOk() || ! png.writeImageToStream (image, stream))
+        setApplicationReturnValue (1);
+
+    quit();
 }
 
 //==============================================================================

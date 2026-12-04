@@ -131,6 +131,7 @@ class MBoxTrack                      // abstract; getType(), clone()
 {
     int          m_id { 1 };         // unique in its song; how mixes and the protocol refer to it
     juce::String m_name;
+    MBoxInstrumentType m_instrumentType { MBoxInstrumentType::Unknown };   // for the analysis
 };
 
 class MBoxAudioTrack : public MBoxTrack        // a 44100 Hz, 16-bit stereo WAV
@@ -177,6 +178,10 @@ struct MBoxDmxCue                              // one channel of one universe
 - A physical track's input goes through the bank slot active at the playhead: the last entry
   at or before it, or the first entry before any. Then to its DI output (if any), then to the
   mixes.
+- The instrument (`m_instrumentType`, saved as `instrument`, e.g. `"kick"`, only when not
+  `unknown`): what an audio or physical track plays. The analysis measures the track's capture
+  points with that instrument's profiles (`Docs/AnalysisUIPlan.md`); audio is unaffected. A
+  missing or unknown name reads as `unknown` ("generic"). Set with `setTrackInstrument()`.
 - Input monitoring (`m_monitored`, saved as `monitor`, the "I" button of the arrangement): the
   input is also heard while the transport is stopped or paused, through the slot at the
   transport position. It's a track setting, not per bus; `setTrackMonitor()` applies it live.
@@ -241,6 +246,7 @@ struct MBoxEffect                    // one plugin, as stored
     juce::String      m_version;
     juce::MemoryBlock m_state;       // getStateInformation(), base64 in the files
     bool              m_bypassed { false };
+    juce::String      m_instanceId;  // a stable UUID for the API (see "Analysis data")
 };
 
 struct MBoxBankSlot { juce::String m_name; std::vector<MBoxEffect> m_effectChain; };   // mono in, mono out
@@ -295,6 +301,29 @@ A device that isn't connected at startup falls back to the system default.
   or in plugin editors.
 - Removed playlists and songs are moved to `<root>/.trash`, since their folders hold WAVs.
   Renaming a playlist or song renames its folder at once.
+
+## Analysis data (`Persistence/MBoxAnalysisDatabase`)
+
+Audio analysis (`Docs/AnalysisEnginePlan.md`) keeps its data in `<root>/analysis.db`, a SQLite
+file the library creates and migrates itself (`PRAGMA user_version`, one transaction per
+migration, a `.v<N>.bak` copy before migrating). The JSON files stay the reference for songs:
+the database names songs by playlist name + song name, and `MBoxCoreAudio` updates those names
+when a playlist or song is renamed, copies the configurations with a playlist copy, and deletes a
+removed song's configurations and sessions.
+
+- Profiles (`analysis_profile`, `_algorithm`, `_frequency_band`): versioned; 20 built-in ones
+  (ids 1 to 20, keys `builtin.<name>`) are inserted once by migration 2; user ones start at 1000.
+- Configurations (`analysis_configuration`, `_tap_configuration`, `_aggregation_configuration`,
+  `_cross_track_configuration`): one per song for now, saved on first use; the range is stored
+  as `"bar.beat.division.tick"` positions, like the locators.
+- Sessions (`analysis_session`, `_session_tap`, `_session_tap_segment`) and results
+  (`analysis_result`, `_result_frame`, `_measurement`, `_frequency_band_measurement`,
+  `analysis_spectrum`): each analysis run is a new session with snapshots of its configuration,
+  profiles, tempo map and processing chain; no audio is stored.
+
+Every `MBoxEffect` also has an `m_instanceId` (a UUID, saved as `"instanceId"`; files without it
+get new ones on load), so the API can address an effect whatever its position in its chain. It
+isn't part of the effect's equality.
 
 ## Editing through `MBoxCoreAudio`
 

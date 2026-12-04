@@ -22,6 +22,11 @@ namespace
     }
 
     std::string str (const juce::String& text)  { return text.toStdString(); }
+
+    juce::String positionText (const Bar& bar)
+    {
+        return juce::String (bar.m_bar) + " " + juce::String (bar.m_beat) + " " + juce::String (bar.m_division) + " " + juce::String (bar.m_tick);
+    }
 }
 
 //==============================================================================
@@ -108,6 +113,8 @@ void Session::handleEvent (const MBoxEvent& event)
             m_playlist = playlist;
             m_song = song;
             m_trackId = 0;
+            m_extraTrackIds.clear();
+            m_rangeAnchorTrackId = 0;
             m_cursor = songStartCursor();
             changed();
         }
@@ -134,6 +141,84 @@ void Session::handleEvent (const MBoxEvent& event)
     {
         setStatus (data["message"].toString(), true);
     }
+    else if (name == MBoxComAPI::Event::analysisState || name == MBoxComAPI::Event::analysisProgress
+             || name == MBoxComAPI::Event::analysisCompleted)
+    {
+        handleAnalysisEvent (juce::String (name), data);
+    }
+}
+
+void Session::handleAnalysisEvent (const juce::String& name, const juce::var& data)
+{
+    m_analysisProgress = m_core.getAnalysisProgress();
+
+    if (name == MBoxComAPI::Event::analysisCompleted)
+    {
+        const auto sessionId = (std::int64_t) (juce::int64) data["sessionId"];
+        m_listeners.call ([sessionId] (Listener& l) { l.sessionAnalysisCompleted (sessionId); });
+        return;
+    }
+
+    if (name == MBoxComAPI::Event::analysisState)
+    {
+        auto state = MBoxAnalysisState::Idle;
+        fromString (data["state"].toString().toStdString(), state);
+        m_analysisState = state;
+        const auto error = data["error"].toString();
+
+        switch (state)
+        {
+            case MBoxAnalysisState::Completed:
+            {
+                const auto info = m_core.getAnalysisSession ((std::int64_t) (juce::int64) data["sessionId"]);
+                setStatus (info.has_value() && info->m_quality == MBoxAnalysisQuality::Incomplete
+                               ? "Analysis stopped early: what was captured is saved" : "Analysis saved");
+            }
+                endAnalysisMode();
+                return;
+
+            case MBoxAnalysisState::Cancelled:
+                setStatus ("Analysis cancelled" + (error.isNotEmpty() ? ": " + error : juce::String()), true);
+                endAnalysisMode();
+                return;
+
+            case MBoxAnalysisState::Failed:
+                setStatus ("Analysis failed" + (error.isNotEmpty() ? ": " + error : juce::String()), true);
+                endAnalysisMode();
+                return;
+
+            case MBoxAnalysisState::Draining:
+            case MBoxAnalysisState::Finalizing:
+            case MBoxAnalysisState::Persisting:
+                setStatus ("Saving the analysis results...");
+                break;
+
+            case MBoxAnalysisState::Idle:
+            case MBoxAnalysisState::Preparing:
+            case MBoxAnalysisState::Ready:
+            case MBoxAnalysisState::Capturing:
+                break;
+        }
+
+        changed();   // the transport bar and the editors follow the state
+    }
+
+    m_listeners.call ([] (Listener& l) { l.sessionAnalysisChanged(); });
+}
+
+void Session::endAnalysisMode()
+{
+    if (m_analysisMode)
+    {
+        m_analysisMode = false;
+        m_analysisEnd.reset();
+
+        if (isSelectionLoaded())
+            m_core.setAnalysisEnabled (false);
+    }
+
+    changed();
+    m_listeners.call ([] (Listener& l) { l.sessionAnalysisChanged(); });
 }
 
 //==============================================================================
@@ -168,6 +253,8 @@ void Session::selectPlaylist (const juce::String& playlist)
     m_playlist = playlist;
     m_song = {};
     m_trackId = 0;
+    m_extraTrackIds.clear();
+    m_rangeAnchorTrackId = 0;
     m_cursor = {};
     changed();
 }
@@ -177,9 +264,15 @@ void Session::selectSong (const juce::String& playlist, const juce::String& song
     if (playlist == m_playlist && song == m_song)
         return;
 
+    // The mode belongs to the song (disarm it while it is still the library's selection)
+    if (m_analysisMode)
+        setAnalysisMode (false);
+
     m_playlist = playlist;
     m_song = song;
     m_trackId = 0;
+    m_extraTrackIds.clear();
+    m_rangeAnchorTrackId = 0;
     m_cursor = songStartCursor();
 
     // Set first: selecting within the loaded playlist reports songChanged at once
@@ -203,11 +296,125 @@ void Session::selectSong (const juce::String& playlist, const juce::String& song
 
 void Session::selectTrack (int trackId)
 {
-    if (trackId == m_trackId)
+    m_rangeAnchorTrackId = trackId;   // a later Shift-click selects the range from here
+
+    if (trackId == m_trackId && m_extraTrackIds.empty())
         return;
 
     m_trackId = trackId;
+    m_extraTrackIds.clear();
     changed();
+}
+
+void Session::toggleTrackSelection (int trackId)
+{
+    if (trackId == 0)
+        return;
+
+    if (! isTrackSelected (trackId))
+    {
+        if (m_trackId != 0)
+            m_extraTrackIds.insert (m_trackId);
+
+        m_extraTrackIds.erase (trackId);
+        m_trackId = trackId;
+        m_rangeAnchorTrackId = trackId;
+        changed();
+        return;
+    }
+
+    // Taking a track out: never the last one
+    const auto selected = getSelectedTrackIds();
+
+    if (selected.size() <= 1)
+        return;
+
+    m_extraTrackIds.erase (trackId);
+
+    if (trackId == m_trackId)
+    {
+        m_trackId = selected.front() != trackId ? selected.front() : selected[1];
+        m_extraTrackIds.erase (m_trackId);
+    }
+
+    changed();
+}
+
+void Session::extendTrackSelection (int trackId)
+{
+    const auto* song = m_core.getSongInstance (str (m_playlist), str (m_song));
+
+    if (song == nullptr || song->getTrack (trackId) == nullptr)
+        return;
+
+    // The range starts at the last clicked track; without one (or once removed), at the primary
+    if (m_rangeAnchorTrackId == 0 || song->getTrack (m_rangeAnchorTrackId) == nullptr)
+        m_rangeAnchorTrackId = m_trackId;
+
+    if (m_rangeAnchorTrackId == 0 || song->getTrack (m_rangeAnchorTrackId) == nullptr)
+    {
+        selectTrack (trackId);
+        return;
+    }
+
+    // Every track from the anchor to the clicked one, whichever comes first
+    bool inRange = false;
+
+    for (const auto& track : song->getTracks())
+    {
+        const auto id = track->getId();
+        const auto isEnd = id == m_rangeAnchorTrackId || id == trackId;
+
+        if (isEnd || inRange)
+            m_extraTrackIds.insert (id);
+
+        if (isEnd && m_rangeAnchorTrackId != trackId)
+            inRange = ! inRange;
+    }
+
+    if (m_trackId != 0)
+        m_extraTrackIds.insert (m_trackId);
+
+    m_trackId = trackId;
+    m_extraTrackIds.erase (trackId);
+    changed();
+}
+
+void Session::clickTrack (int trackId, const juce::ModifierKeys& mods)
+{
+    if (mods.isShiftDown())
+        extendTrackSelection (trackId);
+    else if (mods.isCommandDown())
+        toggleTrackSelection (trackId);
+    else
+        selectTrack (trackId);
+}
+
+std::vector<int> Session::getSelectedTrackIds() const
+{
+    std::vector<int> ids;
+
+    if (const auto* song = m_core.getSongInstance (str (m_playlist), str (m_song)))
+        for (const auto& track : song->getTracks())
+            if (track->getId() == m_trackId || m_extraTrackIds.count (track->getId()) > 0)
+                ids.push_back (track->getId());
+
+    return ids;
+}
+
+bool Session::isTrackSelected (int trackId) const
+{
+    if (trackId == 0)
+        return false;
+
+    if (trackId == m_trackId)
+        return true;
+
+    if (m_extraTrackIds.count (trackId) == 0)
+        return false;
+
+    const auto* song = m_core.getSongInstance (str (m_playlist), str (m_song));
+    return song != nullptr && song->getTrack (trackId) != nullptr;
 }
 
 void Session::selectFirstSong()
@@ -220,6 +427,8 @@ void Session::selectFirstSong()
         m_playlist = juce::String (info.m_playlist);
         m_song = juce::String (info.m_song);
         m_trackId = 0;
+        m_extraTrackIds.clear();
+        m_rangeAnchorTrackId = 0;
         m_cursor = songStartCursor();
         changed();
         return;
@@ -263,8 +472,25 @@ void Session::validateSelection()
 
     if (auto* song = getSelectedSong())
     {
+        // A removed primary track hands over to another selected one, else to the first track
         if (song->getTrack (m_trackId) == nullptr)
-            m_trackId = song->getTracks().empty() ? 0 : song->getTracks().front()->getId();
+        {
+            m_trackId = 0;
+
+            for (const auto& track : song->getTracks())
+            {
+                if (m_extraTrackIds.count (track->getId()) > 0)
+                {
+                    m_trackId = track->getId();
+                    break;
+                }
+            }
+
+            if (m_trackId == 0 && ! song->getTracks().empty())
+                m_trackId = song->getTracks().front()->getId();
+        }
+
+        std::erase_if (m_extraTrackIds, [song, this] (int id) { return id == m_trackId || song->getTrack (id) == nullptr; });
 
         if (m_cursor.m_bar > song->getTotalBar())
             m_cursor = songStartCursor();
@@ -272,6 +498,8 @@ void Session::validateSelection()
     else
     {
         m_trackId = 0;
+        m_extraTrackIds.clear();
+        m_rangeAnchorTrackId = 0;
     }
 }
 
@@ -303,7 +531,23 @@ MBoxTrackMix* Session::getTrackMix (int trackId)
 //==============================================================================
 void Session::setCursor (const Bar& position)
 {
+    // The cursor is the analysis start: it stays put while an analysis runs
+    if (m_analysisMode && isAnalysisBusy())
+        return;
+
     m_cursor = position;
+
+    // In analysis mode, an end no longer at least a bar after the start is cleared
+    if (m_analysisMode && m_analysisEnd.has_value())
+    {
+        const auto end = *m_analysisEnd;
+
+        if (const auto valid = constrainAnalysisEnd (end); ! valid.has_value() || *valid != end)
+            setAnalysisEnd (std::nullopt);
+        else
+            setAnalysisEnd (end);   // the range follows the new start
+    }
+
     changed();
 }
 
@@ -362,13 +606,14 @@ bool Session::canEdit()
     if (! isEditLocked())
         return true;
 
-    setStatus ("Stop playback to edit (the mix, the metronome and the song end change live).", true);
+    setStatus (m_analysisMode ? "Leave analysis mode to edit (the mix changes live)."
+                              : "Stop playback to edit (the mix, the metronome and the song end change live).", true);
     return false;
 }
 
 bool Session::isEditLocked() const
 {
-    return m_previewLocked || m_transport.m_state != "stopped";
+    return m_previewLocked || m_analysisMode || m_transport.m_state != "stopped";
 }
 
 juce::Result Session::editSong (const std::function<juce::Result (MBoxSong&)>& edit, const juce::String& successMessage)
@@ -878,6 +1123,29 @@ juce::Result Session::play()
     if (! isSelectionLoaded())
         return fail ("Wait for " + m_song + " to finish loading");
 
+    // In analysis mode, play only starts the analysis (pause and resume are refused)
+    if (m_analysisMode)
+    {
+        if (! canStartAnalysis())
+            return fail (isAnalysisBusy() ? "The analysis is running: Stop (S) ends it and keeps what was captured"
+                                          : "Set the analysis end first: drag in the ruler from the red start");
+
+        auto result = toResult (m_core.setAnalysisRange (str (m_playlist), str (m_song), m_cursor.toString(), m_analysisEnd->toString()));
+
+        if (result.wasOk())
+            result = toResult (m_core.setAnalysisEnabled (true));
+
+        if (result.wasOk())
+            result = toResult (m_core.startAnalysis());
+
+        m_transport = m_core.getTransportInfo();
+        m_analysisProgress = m_core.getAnalysisProgress();
+        report (result, "Analysing bars " + juce::String (m_cursor.m_bar) + " to " + juce::String (m_analysisEnd->m_bar) + "...");
+        changed();
+        m_listeners.call ([] (Listener& l) { l.sessionAnalysisChanged(); });
+        return result;
+    }
+
     // Stopped: from the edit cursor. Paused: resume.
     const auto result = toResult (m_transport.m_state == "stopped" ? m_core.playFrom (m_cursor.toString()) : m_core.play());
     m_transport = m_core.getTransportInfo();
@@ -888,6 +1156,9 @@ juce::Result Session::play()
 
 juce::Result Session::playFromCursor()
 {
+    if (m_analysisMode)
+        return isAnalysisBusy() ? juce::Result::ok() : play();
+
     if (getSelectedSong() == nullptr)
         return fail ("No song selected");
 
@@ -903,6 +1174,12 @@ juce::Result Session::playFromCursor()
 
 void Session::pause()
 {
+    if (m_analysisMode)
+    {
+        setStatus ("Pause isn't available during an analysis: Stop (S) ends it and keeps what was captured", true);
+        return;
+    }
+
     m_core.pause();
     m_transport = m_core.getTransportInfo();
     changed();
@@ -915,9 +1192,172 @@ void Session::stop()
     changed();
 }
 
+//==============================================================================
+// Analysis
+//==============================================================================
+juce::String Session::getAnalysisModeBlocker() const
+{
+    if (m_song.isEmpty())
+        return "Select a song first";
+
+    if (m_transport.m_loading || ! isSelectionLoaded())
+        return "Wait for " + m_song + " to finish loading";
+
+    if (m_transport.m_state != "stopped")
+        return "Stop playback first";
+
+    if (m_core.isTunerOn())
+        return "Close the tuner first: it silences its input";
+
+    if (isAnalysisBusy())
+        return "The previous analysis is still being saved";
+
+    return {};
+}
+
+juce::Result Session::setAnalysisMode (bool on)
+{
+    if (on == m_analysisMode)
+        return juce::Result::ok();
+
+    if (on)
+    {
+        if (const auto blocker = getAnalysisModeBlocker(); blocker.isNotEmpty())
+            return fail (blocker);
+
+        if (const auto result = toResult (m_core.resetAnalysisConfiguration (str (m_playlist), str (m_song))); result.failed())
+            return fail ("Analysis unavailable: " + result.getErrorMessage());
+
+        m_analysisMode = true;
+        m_analysisEnd.reset();
+        setStatus ("Analysis: the red cursor is the start; drag in the ruler to set the end, then play");
+    }
+    else
+    {
+        // Leaving during the capture stops it: what was captured is kept
+        if (isAnalysisCapturing())
+            m_core.stop();
+
+        m_analysisMode = false;
+        m_analysisEnd.reset();
+
+        if (isSelectionLoaded())
+            m_core.setAnalysisEnabled (false);
+
+        m_transport = m_core.getTransportInfo();
+        setStatus (isAnalysisBusy() ? "Analysis stopped: saving what was captured..." : "Left analysis mode");
+    }
+
+    m_listeners.call ([] (Listener& l) { l.sessionAnalysisChanged(); });
+    return juce::Result::ok();
+}
+
+std::optional<Bar> Session::constrainAnalysisEnd (const Bar& wanted)
+{
+    auto* song = getSelectedSong();
+
+    if (song == nullptr)
+        return std::nullopt;
+
+    const auto timeline = song->getTimeline();
+    const auto startTicks = timeline.barToTicks (m_cursor);
+    const auto barLength = timeline.barToTicks (Bar { m_cursor.m_bar + 1, 1, 1, 0 }) - timeline.barToTicks (Bar { m_cursor.m_bar, 1, 1, 0 });
+    const auto minTicks = startTicks + barLength;
+    const auto maxTicks = timeline.barToTicks (song->getRightLocator());
+
+    if (startTicks < timeline.barToTicks (song->getLeftLocator()) || minTicks > maxTicks || ! timeline.isValidPosition (wanted))
+        return std::nullopt;
+
+    const auto ticks = timeline.barToTicks (wanted);
+
+    if (ticks < minTicks)
+        return timeline.ticksToBar (minTicks);
+
+    if (ticks > maxTicks)
+        return song->getRightLocator();
+
+    return wanted;
+}
+
+juce::Result Session::setAnalysisEnd (std::optional<Bar> end)
+{
+    if (! m_analysisMode)
+        return fail ("Not in analysis mode");
+
+    if (isAnalysisBusy())
+        return fail ("The analysis is running");
+
+    if (! end.has_value())
+    {
+        m_analysisEnd.reset();
+        m_core.setAnalysisEnabled (false);
+    }
+    else
+    {
+        const auto valid = constrainAnalysisEnd (*end);
+
+        if (! valid.has_value() || *valid != *end)
+            return fail ("The analysis needs at least a bar between its start and end, inside the song's locators");
+
+        if (const auto result = toResult (m_core.setAnalysisRange (str (m_playlist), str (m_song), m_cursor.toString(), end->toString()));
+            result.failed())
+            return fail (result.getErrorMessage());
+
+        m_core.setAnalysisEnabled (true);
+        m_analysisEnd = end;
+        setStatus ("Analysis from " + positionText (m_cursor) + " to " + positionText (*end) + ": play to start");
+    }
+
+    m_listeners.call ([] (Listener& l) { l.sessionAnalysisChanged(); });
+    changed();
+    return juce::Result::ok();
+}
+
+bool Session::canStartAnalysis() const
+{
+    return m_analysisMode && m_analysisEnd.has_value() && m_transport.m_state == "stopped" && ! isAnalysisBusy();
+}
+
+bool Session::isAnalysisCapturing() const noexcept
+{
+    return m_analysisState == MBoxAnalysisState::Preparing || m_analysisState == MBoxAnalysisState::Ready
+        || m_analysisState == MBoxAnalysisState::Capturing;
+}
+
+bool Session::isAnalysisBusy() const noexcept
+{
+    return isAnalysisCapturing() || m_analysisState == MBoxAnalysisState::Draining
+        || m_analysisState == MBoxAnalysisState::Finalizing || m_analysisState == MBoxAnalysisState::Persisting;
+}
+
+juce::Result Session::setTrackInstrument (int trackId, MBoxInstrumentType instrument)
+{
+    if (! canEdit())
+        return juce::Result::fail ("Playback is active");
+
+    const auto result = toResult (m_core.setTrackInstrument (trackId, instrument));
+    report (result);
+    return result;
+}
+
+void Session::showAnalysisResults (std::int64_t sessionId)
+{
+    m_listeners.call ([sessionId] (Listener& l) { l.showAnalysisResults (sessionId); });
+}
+
+void Session::showAnalysisProfile (std::int64_t profileId)
+{
+    m_listeners.call ([profileId] (Listener& l) { l.showAnalysisProfile (profileId); });
+}
+
 bool Session::isPlaying() const
 {
     return m_transport.m_state == "playing";
+}
+
+bool Session::isPaused() const
+{
+    return m_transport.m_state == "paused";
 }
 
 std::optional<std::int64_t> Session::getPlayheadFrames() const

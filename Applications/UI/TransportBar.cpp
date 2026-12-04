@@ -4,19 +4,21 @@
 TransportBar::TransportBar (Session& session)
     : m_session (session)
 {
-    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption,
+    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_mixerToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption,
                                                               &m_position, &m_time, &m_tempo, &m_signature,
                                                               &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption,
-                                                              &m_save, &m_banks, &m_audio, &m_tuner })
+                                                              &m_save, &m_banks, &m_audio, &m_tuner, &m_analysis })
         addAndMakeVisible (c);
 
     for (auto* caption : { &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption })
         caption->setJustificationType (juce::Justification::centred);
 
-    m_browserToggle.setTooltip ("Show / hide the playlists (Cmd-1)");
-    m_editorToggle.setTooltip ("Show / hide the editor (Cmd-2)");
+    m_browserToggle.setTooltip ("Show / hide the playlists (A or Cmd-1)");
+    m_editorToggle.setTooltip ("Show / hide the editor (D or Cmd-2)");
+    m_mixerToggle.setTooltip ("Show / hide the mixer and submixes (X or Cmd-3)");
     m_browserToggle.onClick = [this] { if (onToggleBrowser != nullptr) onToggleBrowser(); };
     m_editorToggle.onClick = [this] { if (onToggleEditor != nullptr) onToggleEditor(); };
+    m_mixerToggle.onClick = [this] { if (onToggleMixer != nullptr) onToggleMixer(); };
 
     m_play.setTooltip ("Play from the edit cursor / pause / resume (space); Ctrl-Space restarts from the edit cursor");
     m_stop.setTooltip ("Stop (S); the next play starts again from the edit cursor");
@@ -47,6 +49,19 @@ TransportBar::TransportBar (Session& session)
             onToggleTuner();
     };
 
+    m_analysis.setTooltip ("Analysis: measure a range of the song. The red cursor is the start; drag in the ruler to set the end, "
+                           "then play. Stop ends it early and keeps what was captured.");
+    m_analysis.onClick = [this]
+    {
+        const auto wanted = m_analysis.getToggleState();
+        m_analysis.setToggleState (m_session.isAnalysisMode(), juce::dontSendNotification);   // the session sets it
+
+        if (wanted && ! m_session.isAnalysisMode())
+            m_session.setAnalysisMode (true);
+        else if (! wanted && m_session.isAnalysisMode())
+            leaveAnalysisMode();
+    };
+
     m_session.addListener (this);
     sessionChanged();
     startTimerHz (30);
@@ -57,8 +72,9 @@ TransportBar::~TransportBar()
     m_session.removeListener (this);
 }
 
-void TransportBar::setPanelsShown (bool browser, bool editor)
+void TransportBar::setPanelsShown (bool browser, bool editor, bool mixer)
 {
+    m_mixerToggle.setToggleState (mixer, juce::dontSendNotification);
     m_browserToggle.setToggleState (browser, juce::dontSendNotification);
     m_editorToggle.setToggleState (editor, juce::dontSendNotification);
 }
@@ -70,6 +86,15 @@ void TransportBar::setTunerShown (bool shown)
 
 void TransportBar::togglePlayPause()
 {
+    // In analysis mode: play starts the analysis; nothing pauses it
+    if (m_session.isAnalysisMode())
+    {
+        if (! m_session.isAnalysisBusy())
+            m_session.play();
+
+        return;
+    }
+
     if (m_session.isPlaying())
         m_session.pause();
     else
@@ -79,6 +104,39 @@ void TransportBar::togglePlayPause()
 void TransportBar::stop()
 {
     m_session.stop();
+}
+
+void TransportBar::leaveAnalysisMode()
+{
+    if (! m_session.isAnalysisCapturing())
+    {
+        m_session.setAnalysisMode (false);
+        return;
+    }
+
+    const auto options = juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+                                                  .withTitle ("Stop the analysis?")
+                                                  .withMessage ("The results captured so far are kept.")
+                                                  .withButton ("Stop", 1)
+                                                  .withButton ("Continue", 0)
+                                                  .withAssociatedComponent (this);
+    juce::AlertWindow::showAsync (options, [safe = juce::Component::SafePointer<TransportBar> (this)] (int result)
+    {
+        if (safe != nullptr && result == 1)
+            safe->m_session.setAnalysisMode (false);
+    });
+}
+
+TransportBar::WarmToggle::WarmToggle (const juce::String& text, ui::Button::Variant variant, bool isToggle)
+    : ui::Button (text, variant, isToggle)
+{
+    setColour (buttonOnColourId, ui::getTheme (*this).getPalette().accentWarm);
+}
+
+void TransportBar::WarmToggle::lookAndFeelChanged()
+{
+    ui::Button::lookAndFeelChanged();
+    setColour (buttonOnColourId, ui::getTheme (*this).getPalette().accentWarm);
 }
 
 void TransportBar::paint (juce::Graphics& g)
@@ -100,6 +158,8 @@ void TransportBar::resized()
     m_browserToggle.setBounds (area.removeFromLeft (48));
     area.removeFromLeft (16);
     m_editorToggle.setBounds (area.removeFromRight (48));
+    area.removeFromRight (8);
+    m_mixerToggle.setBounds (area.removeFromRight (48));
     area.removeFromRight (16);
 
     m_play.setBounds (area.removeFromLeft (64));
@@ -107,8 +167,8 @@ void TransportBar::resized()
     m_stop.setBounds (area.removeFromLeft (52));
     area.removeFromLeft (16);
 
-    auto actions = area.removeFromRight (4 * 78 + 3 * 6);
-    for (auto* b : { &m_save, &m_banks, &m_audio, &m_tuner })
+    auto actions = area.removeFromRight (5 * 78 + 4 * 6);
+    for (auto* b : std::initializer_list<juce::Component*> { &m_save, &m_banks, &m_audio, &m_tuner, &m_analysis })
     {
         b->setBounds (actions.removeFromLeft (78));
         actions.removeFromLeft (6);
@@ -159,15 +219,76 @@ void TransportBar::sessionChanged()
         m_songCaption.setText ("Create or select a song in the playlist browser", juce::dontSendNotification);
     }
 
-    for (auto* c : std::initializer_list<juce::Component*> { &m_play, &m_stop, &m_metronome })
-        c->setEnabled (song != nullptr);
+    if (m_session.isAnalysisMode() && song != nullptr)
+        m_songCaption.setText (analysisCaption(), juce::dontSendNotification);
 
+    m_metronome.setEnabled (song != nullptr);
+    updateButtons();
     updateReadouts();
+}
+
+// Which transport buttons work: in analysis mode Play only starts the analysis (once its end
+// is set), Stop only ends a running capture, and pause is never offered
+void TransportBar::updateButtons()
+{
+    const auto hasSong = m_session.getSelectedSong() != nullptr;
+    const auto mode = m_session.isAnalysisMode();
+    const auto busy = m_session.isAnalysisBusy();
+
+    m_analysis.setToggleState (mode, juce::dontSendNotification);
+    m_analysis.setEnabled (mode ? ! busy || m_session.isAnalysisCapturing() : m_session.getAnalysisModeBlocker().isEmpty());
+    m_analysis.setTooltip (mode || m_session.getAnalysisModeBlocker().isEmpty()
+                               ? "Analysis: measure a range of the song. The red cursor is the start; drag in the ruler to set the end, "
+                                 "then play. Stop ends it early and keeps what was captured."
+                               : "Analysis: " + m_session.getAnalysisModeBlocker());
+
+    m_play.setVariant (mode ? ui::Button::Variant::Warm : ui::Button::Variant::Accent);
+    m_play.setEnabled (hasSong && (! mode || m_session.canStartAnalysis()));
+    m_stop.setEnabled (hasSong && (! mode || m_session.isAnalysisCapturing()));
+    m_tuner.setEnabled (! mode);
+    m_play.setTooltip (mode ? "Start the analysis (space): the count-in, then the range from the red start to the end"
+                            : "Play from the edit cursor / pause / resume (space); Ctrl-Space restarts from the edit cursor");
+    m_stop.setTooltip (mode ? "End the analysis now (S): what was captured is kept"
+                            : "Stop (S); the next play starts again from the edit cursor");
+}
+
+juce::String TransportBar::analysisCaption() const
+{
+    const auto& progress = m_session.getAnalysisProgress();
+    const auto percent = [] (double p) { return juce::String (juce::roundToInt (p * 100.0)) + "%"; };
+    const auto start = m_session.getAnalysisStart();
+    const auto& end = m_session.getAnalysisEnd();
+    const auto range = "bars " + juce::String (start.m_bar) + (end.has_value() ? " to " + juce::String (end->m_bar) : juce::String (" to ..."));
+
+    switch (m_session.getAnalysisState())
+    {
+        case MBoxAnalysisState::Preparing:
+        case MBoxAnalysisState::Ready:
+        case MBoxAnalysisState::Capturing:
+            return "Analysing " + range + "...  " + percent (progress.m_playbackProgress);
+
+        case MBoxAnalysisState::Draining:
+        case MBoxAnalysisState::Finalizing:
+        case MBoxAnalysisState::Persisting:
+            return "Saving results...  " + percent (progress.m_processingProgress);
+
+        case MBoxAnalysisState::Idle:
+        case MBoxAnalysisState::Completed:
+        case MBoxAnalysisState::Cancelled:
+        case MBoxAnalysisState::Failed:
+            break;
+    }
+
+    return end.has_value() ? "Analysis " + range + "  |  play to start" : "Analysis from bar " + juce::String (start.m_bar) + "  |  drag in the ruler to set the end";
 }
 
 void TransportBar::timerCallback()
 {
     updateReadouts();
+
+    // The progress moves between events
+    if (m_session.isAnalysisMode() && m_session.getSelectedSong() != nullptr)
+        m_songCaption.setText (analysisCaption(), juce::dontSendNotification);
 }
 
 void TransportBar::updateReadouts()
@@ -175,7 +296,7 @@ void TransportBar::updateReadouts()
     auto* song = m_session.getSelectedSong();
     const auto playhead = m_session.getPlayheadFrames();
 
-    m_play.setIcon (m_session.isPlaying() ? ui::IconButton::Icon::Pause : ui::IconButton::Icon::Play);
+    m_play.setIcon (m_session.isPlaying() && ! m_session.isAnalysisMode() ? ui::IconButton::Icon::Pause : ui::IconButton::Icon::Play);
 
     if (song == nullptr)
         return;

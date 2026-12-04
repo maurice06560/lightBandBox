@@ -13,6 +13,24 @@ set(MBOX_ASIO_SDK_DIR "" CACHE PATH "Windows only: the Steinberg ASIO SDK folder
 add_subdirectory(JUCE)
 
 #===============================================================================
+# SQLite (ThirdParty/sqlite, the amalgamation): the analysis database. A static library
+# with hidden symbols, linked by MBoxCoreSources. One connection per thread, foreign keys on,
+# no extension loading. Third-party code: its warnings are silenced.
+#===============================================================================
+add_library(MBoxSqlite3 STATIC ThirdParty/sqlite/sqlite3.c)
+target_compile_definitions(MBoxSqlite3
+    PRIVATE
+        SQLITE_THREADSAFE=2
+        SQLITE_DEFAULT_FOREIGN_KEYS=1
+        SQLITE_OMIT_LOAD_EXTENSION=1
+        SQLITE_DQS=0
+        SQLITE_DEFAULT_WAL_SYNCHRONOUS=1)
+target_compile_options(MBoxSqlite3 PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,/w,-w>)
+set_target_properties(MBoxSqlite3 PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden)
+
+#===============================================================================
 # MBoxCoreSources: the library's sources, JUCE modules and settings, as an INTERFACE
 # target. Whatever links it compiles all of it, so a binary only ever contains one
 # copy of JUCE:
@@ -25,6 +43,14 @@ add_library(MBoxCoreSources INTERFACE)
 target_sources(MBoxCoreSources
     INTERFACE
         Sources/MBoxCoreAudio.cpp
+        Sources/Analysis/MBoxAnalysisAccumulator.cpp
+        Sources/Analysis/MBoxAnalysisAlgorithms.cpp
+        Sources/Analysis/MBoxAnalysisBuiltInProfiles.cpp
+        Sources/Analysis/MBoxAnalysisCapture.cpp
+        Sources/Analysis/MBoxAnalysisJson.cpp
+        Sources/Analysis/MBoxAnalysisSession.cpp
+        Sources/Analysis/MBoxAnalysisTypes.cpp
+        Sources/Analysis/MBoxAnalyzer.cpp
         Sources/Audio/MBoxAudioClipCache.cpp
         Sources/Audio/MBoxAudioEngine.cpp
         Sources/Audio/MBoxClickSynth.cpp
@@ -40,6 +66,8 @@ target_sources(MBoxCoreSources
         Sources/Model/MBoxTimeline.cpp
         Sources/Model/MBoxTrack.cpp
         Sources/Model/MBoxTypes.cpp
+        Sources/Persistence/MBoxAnalysisDatabase.cpp
+        Sources/Persistence/MBoxSqlite.cpp
         Sources/Persistence/MBoxStorage.cpp
         Sources/Plugins/MBoxEffectChain.cpp
         Sources/Plugins/MBoxLiveInput.cpp
@@ -65,6 +93,8 @@ target_link_libraries(MBoxCoreSources
         juce::juce_audio_devices
         juce::juce_audio_formats
         juce::juce_audio_processors
+        juce::juce_dsp             # analysis: FFT, oversampling
+        MBoxSqlite3
         # AU hosting needs CoreAudioKit, which JUCE only adds for its own app/plugin targets
         "$<$<PLATFORM_ID:Darwin>:-framework CoreAudioKit>")
 
@@ -128,6 +158,10 @@ if(MBOX_BUILD_TESTS)
         PRIVATE
             Tests/Main.cpp
             Tests/MBoxTestUtilities.cpp
+            Tests/MBoxAnalysisDatabaseTests.cpp
+            Tests/MBoxAnalysisDspTests.cpp
+            Tests/MBoxAnalysisEngineTests.cpp
+            Tests/MBoxAnalysisProtocolTests.cpp
             Tests/MBoxCoreFeatureTests.cpp
             Tests/MBoxMidiDmxTests.cpp
             Tests/MBoxModelTests.cpp
@@ -138,6 +172,7 @@ if(MBOX_BUILD_TESTS)
             Tests/MBoxTimelineTests.cpp
             Tests/MBoxTunerTests.cpp
             Tests/UISessionTests.cpp
+            Tests/UIAnalysisSessionTests.cpp
             Applications/UI/Session.cpp)  # the UI's Session, tested against the real library
 
     target_compile_definitions(MBoxCoreTests

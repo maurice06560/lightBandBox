@@ -2,6 +2,8 @@
 #include "AudioDevicePanel.h"
 #include "BanksEditor.h"
 #include "TunerPanel.h"
+#include "AnalysisProfilesWindow.h"
+#include "AnalysisResultsWindow.h"
 
 namespace
 {
@@ -9,7 +11,7 @@ namespace
     constexpr int statusHeight = 26;
     constexpr int browserWidth = 240;
     constexpr int editorWidth = 400;
-    constexpr int mixerHeight = 340;
+    constexpr int minArrangementHeight = 160;
     constexpr int gap = 8;
 }
 
@@ -26,7 +28,8 @@ MainComponent::MainComponent (Session& session)
     m_transport.onToggleTuner = [this] { toggleTuner(); };
     m_transport.onToggleBrowser = [this] { setBrowserShown (! m_browserShown); };
     m_transport.onToggleEditor = [this] { setEditorShown (! m_editorShown); };
-    m_transport.setPanelsShown (m_browserShown, m_editorShown);
+    m_transport.onToggleMixer = [this] { setMixerShown (! m_mixerShown); };
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
 
     setWantsKeyboardFocus (true);
     m_session.addListener (this);
@@ -85,6 +88,8 @@ void MainComponent::resized()
 
     m_browser.setVisible (m_browserShown);
     m_editor.setVisible (m_editorShown);
+    m_mixer.setVisible (m_mixerShown);
+    m_submixes.setVisible (m_mixerShown);
 
     if (m_browserShown)
     {
@@ -92,16 +97,21 @@ void MainComponent::resized()
         area.removeFromLeft (gap);
     }
 
-    auto mixerRow = area.removeFromBottom (juce::jmin (mixerHeight, area.getHeight() / 2));
-    m_submixes.setBounds (mixerRow.removeFromRight (SubmixPanel::preferredWidth));
-    mixerRow.removeFromRight (gap);
-    m_mixer.setBounds (mixerRow);
-    area.removeFromBottom (gap);
-
+    // The editor takes the full height on the right; the mixer and submixes
+    // only span the arrangement's width, below it.
     if (m_editorShown)
     {
         m_editor.setBounds (area.removeFromRight (editorWidth));
         area.removeFromRight (gap);
+    }
+
+    if (m_mixerShown)
+    {
+        auto mixerRow = area.removeFromBottom (juce::jlimit (0, MixerPanel::getPreferredHeight(), area.getHeight() - minArrangementHeight - gap));
+        m_submixes.setBounds (mixerRow.removeFromRight (SubmixPanel::preferredWidth));
+        mixerRow.removeFromRight (gap);
+        m_mixer.setBounds (mixerRow);
+        area.removeFromBottom (gap);
     }
 
     m_arrangement.setBounds (area.reduced (1));
@@ -135,6 +145,26 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
         return true;
     }
 
+    // Escape: stop, while playing or paused (otherwise it is left to whoever else wants it)
+    if (key == juce::KeyPress::escapeKey && (m_session.isPlaying() || m_session.isPaused()))
+    {
+        m_transport.stop();
+        return true;
+    }
+
+    // Single letters (no modifier) show / hide the panels
+    if (! key.getModifiers().isAnyModifierKeyDown())
+    {
+        switch (juce::CharacterFunctions::toLowerCase (key.getTextCharacter()))
+        {
+            case 'a': setBrowserShown (! m_browserShown); return true;
+            case 'd': setEditorShown (! m_editorShown); return true;
+            case 'x': setMixerShown (! m_mixerShown); return true;
+            case 'g': m_arrangement.setGlobalLanesShown (! m_arrangement.areGlobalLanesShown()); return true;
+            default: break;
+        }
+    }
+
     // Copy / paste a playlist: the selected playlist row (not a song's)
     if (key == juce::KeyPress ('c', juce::ModifierKeys::commandModifier, 0))
     {
@@ -164,6 +194,12 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
         return true;
     }
 
+    if (key == juce::KeyPress ('3', juce::ModifierKeys::commandModifier, 0))
+    {
+        setMixerShown (! m_mixerShown);
+        return true;
+    }
+
     return false;
 }
 
@@ -184,7 +220,7 @@ void MainComponent::setBrowserShown (bool shouldShow)
         return;
 
     m_browserShown = shouldShow;
-    m_transport.setPanelsShown (m_browserShown, m_editorShown);
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
     resized();
     repaint();
 }
@@ -195,7 +231,18 @@ void MainComponent::setEditorShown (bool shouldShow)
         return;
 
     m_editorShown = shouldShow;
-    m_transport.setPanelsShown (m_browserShown, m_editorShown);
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
+    resized();
+    repaint();
+}
+
+void MainComponent::setMixerShown (bool shouldShow)
+{
+    if (shouldShow == m_mixerShown)
+        return;
+
+    m_mixerShown = shouldShow;
+    m_transport.setPanelsShown (m_browserShown, m_editorShown, m_mixerShown);
     resized();
     repaint();
 }
@@ -256,4 +303,48 @@ void MainComponent::sessionTunerChanged()
     }
 
     m_transport.setTunerShown (on);
+}
+
+//==============================================================================
+void MainComponent::sessionAnalysisCompleted (std::int64_t sessionId)
+{
+    const auto info = m_session.getCore().getAnalysisSession (sessionId);
+
+    if (info.has_value() && juce::String (info->m_songName) == m_session.getSelectedSongName()
+        && juce::String (info->m_playlistName) == m_session.getSelectedPlaylistName())
+        showAnalysisResults (sessionId);
+}
+
+void MainComponent::showAnalysisResults (std::int64_t sessionId)
+{
+    if (m_resultsWindow == nullptr)
+    {
+        m_resultsWindow = std::make_unique<ui::Window> ("Analysis results", true, true);
+        m_resultsWindow->setContent (std::make_unique<AnalysisResultsPanel> (m_session), 1180, 720);
+        m_resultsWindow->setResizeLimits (760, 480, 4000, 3000);
+        m_resultsWindow->onCloseButtonPressed = [this] { m_resultsWindow->setVisible (false); };
+    }
+
+    if (auto* panel = dynamic_cast<AnalysisResultsPanel*> (m_resultsWindow->getContent()))
+        panel->showSession (sessionId);
+
+    m_resultsWindow->setVisible (true);
+    m_resultsWindow->toFront (true);
+}
+
+void MainComponent::showAnalysisProfile (std::int64_t profileId)
+{
+    if (m_profilesWindow == nullptr)
+    {
+        m_profilesWindow = std::make_unique<ui::Window> ("Analysis profiles", true, true);
+        m_profilesWindow->setContent (std::make_unique<AnalysisProfilesPanel> (m_session), 980, 640);
+        m_profilesWindow->setResizeLimits (720, 480, 4000, 3000);
+        m_profilesWindow->onCloseButtonPressed = [this] { m_profilesWindow->setVisible (false); };
+    }
+
+    if (auto* panel = dynamic_cast<AnalysisProfilesPanel*> (m_profilesWindow->getContent()))
+        panel->showProfile (profileId);
+
+    m_profilesWindow->setVisible (true);
+    m_profilesWindow->toFront (true);
 }

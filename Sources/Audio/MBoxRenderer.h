@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MBoxSongPlayer.h"
+#include "../Analysis/MBoxAnalysisCapture.h"
 
 #include <array>
 #include <atomic>
@@ -56,6 +57,15 @@
 // keep running (so their tails ring out after a stop).
 // All paths are aligned to the playlist's total plugin latency: clicks are rendered that
 // many frames late, and every track's inserts are padded to it.
+//
+// Analysis capture (Docs/AnalysisEnginePlan.md §4): with a capture plan set and an analysis
+// playback started (playAnalysis()), the taps of the plan receive copies of the signal at their
+// points: a physical track's input before its slot (diInput) and after it (postBankSlot), a WAV
+// as rendered (wavSource), each track after its inserts in each bus (postTrackInserts), each bus
+// after its master chain (postMasterInserts). Playback starts at the plan's start frame (its
+// count-in replaces the song's), ends exactly at its stop frame (the song end and Continue
+// don't apply meanwhile), then fades out and waits paused at the plan's return frame. Any other
+// transport command, or a new player, interrupts it (the plan says why).
 //==============================================================================
 class MBoxRenderer
 {
@@ -93,6 +103,14 @@ public:
     // Selects a song (0-based) and puts the transport at its left locator, stopped. When
     // playing, fades out first.
     void selectSong (int songIndex);
+
+    // Analysis. setCapturePlan() hands a plan (or nullptr) to the audio thread, which picks it
+    // up at its next block; the plan must stay alive until isCapturePlanReleased() returns true
+    // after it was replaced. playAnalysis() then starts the plan's playback (fading out first
+    // when playing). Message thread.
+    void setCapturePlan (MBoxAnalysisCapturePlan* plan) noexcept;
+    bool isCapturePlanReleased (const MBoxAnalysisCapturePlan* plan) const noexcept;
+    void playAnalysis();
 
     // Bus values: 1-based bus, output channels (second -1 for mono), volumes in dB; the
     // metronome is silent in a bus where metronomeOn is false
@@ -176,7 +194,7 @@ public:
     void process (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs, int numFrames) noexcept;
 
 private:
-    enum class CommandType { Play, PlayFrom, Pause, Stop, SelectSong };
+    enum class CommandType { Play, PlayFrom, Pause, Stop, SelectSong, PlayAnalysis };
 
     struct Command
     {
@@ -185,7 +203,7 @@ private:
         std::int64_t m_frame;
     };
 
-    enum class AfterFade { Nothing, Pause, Stop, PlayFrom };
+    enum class AfterFade { Nothing, Pause, Stop, PlayFrom, PlayAnalysis, PauseAtAnalysisStart };
 
     struct Bus
     {
@@ -210,7 +228,9 @@ private:
     void renderSegment (MBoxSongPlayer& song, const float* const* inputs, int numInputs,
                         float* const* outputs, int numOutputs, int offset, int numFrames) noexcept;
     void renderClip (const MBoxSongPlayer& song, const MBoxSongPlayer::Track& track, int numFrames) noexcept;
-    void mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, const float* gainRamp, int numFrames) noexcept;
+    void mixIntoBus (MBoxSongPlayer::Track& track, int busIndex, bool soloActive, const float* gainRamp, int numFrames,
+                     MBoxAnalysisTap* tap, int bank, int slot, int offset) noexcept;
+    void captureTo (MBoxAnalysisTap* tap, const float* const* channels, int numFrames, int offset, int bank, int slot) noexcept;
     void fillTransportGain (float* gains, int numFrames) noexcept;
     void fillMonitorGain (MBoxMonitorState& monitor, const float* transportGain, float* gains, int numFrames) noexcept;
 
@@ -218,6 +238,9 @@ private:
     void queueMidiEvents (const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames) noexcept;
     void chaseMidi (const MBoxSongPlayer& song, std::int64_t frame) noexcept;
     void transportJumped() noexcept;
+    void startAnalysisPlayback() noexcept;
+    void interruptAnalysis (MBoxAnalysisCapturePlan::Interruption reason) noexcept;
+    const MBoxAnalysisCapturePlan::TrackTaps* getTrackTaps (size_t trackIndex) const noexcept;
     void updateDmx (int numFrames) noexcept;
     void evaluateDmx (const MBoxSongPlayer& song, std::int64_t frame, DmxFrame& out) const noexcept;
     void publishDmx() noexcept;
@@ -243,6 +266,17 @@ private:
     float m_targetGain { 0.0f };
     AfterFade m_afterFade { AfterFade::Nothing };
     std::int64_t m_playFromFrame { 0 };
+
+    // Analysis capture: the plan the message thread asks for, the one the audio thread uses
+    // (acknowledged at the start of each block), and whether its playback is running
+    std::atomic<MBoxAnalysisCapturePlan*> m_requestedPlan { nullptr };
+    std::atomic<std::uint64_t> m_processedBlocks { 0 };   // counted at the end of each process()
+    std::vector<std::pair<const MBoxAnalysisCapturePlan*, std::uint64_t>> m_replacedPlans;   // message thread
+    MBoxAnalysisCapturePlan* m_plan { nullptr };   // audio thread
+    std::int64_t m_analysisReturnFrame { 0 };      // audio thread
+    bool m_analysisActive { false };                // audio thread
+    std::uint64_t m_absoluteFrame { 0 };            // audio thread: frames processed since start
+    std::uint32_t m_transportGeneration { 0 };      // audio thread: bumped by every jump
 
     // Status, written by the audio thread
     std::atomic<int> m_reportedState { (int) TransportState::Stopped };
