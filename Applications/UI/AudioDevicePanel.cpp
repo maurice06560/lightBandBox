@@ -90,7 +90,7 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
     addAndMakeVisible (m_panel);
 
     for (auto* c : std::initializer_list<juce::Component*> { &m_outputCaption, &m_output, &m_inputCaption, &m_input, &m_bufferCaption,
-                                                              &m_buffer, &m_details, &m_listHeading, m_list.get(), &m_rescan,
+                                                              &m_buffer, &m_budgetCaption, &m_budget, &m_details, &m_listHeading, m_list.get(), &m_rescan,
                                                               &m_dmxHeading, &m_artNetCaption, &m_artNet, &m_blackout })
         m_panel.addAndMakeVisible (c);
 
@@ -123,6 +123,22 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
         const auto on = m_blackout.getToggleState();
         m_session.editRig ([on] (MBoxRig& rig) { rig.m_dmx.m_blackoutOnStop = on; return juce::Result::ok(); },
                            on ? "The lights black out when stopped" : "The lights hold their state when stopped");
+        refresh();
+    };
+
+    m_budget.setTooltip ("Latency budget of the track inserts. Room for a latent plugin (a limiter, a look-ahead "
+                         "compressor) means adding or changing an insert rebuilds only its song, not the whole playlist. "
+                         "Every live input is delayed by that much.");
+    m_budget.onChange = [this]
+    {
+        const auto budget = m_budget.getSelectedId() - 1;   // ids are budget + 1: 0 can't be an id
+
+        if (budget < 0 || budget == m_session.getRig().m_insertLatencyBudget)
+            return;
+
+        m_session.editRig ([budget] (MBoxRig& rig) { rig.m_insertLatencyBudget = budget; return juce::Result::ok(); },
+                           budget == 0 ? juce::String ("No insert latency budget")
+                                       : "Insert latency budget " + juce::String (budget) + " samples");
         refresh();
     };
 
@@ -162,6 +178,7 @@ void AudioDevicePanel::sessionChanged()
     m_list->setEnabled (unlocked);
     m_list->setAlpha (unlocked ? 1.0f : 0.45f);   // greyed while playback locks device changes
     m_buffer.setEnabled (unlocked);
+    m_budget.setEnabled (unlocked);
     m_artNet.setEnabled (unlocked);
     m_blackout.setEnabled (unlocked);
     m_listHeading.setText (unlocked ? "Available devices: click one to use it" : "Available devices: stop playback to switch",
@@ -188,6 +205,22 @@ void AudioDevicePanel::refresh()
         m_buffer.addItem (juce::String (size) + " samples  (" + juce::String (1000.0 * size / rate, 1) + " ms)", size);
 
     m_buffer.setSelectedId (current.m_bufferSize, juce::dontSendNotification);
+
+    // The budgets, with what they last; a saved value off the list is shown too
+    const auto budget = m_session.getRig().m_insertLatencyBudget;
+    std::vector<int> budgets { 0, 64, 128, 256, 512 };
+
+    if (std::find (budgets.begin(), budgets.end(), budget) == budgets.end())
+        budgets.insert (std::upper_bound (budgets.begin(), budgets.end(), budget), budget);
+
+    m_budget.clear (juce::dontSendNotification);
+
+    for (auto size : budgets)
+        m_budget.addItem (size == 0 ? juce::String ("No budget (plugins only)")
+                                    : juce::String (size) + " samples  (" + juce::String (1000.0 * size / rate, 1) + " ms)",
+                          size + 1);
+
+    m_budget.setSelectedId (budget + 1, juce::dontSendNotification);
 
     const auto& dmx = m_session.getRig().m_dmx;
     m_artNet.setText (dmx.m_artNetAddress.isEmpty() ? juce::String ("Off") : dmx.m_artNetAddress, juce::dontSendNotification);
@@ -236,6 +269,13 @@ void AudioDevicePanel::resized()
         auto row = area.removeFromTop (28);
         m_bufferCaption.setBounds (row.removeFromLeft (70));
         m_buffer.setBounds (row.removeFromLeft (220));
+        area.removeFromTop (6);
+    }
+
+    {
+        auto row = area.removeFromTop (28);
+        m_budgetCaption.setBounds (row.removeFromLeft (70));
+        m_budget.setBounds (row.removeFromLeft (220));
         area.removeFromTop (6);
     }
 

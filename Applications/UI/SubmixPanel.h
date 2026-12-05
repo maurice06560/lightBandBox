@@ -5,7 +5,8 @@
 
 /** "Submixes", beside the mixer: one button per mix bus of the rack, stacked. Clicking one
     shows that bus in the mixer (it lights blue); double-click or right-click renames it.
-    At the bottom, Meters shows or hides the Input meters window (off at startup).
+    At the bottom, Meters opens the Input meters window (or brings it forward); only the
+    window's close button closes it. Off at startup.
 */
 class SubmixPanel final : public ui::Panel,
                           private Session::Listener
@@ -18,8 +19,8 @@ public:
 
     void resized() override;
 
-    /** Called with the new state when Meters is clicked. */
-    std::function<void (bool)> onToggleMeters;
+    /** Called when Meters is clicked, lit or not. */
+    std::function<void()> onShowMeters;
     /** Lights Meters while the Input meters window is shown, whoever opened or closed it. */
     void setMetersShown (bool shown);
 

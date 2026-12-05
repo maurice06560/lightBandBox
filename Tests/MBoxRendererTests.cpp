@@ -340,6 +340,35 @@ public:
             expectEquals (output.getMagnitude (0, 1024, 2 * bar - 1024), 0.0f);   // bus 1: muted track, no click
         }
 
+        beginTest ("The rig's insert latency budget pads the playlist, even without a latent plugin");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            addAudioTrack (*playlist.getSongInstance ("Song"), wav, { 2, 1, 1, 0 });
+
+            const auto banks = createDefaultBanks();
+            MBoxRig rig;
+            rig.m_insertLatencyBudget = 128;
+            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
+            juce::String error;
+            auto player = buildPlaylistPlayer (playlist, context, error);
+            expect (player != nullptr, error);
+            expectEquals (player->m_maxInsertLatency, 128);
+            expectEquals (player->m_totalLatency, 128);
+
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+            MBoxTest::render (renderer, 1);
+            renderer.play();
+            expectEquals (MBoxTest::findOnset (MBoxTest::render (renderer, bar + 1000), 0), bar + 128);
+
+            // Out of range: clamped
+            rig.m_insertLatencyBudget = -5;
+            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxInsertLatency, 0);
+            rig.m_insertLatencyBudget = 1 << 20;
+            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxInsertLatency, MBoxRig::maxInsertLatencyBudget);
+        }
+
         beginTest ("Input meters: raw device input peaks, stopped or playing, reset when taken, kept for the tuner's input");
         {
             MBoxPlaylist playlist ("P");

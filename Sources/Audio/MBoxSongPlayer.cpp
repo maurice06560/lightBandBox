@@ -417,8 +417,10 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
 
     //==========================================================================
     // Prepare every chain, then pad them all to one latency: live slot chains to the largest
-    // slot latency, and inserts so that every track path totals m_totalLatency.
-    int maxSlotLatency = 0, maxInsertLatency = 0;
+    // slot latency, and inserts so that every track path totals m_totalLatency. The inserts take
+    // at least the rig's budget, so a single-song rebuild has room for a new latent plugin.
+    int maxSlotLatency = 0;
+    int maxInsertLatency = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, context.m_rig.m_insertLatencyBudget);
 
     for (auto& [key, liveInput] : playlistPlayer->m_liveInputs)
         for (auto* chain : liveInput->getAllChains())

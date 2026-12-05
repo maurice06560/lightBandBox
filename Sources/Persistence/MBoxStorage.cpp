@@ -294,6 +294,7 @@ juce::var MBoxStorage::rigToJson (const MBoxRig& rig)
     set (dmx, "blackoutOnStop", rig.m_dmx.m_blackoutOnStop);
     set (dmx, "artNetAddress", rig.m_dmx.m_artNetAddress);
     set (json, "dmx", dmx);
+    set (json, "insertLatencyBudget", rig.m_insertLatencyBudget);
     return json;
 }
 
@@ -313,6 +314,8 @@ juce::Result MBoxStorage::rigFromJson (const juce::var& json, MBoxRig& rig)
     const auto dmx = get (json, "dmx");
     rig.m_dmx.m_blackoutOnStop = get (dmx, "blackoutOnStop", false);
     rig.m_dmx.m_artNetAddress  = get (dmx, "artNetAddress").toString();
+
+    rig.m_insertLatencyBudget = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, (int) get (json, "insertLatencyBudget", 0));
 
     const auto buses = get (json, "mixBuses");
 

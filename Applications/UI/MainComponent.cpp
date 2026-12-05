@@ -27,7 +27,7 @@ MainComponent::MainComponent (Session& session)
     m_transport.onShowAudioDevice = [this] { showAudioDevice(); };
     m_transport.onShowBanks = [this] { showBanks(); };
     m_transport.onToggleTuner = [this] { toggleTuner(); };
-    m_submixes.onToggleMeters = [this] (bool shown) { setInputMetersShown (shown); };
+    m_submixes.onShowMeters = [this] { setInputMetersShown (true); };
     m_transport.onToggleBrowser = [this] { setBrowserShown (! m_browserShown); };
     m_transport.onToggleEditor = [this] { setEditorShown (! m_editorShown); };
     m_transport.onToggleMixer = [this] { setMixerShown (! m_mixerShown); };
@@ -294,6 +294,7 @@ void MainComponent::setInputMetersShown (bool shouldShow)
         if (m_metersWindow == nullptr)
         {
             auto panel = std::make_unique<InputMetersPanel> (m_session);
+            panel->onKeyPressed = [this] (const juce::KeyPress& key) { return keyPressed (key); };
             const auto width = panel->getPreferredWidth();
             m_metersWindow = std::make_unique<ui::Window> ("Input meters", true, true);
             m_metersWindow->setContent (std::move (panel), width, 360);
@@ -301,8 +302,9 @@ void MainComponent::setInputMetersShown (bool shouldShow)
             m_metersWindow->onCloseButtonPressed = [this] { setInputMetersShown (false); };
         }
 
+        // Without taking the focus: the transport shortcuts keep working in the main window
         m_metersWindow->setVisible (true);
-        m_metersWindow->toFront (true);
+        m_metersWindow->toFront (false);
     }
     else if (m_metersWindow != nullptr)
     {

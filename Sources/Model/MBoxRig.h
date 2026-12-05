@@ -96,6 +96,13 @@ struct MBoxRig
     std::array<MBoxMixBus, numberOfMixBus> m_mixBuses;  // m_mixBuses[i] has id i + 1
     MBoxDeviceSettings m_device;
     MBoxDmxSettings m_dmx;
+
+    // The insert latency budget, in samples (0 to maxInsertLatencyBudget): the least latency
+    // every playlist's track inserts are padded to. Adding or changing an insert whose chain
+    // fits in it rebuilds only its song; a longer chain rebuilds the whole playlist. It delays
+    // every live input by that much, even with no latent plugin. 0: only what the plugins need.
+    int m_insertLatencyBudget { 0 };
+    static constexpr int maxInsertLatencyBudget = 4096;
 };
 
 // Converts between a volume in dB and a linear gain. Volumes at or below minVolumeDb are silent.

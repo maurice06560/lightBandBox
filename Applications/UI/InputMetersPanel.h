@@ -12,7 +12,9 @@
     clip light that stays lit until clicked.
 
     It polls the library at 30 Hz for as long as it exists: MainComponent creates it when the
-    Meters button (Submixes) is switched on, and deletes it when switched off.
+    Meters button (Submixes) is clicked, and deletes it when its window is closed. While the app
+    is in front, its window floats over the main window, so it stays visible while you work there.
+    Keys pressed in it go to onKeyPressed (the main window's shortcuts).
 */
 class InputMetersPanel final : public juce::Component,
                                private Session::Listener,
@@ -28,6 +30,9 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;
+
+    std::function<bool (const juce::KeyPress&)> onKeyPressed;
 
 private:
     struct Meter
@@ -51,6 +56,8 @@ private:
 
     /** Rebuilds the meters when the song's inputs (or the device's) changed. */
     void refreshInputs();
+    /** Keeps the window over the app's other windows, but only while the app is in front. */
+    void updateFloating();
 
     Session& m_session;
     std::vector<Meter> m_meters;

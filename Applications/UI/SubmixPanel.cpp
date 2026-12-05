@@ -39,8 +39,11 @@ SubmixPanel::SubmixPanel (Session& session)
     m_meters.setTooltip ("Shows the raw level of each input of the selected song, before any effect");
     m_meters.onClick = [this]
     {
-        if (onToggleMeters != nullptr)
-            onToggleMeters (m_meters.getToggleState());
+        // It stays lit: only the window's close button closes it (setMetersShown)
+        m_meters.setToggleState (true, juce::dontSendNotification);
+
+        if (onShowMeters != nullptr)
+            onShowMeters();
     };
     addAndMakeVisible (m_meters);
 

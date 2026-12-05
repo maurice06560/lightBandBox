@@ -27,6 +27,7 @@ InputMetersPanel::InputMetersPanel (Session& session)
 {
     refreshInputs();
     setSize (getPreferredWidth(), 360);
+    setWantsKeyboardFocus (true);
     m_session.addListener (this);
 
     // What accumulated while the window was closed isn't news
@@ -99,8 +100,20 @@ void InputMetersPanel::refreshInputs()
 }
 
 //==============================================================================
+void InputMetersPanel::updateFloating()
+{
+    // Always on top only while the app is active: otherwise it would float over other apps too
+    auto* window = getTopLevelComponent();
+    const auto front = juce::Process::isForegroundProcess();
+
+    if (window != nullptr && window != this && window->isOnDesktop() && window->isAlwaysOnTop() != front)
+        window->setAlwaysOnTop (front);
+}
+
 void InputMetersPanel::timerCallback()
 {
+    updateFloating();
+
     auto& core = m_session.getCore();
     const auto now = juce::Time::getMillisecondCounterHiRes();
 
@@ -125,6 +138,11 @@ void InputMetersPanel::timerCallback()
 
     if (! m_meters.empty())
         repaint();
+}
+
+bool InputMetersPanel::keyPressed (const juce::KeyPress& key)
+{
+    return onKeyPressed != nullptr && onKeyPressed (key);
 }
 
 void InputMetersPanel::mouseDown (const juce::MouseEvent&)

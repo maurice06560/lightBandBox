@@ -44,7 +44,8 @@ public:
     void showAnalysisProfile (std::int64_t profileId) override;
     /** Switches the tuner on (opening its window) or off. */
     void toggleTuner();
-    /** Shows or hides the Input meters window (the Meters button in Submixes). */
+    /** Shows the Input meters window (the Meters button in Submixes), or hides it (its close
+        button). Shown, it floats over the app's windows while the app is in front. */
     void setInputMetersShown (bool shouldShow);
     /** The analysis windows' content, once shown (for snapshots). */
     juce::Component* getAnalysisResultsContent() const  { return m_resultsWindow != nullptr ? m_resultsWindow->getContent() : nullptr; }

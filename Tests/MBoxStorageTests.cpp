@@ -162,6 +162,7 @@ private:
         rig.m_mixBuses[0].setClickVolume (-12.0);
         rig.m_device.m_typeName = "CoreAudio";
         rig.m_device.m_bufferSize = 64;
+        rig.m_insertLatencyBudget = 128;
 
         playlists.push_back (std::move (playlist));
         playlists.push_back (std::make_unique<MBoxPlaylist> ("Rehearsal"));

@@ -40,7 +40,8 @@ MBoxCoreAudio (exported; std:: types only)
     │       └── MBoxTrackMix (one per track, per mix bus)  ──by m_trackId──> MBoxTrack
     ├── MBoxRig                          rack-wide
     │   ├── MBoxMixBus (3)               outputs, master section, MBoxClickSend
-    │   └── MBoxDeviceSettings
+    │   ├── MBoxDeviceSettings, MBoxDmxSettings
+    │   └── m_insertLatencyBudget        the least latency the inserts are padded to (samples)
     ├── MBoxBanks = MBoxBank (5)         rack-wide
     │   └── MBoxBankSlot (5)             a mono effect chain: MBoxEffect (n)
     ├── MBoxPluginHost, MBoxAudioClipCache, MBoxAudioEngine (MBoxRenderer), MBoxServer
@@ -391,7 +392,9 @@ struct MBoxSongPlayer
   the master chains with the running player. Tracks keep their running inserts and mix state
   when their plugins are unchanged (same plugins, order and bypass). It falls back to a full
   rebuild when a new chain is longer than the playlist's latency, or a physical track needs a
-  bank slot its live input doesn't run yet.
+  bank slot its live input doesn't run yet. The inserts' padding (`m_maxInsertLatency`) is at
+  least the rig's `m_insertLatencyBudget` (0 by default), so a new latent insert that fits in
+  it only rebuilds its song, at the cost of that much latency on every live input.
 
 ## Transport rules
 
