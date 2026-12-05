@@ -199,7 +199,12 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxRig* getRig();
     MBoxBank* getBanks();  // an array of numberOfBanks banks
     // After changing one song (its tracks, cues, locators, tempo, inserts...): saved, and only
-    // that song is rebuilt in the loaded playlist (the whole playlist if it can't be done alone)
+    // that song is rebuilt in the loaded playlist (the whole playlist if it can't be done alone).
+    // A change to a physical track applies to its player, so to every song of the playlist
+    // (see MBoxPlaylist::applySongEdit): a physical track added becomes a player every song
+    // gets, one removed is removed from every song (every song is then rebuilt, sharing the
+    // running plugins). Fails, after applying the rest, when part of it can't be applied (a
+    // track name another song uses, a song with no room for another track).
     MBoxResult songChanged (const std::string& playlistName, const std::string& songName);
     // After changing only a song's metronome state: saved and applied live, without a rebuild
     MBoxResult metronomeChanged (const std::string& playlistName, const std::string& songName);
@@ -234,10 +239,20 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setTrackBalance (int bus, int trackId, double balance);
     MBoxResult setTrackMute (int bus, int trackId, bool mute);
     MBoxResult setTrackSolo (int bus, int trackId, bool solo);
-    // Input monitoring of a physical track (in every bus): its input is also heard while the
-    // transport is stopped or paused, through the slot at the transport position. Saved, and
-    // applied live. Fails for a track that isn't a physical track.
+    // A physical track is one song's view of a player of the playlist: its input, DI output,
+    // monitoring, instrument and name are the player's, the same in every song of the playlist.
+    // These set them for the player of a physical track of the selected song.
+    //
+    // Input monitoring (in every bus): the input is also heard while the transport is stopped
+    // or paused, through the slot at the transport position. Saved, and applied live. Fails for
+    // a track that isn't a physical track.
     MBoxResult setTrackMonitor (int trackId, bool on);
+    // The device input (1-based) the player is plugged into. Saved, and applied live with a
+    // short crossfade: no rebuild. Fails for a track that isn't a physical track.
+    MBoxResult setTrackInput (int trackId, int input);
+    // The device output (1-based, 0 for none) the player's DI goes to, after its bank slot.
+    // Saved, and applied live with a short crossfade: no rebuild.
+    MBoxResult setTrackDIOutput (int trackId, int output);
     // The instrument an audio or physical track of the selected song plays: the analysis
     // measures its capture points with that instrument's profiles. Saved; audio is unaffected.
     MBoxResult setTrackInstrument (int trackId, MBoxInstrumentType instrument);

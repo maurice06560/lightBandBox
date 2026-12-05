@@ -91,6 +91,11 @@ private:
 // switches the chain at a position. Before the first entry, the first entry's slot is used.
 // Channel numbers are 0-based; an output of -1 means none. The input sounds while playing;
 // when monitored (like a DAW's input monitoring button) it also sounds while stopped or paused.
+//
+// In a playlist, a physical track is one song's view of a player (an MBoxPlaylistTrack): the
+// name, input, DI output, monitoring and instrument belong to the player and are the same in
+// every song (MBoxPlaylist keeps them in sync); the slot automation and the inserts (in the
+// song's mixes) belong to the song. m_playerId is 0 until a playlist adopts the track.
 //==============================================================================
 class MBoxPhysicalTrack final : public MBoxTrack
 {
@@ -119,9 +124,14 @@ public:
     // The slot active at a position, if the track has any slot change
     std::optional<MBoxSlotRef> getSlotAt (const Bar& position) const;
 
+    // The player (MBoxPlaylistTrack id) this track plays in its playlist, 0 for none yet
+    int getPlayerId() const noexcept         { return m_playerId; }
+    void setPlayerId (int playerId) noexcept  { m_playerId = playerId; }
+
 private:
     friend class MBoxSong;  // clamps positions after a signature change
 
+    int m_playerId { 0 };
     int m_physicalInput { 0 };
     int m_DIOutput { -1 };
     bool m_monitored { false };

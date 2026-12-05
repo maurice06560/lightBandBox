@@ -135,6 +135,8 @@ private:
         expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Backing"), &audioId).wasOk());
         expect (song.setAudioFile (audioId, wav).wasOk());
         expect (song.addTrack (std::make_unique<MBoxPhysicalTrack> (0, "Guitar"), &physicalId).wasOk());
+        bool playersChanged = false;
+        expect (playlist.applySongEdit (song, playersChanged).wasOk());
 
         MBoxAudioClipCache clips;
         const auto banks = createDefaultBanks();
@@ -830,12 +832,15 @@ private:
         for (int i = 0; i < 4; ++i)
         {
             int id = 0;
-            expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Backing"), &id).wasOk());
+            expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Backing " + juce::String (i + 1)), &id).wasOk());
             expect (song.setAudioFile (id, wav).wasOk());
             audioIds.push_back (id);
-            expect (song.addTrack (std::make_unique<MBoxPhysicalTrack> (0, "Live"), &id).wasOk());
+            expect (song.addTrack (std::make_unique<MBoxPhysicalTrack> (0, "Live " + juce::String (i + 1)), &id).wasOk());
             physicalIds.push_back (id);
         }
+
+        bool playersChanged = false;
+        expect (playlist.applySongEdit (song, playersChanged).wasOk());
 
         MBoxAudioClipCache clips;
         const auto banks = createDefaultBanks();

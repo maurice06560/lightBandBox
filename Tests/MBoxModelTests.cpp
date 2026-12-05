@@ -45,7 +45,7 @@ public:
             int id = 0;
 
             for (int i = 0; i < maxNumberOfTrackPerSong; ++i)
-                expect (song.addTrack (std::make_unique<MBoxInfoTrack> (0, "Info"), &id).wasOk());
+                expect (song.addTrack (std::make_unique<MBoxInfoTrack> (0, "Info " + juce::String (i + 1)), &id).wasOk());
 
             expectEquals (id, maxNumberOfTrackPerSong);
             expect (song.addTrack (std::make_unique<MBoxInfoTrack> (0, "One too many")).failed());
@@ -169,6 +169,141 @@ public:
             const MBoxPlaylist copy (playlist);
             playlist.getSongInstance ("A")->getTrack (1)->setName ("Changed");
             expectEquals (copy.getSongInstance ("A")->getTrack (1)->getName(), juce::String ("Guitar"));
+        }
+
+        beginTest ("Track names are unique within a song, ignoring case");
+        {
+            MBoxSong song ("Song");
+            int bassId = 0, keysId = 0;
+            expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Bass"), &bassId).wasOk());
+            expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "bass")).failed());
+            expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, " ")).failed());
+            expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Keys"), &keysId).wasOk());
+            expect (song.renameTrack (keysId, "BASS").failed());
+            expect (song.renameTrack (bassId, "BASS").wasOk());  // only the case changes
+            expectEquals (song.makeUniqueTrackName ("Keys"), juce::String ("Keys 2"));
+            expectEquals (song.makeUniqueTrackName ("Pad"), juce::String ("Pad"));
+
+            // Older files may have duplicates: they get a suffix when loaded
+            MBoxSong loaded ("Loaded");
+            loaded.addTrackForStorage (std::make_unique<MBoxAudioTrack> (1, "Gtr"));
+            loaded.addTrackForStorage (std::make_unique<MBoxAudioTrack> (2, "Gtr"));
+            expect (loaded.validateAfterLoad().wasOk());
+            expectEquals (loaded.getTrack (2)->getName(), juce::String ("Gtr 2"));
+        }
+
+        beginTest ("Players: one physical track in every song, set for the whole playlist");
+        {
+            MBoxPlaylist playlist ("Live");
+            playlist.addSong ("A");
+            playlist.addSong ("B");
+
+            MBoxPlaylistTrack settings;
+            settings.m_name = "Maurice";
+            settings.m_physicalInput = 1;
+            settings.m_DIOutput = 1;
+            int maurice = 0;
+            expect (playlist.addPlayer (settings, &maurice).wasOk());
+            expect (playlist.addPlayer (settings).failed());   // the name is taken
+
+            for (const auto& song : playlist.getSongs())
+            {
+                auto* track = MBoxPlaylist::getPlayerTrack (*song, maurice);
+                expect (track != nullptr);
+                expectEquals (track->getName(), juce::String ("Maurice"));
+                expectEquals (track->getPhysicalInput(), 1);
+                expectEquals (track->getDIOutput(), 1);
+            }
+
+            // Set once, changed in every song
+            expect (playlist.setPlayerInput (maurice, 0).wasOk());
+            expect (playlist.setPlayerDIOutput (maurice, -1).wasOk());
+            expect (playlist.setPlayerMonitored (maurice, true).wasOk());
+            expectEquals (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("B"), maurice)->getPhysicalInput(), 0);
+            expectEquals (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("B"), maurice)->getDIOutput(), -1);
+            expect (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("B"), maurice)->isMonitored());
+
+            // Slot automation stays per song
+            MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("A"), maurice)->setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 2 });
+            expect (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("B"), maurice)->getBankSlotChanges().empty());
+
+            // A new song gets the players
+            expect (playlist.addSong ("C").wasOk());
+            expect (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("C"), maurice) != nullptr);
+
+            // A name another song's track has can't be the player's
+            expect (playlist.getSongInstance ("C")->addTrack (std::make_unique<MBoxAudioTrack> (0, "Loop")).wasOk());
+            expect (playlist.renamePlayer (maurice, "loop").failed());
+            expect (playlist.renamePlayer (maurice, "Momo").wasOk());
+            expect (playlist.getSongInstance ("A")->findTrack ("Momo") != nullptr);
+
+            // Edits made in a song apply to the playlist
+            auto& a = *playlist.getSongInstance ("A");
+            bool playersChanged = false;
+            MBoxPlaylist::getPlayerTrack (a, maurice)->setPhysicalInput (5);
+            expect (playlist.applySongEdit (a, playersChanged).wasOk());
+            expect (! playersChanged);
+            expectEquals (playlist.getPlayer (maurice)->m_physicalInput, 5);
+            expectEquals (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("C"), maurice)->getPhysicalInput(), 5);
+
+            auto bass = std::make_unique<MBoxPhysicalTrack> (0, "Bass");
+            bass->setPhysicalInput (2);
+            expect (a.addTrack (std::move (bass)).wasOk());
+            expect (playlist.applySongEdit (a, playersChanged).wasOk());
+            expect (playersChanged);
+            expectEquals ((int) playlist.getPlayers().size(), 2);
+            expectEquals (dynamic_cast<MBoxPhysicalTrack*> (playlist.getSongInstance ("B")->findTrack ("Bass"))->getPhysicalInput(), 2);
+
+            // One that can't be added everywhere is undone
+            auto loop = std::make_unique<MBoxPhysicalTrack> (0, "Loop");
+            expect (a.addTrack (std::move (loop)).wasOk());
+            expect (playlist.applySongEdit (a, playersChanged).failed());
+            expect (a.findTrack ("Loop") == nullptr);
+
+            // A rename to a name another song uses is undone too
+            MBoxPlaylist::getPlayerTrack (a, maurice)->setName ("Loop");
+            expect (playlist.applySongEdit (a, playersChanged).failed());
+            expectEquals (MBoxPlaylist::getPlayerTrack (a, maurice)->getName(), juce::String ("Momo"));
+
+            // Removed from one song: removed from all
+            expect (a.removeTrack (a.findTrack ("Bass")->getId()).wasOk());
+            expect (playlist.applySongEdit (a, playersChanged).wasOk());
+            expect (playersChanged);
+            expect (playlist.getSongInstance ("C")->findTrack ("Bass") == nullptr);
+            expectEquals ((int) playlist.getPlayers().size(), 1);
+        }
+
+        beginTest ("Players: songs loaded with differing settings take the most common one");
+        {
+            MBoxPlaylist playlist ("Live");
+
+            for (const auto* name : { "A", "B", "C" })
+            {
+                auto song = std::make_unique<MBoxSong> (name);
+                auto guitar = std::make_unique<MBoxPhysicalTrack> (1, juce::String (name) == "A" ? "guitar" : "Guitar");
+                guitar->setPhysicalInput (juce::String (name) == "B" ? 3 : 1);
+                guitar->setDIOutput (juce::String (name) == "C" ? 4 : -1);
+                song->addTrackForStorage (std::move (guitar));
+
+                if (juce::String (name) == "C")
+                    song->addTrackForStorage (std::make_unique<MBoxPhysicalTrack> (2, "Vocal"));
+
+                expect (song->validateAfterLoad().wasOk());
+                expect (playlist.addSong (std::move (song)).wasOk());
+            }
+
+            expectEquals ((int) playlist.getPlayers().size(), 2);
+            const auto& guitar = playlist.getPlayers()[0];
+            expectEquals (guitar.m_physicalInput, 1);  // 2 songs out of 3
+            expectEquals (guitar.m_DIOutput, -1);
+
+            for (const auto& song : playlist.getSongs())
+            {
+                expectEquals ((int) song->getTracks().size(), 2);
+                expectEquals (MBoxPlaylist::getPlayerTrack (*song, guitar.m_id)->getPhysicalInput(), 1);
+                expectEquals (MBoxPlaylist::getPlayerTrack (*song, guitar.m_id)->getName(), juce::String ("guitar"));
+                expect (song->findTrack ("Vocal") != nullptr);
+            }
         }
     }
 };

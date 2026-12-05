@@ -138,6 +138,7 @@ UI app already runs it.
 | `play`, `pause`, `stop` | | |
 | `getMix` | `bus` | tracks with volume, balance, mute, solo |
 | `setTrackVolume` / `setTrackBalance` / `setTrackMute` / `setTrackSolo` | `bus`, `track`, value | |
+| `setTrackInput` / `setTrackDIOutput` | `track`, `input` / `output` (1-based, output 0 for none) | the track's player, in every song; live, no rebuild |
 | `setBusVolume` / `setBusBalance` | `bus`, value | |
 | `getEffects` | `target` | effect names and bypass states |
 | `getEffectParameters` | `target`, `effect` | IDs, names, values |

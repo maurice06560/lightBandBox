@@ -9,22 +9,33 @@ namespace
 //==============================================================================
 MBoxLiveInput::MBoxLiveInput()
 {
-    m_entries.push_back ({ std::nullopt, std::make_unique<MBoxEffectChain> (1) });
+    m_entries[0].m_chain = std::make_unique<MBoxEffectChain> (1);
+    m_numEntries = 1;
 }
 
 void MBoxLiveInput::addSlotChain (const MBoxSlotRef& slot, std::unique_ptr<MBoxEffectChain> chain)
 {
     jassert (chain != nullptr && chain->getNumChannels() == 1);
+    const std::scoped_lock lock (m_addLock);
+    const auto count = numEntries();
 
-    if (findEntry (slot) == 0)
-        m_entries.push_back ({ slot, std::move (chain) });
+    if (findEntry (slot) != 0 || count >= maxChains)
+        return;
+
+    // Filled in before the count publishes it
+    auto& entry = m_entries[(size_t) count];
+    entry.m_slot = slot;
+    entry.m_chain = std::move (chain);
+    entry.m_inputGain = entry.m_targetInputGain = 0.0f;
+    entry.m_tailRemaining = 0;
+    m_numEntries.store (count + 1, std::memory_order_release);
 }
 
 MBoxEffectChain* MBoxLiveInput::getSlotChain (const MBoxSlotRef& slot) const
 {
-    for (const auto& entry : m_entries)
-        if (entry.m_slot == slot)
-            return entry.m_chain.get();
+    for (int i = 0, count = numEntries(); i < count; ++i)
+        if (m_entries[(size_t) i].m_slot == slot)
+            return m_entries[(size_t) i].m_chain.get();
 
     return nullptr;
 }
@@ -33,8 +44,8 @@ std::vector<MBoxEffectChain*> MBoxLiveInput::getAllChains() const
 {
     std::vector<MBoxEffectChain*> chains;
 
-    for (const auto& entry : m_entries)
-        chains.push_back (entry.m_chain.get());
+    for (int i = 0, count = numEntries(); i < count; ++i)
+        chains.push_back (m_entries[(size_t) i].m_chain.get());
 
     return chains;
 }
@@ -43,8 +54,8 @@ int MBoxLiveInput::getLatencySamples() const noexcept
 {
     int latency = 0;
 
-    for (const auto& entry : m_entries)
-        latency = juce::jmax (latency, entry.m_chain->getLatencySamples());
+    for (int i = 0, count = numEntries(); i < count; ++i)
+        latency = juce::jmax (latency, m_entries[(size_t) i].m_chain->getLatencySamples());
 
     return latency;
 }
@@ -57,8 +68,9 @@ void MBoxLiveInput::prepare (double sampleRate, int maxBlockSize, int totalLaten
     m_output.allocate ((size_t) maxBlockSize, true);
     m_active = -1;
 
-    for (auto& entry : m_entries)
+    for (int i = 0, count = numEntries(); i < count; ++i)
     {
+        auto& entry = m_entries[(size_t) i];
         entry.m_chain->setCompensatedLatency (totalLatency);
         entry.m_inputGain = entry.m_targetInputGain = 0.0f;
         entry.m_tailRemaining = 0;
@@ -67,22 +79,22 @@ void MBoxLiveInput::prepare (double sampleRate, int maxBlockSize, int totalLaten
 
 void MBoxLiveInput::clearDelays() noexcept
 {
-    for (auto& entry : m_entries)
-        entry.m_chain->clearDelay();
+    for (int i = 0, count = numEntries(); i < count; ++i)
+        m_entries[(size_t) i].m_chain->clearDelay();
 }
 
 void MBoxLiveInput::warmUp (double seconds)
 {
-    for (auto& entry : m_entries)
-        entry.m_chain->warmUp (seconds);
+    for (int i = 0, count = numEntries(); i < count; ++i)
+        m_entries[(size_t) i].m_chain->warmUp (seconds);
 }
 
 int MBoxLiveInput::findEntry (const std::optional<MBoxSlotRef>& slot) const noexcept
 {
     if (slot.has_value())
-        for (size_t i = 1; i < m_entries.size(); ++i)
-            if (m_entries[i].m_slot == slot)
-                return (int) i;
+        for (int i = 1, count = numEntries(); i < count; ++i)
+            if (m_entries[(size_t) i].m_slot == slot)
+                return i;
 
     return 0;
 }
@@ -116,9 +128,10 @@ void MBoxLiveInput::process (float* samples, int numFrames, const std::optional<
     juce::FloatVectorOperations::clear (m_output.get(), numFrames);
     const auto step = 1.0f / (float) m_fadeFrames;
 
-    for (auto& entry : m_entries)
+    for (int index = 0, count = numEntries(); index < count; ++index)
     {
-        const bool isActive = &entry == &m_entries[(size_t) m_active];
+        auto& entry = m_entries[(size_t) index];
+        const bool isActive = index == m_active;
 
         if (! isActive && entry.m_tailRemaining <= 0)
             continue;

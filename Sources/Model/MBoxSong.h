@@ -33,6 +33,7 @@ struct MBoxTrackMix
 // - When the end of a WAV moves after m_rightLocator, m_rightLocator moves to that end (it
 //   never moves earlier on its own).
 // - Every bus has exactly one MBoxTrackMix per track, in track order.
+// - Track names are unique within the song, ignoring case.
 //==============================================================================
 class MBoxSong
 {
@@ -83,10 +84,19 @@ public:
     // Tracks
 
     // Adds a track, giving it the next free id (returned through newId), and adds its default
-    // mix to every bus. Fails when the song already has maxNumberOfTrackPerSong tracks.
+    // mix to every bus. Fails when the song already has maxNumberOfTrackPerSong tracks, or a
+    // track with the same name (ignoring case). In a playlist, a physical track added here
+    // becomes a new player of every song once MBoxCoreAudio::songChanged is called (see
+    // MBoxPlaylist::applySongEdit).
     juce::Result addTrack (std::unique_ptr<MBoxTrack> track, int* newId = nullptr);
     juce::Result removeTrack (int trackId);
     MBoxTrack* getTrack (int trackId) const;
+    // The track with that name (ignoring case), if any
+    MBoxTrack* findTrack (const juce::String& name) const;
+    // Fails for an empty name or one another track of the song already has (ignoring case)
+    juce::Result renameTrack (int trackId, const juce::String& name);
+    // name when no track has it, otherwise "name 2", "name 3"...
+    juce::String makeUniqueTrackName (const juce::String& name) const;
     const std::vector<std::unique_ptr<MBoxTrack>>& getTracks() const noexcept  { return m_tracks; }
 
     // Sets an audio track's file, reading its length from the WAV header. Fails, leaving the

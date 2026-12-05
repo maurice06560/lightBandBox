@@ -773,6 +773,51 @@ juce::Result Session::setTrackMonitor (int trackId, bool on)
     return result;
 }
 
+juce::Result Session::setTrackInput (int trackId, int input)
+{
+    const auto message = "Input " + juce::String (input + 1) + ", in every song of the playlist";
+
+    if (! isSelectionLoaded())
+        return editSong ([&] (MBoxSong& song)
+                         {
+                             auto* physical = dynamic_cast<MBoxPhysicalTrack*> (song.getTrack (trackId));
+                             return physical != nullptr ? (physical->setPhysicalInput (input), juce::Result::ok())
+                                                        : juce::Result::fail ("Not a physical track");
+                         },
+                         message);
+
+    const auto result = liveMix (m_core.setTrackInput (trackId, input + 1));
+
+    if (result.wasOk())
+        setStatus (message);
+
+    changed();
+    return result;
+}
+
+juce::Result Session::setTrackDIOutput (int trackId, int output)
+{
+    const auto message = (output < 0 ? juce::String ("DI output off") : "DI output " + juce::String (output + 1))
+                       + ", in every song of the playlist";
+
+    if (! isSelectionLoaded())
+        return editSong ([&] (MBoxSong& song)
+                         {
+                             auto* physical = dynamic_cast<MBoxPhysicalTrack*> (song.getTrack (trackId));
+                             return physical != nullptr ? (physical->setDIOutput (output), juce::Result::ok())
+                                                        : juce::Result::fail ("Not a physical track");
+                         },
+                         message);
+
+    const auto result = liveMix (m_core.setTrackDIOutput (trackId, output + 1));
+
+    if (result.wasOk())
+        setStatus (message);
+
+    changed();
+    return result;
+}
+
 juce::Result Session::setMetronomeInMix (bool on)
 {
     const auto result = liveMix (m_core.setMetronomeInMix (m_bus, on));

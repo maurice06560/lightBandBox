@@ -206,6 +206,11 @@ public:
     juce::Result setTrackSolo (int trackId, bool solo);
     // Input monitoring of a physical track (every bus): heard while stopped or paused too
     juce::Result setTrackMonitor (int trackId, bool on);
+    // The device input (0-based) and DI output (0-based, -1 for none) of a physical track of
+    // the selected song. They belong to its player, so every song of the playlist follows.
+    // Applied live (no rebuild) when the song is loaded; otherwise saved for the next load.
+    juce::Result setTrackInput (int trackId, int input);
+    juce::Result setTrackDIOutput (int trackId, int output);
     juce::Result setMasterVolume (double volumeDb);
     juce::Result setMasterBalance (double balance);
     juce::Result setMetronomeVolume (double volumeDb);

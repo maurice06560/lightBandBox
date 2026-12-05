@@ -31,6 +31,76 @@ namespace
     {
         return { balance > 0.0f ? 1.0f - balance : 1.0f, balance < 0.0f ? 1.0f + balance : 1.0f };
     }
+
+    // A device channel from offset on, nullptr when out of range or unavailable
+    const float* channelAt (const float* const* channels, int numChannels, int channel, int offset) noexcept
+    {
+        return juce::isPositiveAndBelow (channel, numChannels) && channels[channel] != nullptr ? channels[channel] + offset : nullptr;
+    }
+
+    // Copies a player's device input into mono (cleared), crossfading from the previous input
+    // over fadeFrames after a switch
+    void readPlayerInput (MBoxPlayerStrip& strip, const float* const* inputs, int numInputs, int offset,
+                          float* mono, int numFrames, int fadeFrames) noexcept
+    {
+        if (const auto wanted = strip.m_input.load (std::memory_order_relaxed); wanted != strip.m_currentInput)
+        {
+            strip.m_previousInput = strip.m_currentInput;
+            strip.m_currentInput = wanted;
+            strip.m_inputFadeRemaining = fadeFrames;
+        }
+
+        if (const auto* input = channelAt (inputs, numInputs, strip.m_currentInput, offset))
+            juce::FloatVectorOperations::copy (mono, input, numFrames);
+
+        if (strip.m_inputFadeRemaining <= 0)
+            return;
+
+        const auto* previous = channelAt (inputs, numInputs, strip.m_previousInput, offset);
+
+        for (int i = 0; i < numFrames && strip.m_inputFadeRemaining > 0; ++i, --strip.m_inputFadeRemaining)
+        {
+            const auto out = (float) strip.m_inputFadeRemaining / (float) fadeFrames;
+            mono[i] = mono[i] * (1.0f - out) + (previous != nullptr ? previous[i] * out : 0.0f);
+        }
+    }
+
+    // Adds mono (times gain) to a player's DI output, crossfading from the previous output over
+    // fadeFrames after a switch
+    void writePlayerDI (MBoxPlayerStrip& strip, float* const* outputs, int numOutputs, int offset,
+                        const float* mono, const float* gain, int numFrames, int fadeFrames) noexcept
+    {
+        if (const auto wanted = strip.m_diOutput.load (std::memory_order_relaxed); wanted != strip.m_currentDIOutput)
+        {
+            strip.m_previousDIOutput = strip.m_currentDIOutput;
+            strip.m_currentDIOutput = wanted;
+            strip.m_diFadeRemaining = fadeFrames;
+        }
+
+        auto* output = const_cast<float*> (channelAt (outputs, numOutputs, strip.m_currentDIOutput, offset));
+
+        if (strip.m_diFadeRemaining <= 0)
+        {
+            if (output != nullptr)
+                juce::FloatVectorOperations::addWithMultiply (output, mono, gain, numFrames);
+
+            return;
+        }
+
+        auto* previous = const_cast<float*> (channelAt (outputs, numOutputs, strip.m_previousDIOutput, offset));
+
+        for (int i = 0; i < numFrames; ++i)
+        {
+            const auto out = strip.m_diFadeRemaining > 0 ? (float) strip.m_diFadeRemaining-- / (float) fadeFrames : 0.0f;
+            const auto sample = mono[i] * gain[i];
+
+            if (output != nullptr)
+                output[i] += sample * (1.0f - out);
+
+            if (previous != nullptr && previous != output)
+                previous[i] += sample * out;
+        }
+    }
 }
 
 //==============================================================================
@@ -358,15 +428,15 @@ void MBoxRenderer::clearDelays (const MBoxSongPlayer& song, bool tracks, bool li
 {
     for (const auto& track : song.m_tracks)
     {
-        if (track.m_monitor != nullptr && track.m_monitor->m_currentGain > 0.0f)
+        if (track.m_strip != nullptr && track.m_strip->m_monitor.m_currentGain > 0.0f)
             continue;
 
         if (tracks)
             for (const auto& inserts : track.m_inserts)
                 inserts->clearDelay();
 
-        if (liveInputs && track.m_liveInput != nullptr)
-            track.m_liveInput->clearDelays();
+        if (liveInputs && track.m_strip != nullptr)
+            track.m_strip->m_liveInput.clearDelays();
     }
 }
 
@@ -665,17 +735,17 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         if (track.m_type == TrackType::Midi || track.m_type == TrackType::Dmx)
             continue;
 
-        if (! playing && (track.m_monitor == nullptr || ! track.m_monitor->isRunning()))
+        if (! playing && (track.m_strip == nullptr || ! track.m_strip->m_monitor.isRunning()))
             continue;
 
         // The transport fade, applied after the inserts. A monitored input ignores it: it
         // sounds whether playing or not, so its gain is the larger of the two.
         const float* gain = transportGain;
 
-        if (track.m_monitor != nullptr)
+        if (track.m_strip != nullptr)
         {
             auto* trackGain = m_gainBuffer.getWritePointer (1);
-            fillMonitorGain (*track.m_monitor, transportGain, trackGain, numFrames);
+            fillMonitorGain (track.m_strip->m_monitor, transportGain, trackGain, numFrames);
             gain = trackGain;
         }
 
@@ -693,8 +763,8 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
 
             case TrackType::Physical:
             {
-                if (juce::isPositiveAndBelow (track.m_physicalInput, numInputs) && inputs[track.m_physicalInput] != nullptr)
-                    juce::FloatVectorOperations::copy (mono, inputs[track.m_physicalInput] + offset, numFrames);
+                if (track.m_strip != nullptr)
+                    readPlayerInput (*track.m_strip, inputs, numInputs, offset, mono, numFrames, m_fadeFrames);
 
                 const auto slotRef = track.getSlotAt (m_position);
 
@@ -708,14 +778,14 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
                 if (taps != nullptr)
                     captureTo (taps->m_diInput, &mono, numFrames, offset, bank, slot);
 
-                if (track.m_liveInput != nullptr)
-                    track.m_liveInput->process (mono, numFrames, slotRef);
+                if (track.m_strip != nullptr)
+                    track.m_strip->m_liveInput.process (mono, numFrames, slotRef);
 
                 if (taps != nullptr)
                     captureTo (taps->m_postBankSlot, &mono, numFrames, offset, bank, slot);
 
-                if (juce::isPositiveAndBelow (track.m_diOutput, numOutputs) && outputs[track.m_diOutput] != nullptr)
-                    juce::FloatVectorOperations::addWithMultiply (outputs[track.m_diOutput] + offset, mono, gain, numFrames);
+                if (track.m_strip != nullptr)
+                    writePlayerDI (*track.m_strip, outputs, numOutputs, offset, mono, gain, numFrames, m_fadeFrames);
                 break;
             }
 

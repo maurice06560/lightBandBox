@@ -103,6 +103,14 @@ struct MBoxRig
     // every live input by that much, even with no latent plugin. 0: only what the plugins need.
     int m_insertLatencyBudget { 0 };
     static constexpr int maxInsertLatencyBudget = 4096;
+
+    // The bank slot latency budget, in samples (0 to maxSlotLatencyBudget): the least latency
+    // every player's slot chains are padded to. When a song switches a player to a bank slot it
+    // doesn't run yet, a slot chain that fits in it is added to the running player (only its
+    // song is rebuilt); a longer one rebuilds the whole playlist. Every path (live inputs, WAVs,
+    // clicks) is delayed by that much. 0: only what the plugins need.
+    int m_slotLatencyBudget { 0 };
+    static constexpr int maxSlotLatencyBudget = 4096;
 };
 
 // Converts between a volume in dB and a linear gain. Volumes at or below minVolumeDb are silent.

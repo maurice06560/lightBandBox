@@ -1,6 +1,8 @@
 #include "MBoxTestUtilities.h"
 #include "Plugins/MBoxPluginHost.h"
 
+#include <thread>
+
 //==============================================================================
 // The audio path, rendered offline: clicks, WAVs, locators, fades, song changes, mixing,
 // live inputs, routing, latency padding and slot switching. Frames are checked exactly.
@@ -362,6 +364,16 @@ public:
             renderer.play();
             expectEquals (MBoxTest::findOnset (MBoxTest::render (renderer, bar + 1000), 0), bar + 128);
 
+            // The bankslot budget pads the slot chains, and so every path, the same way
+            rig.m_insertLatencyBudget = 0;
+            rig.m_slotLatencyBudget = 64;
+            player = buildPlaylistPlayer (playlist, context, error);
+            expectEquals (player->m_maxSlotLatency, 64);
+            expectEquals (player->m_totalLatency, 64);
+            rig.m_slotLatencyBudget = 1 << 20;
+            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxSlotLatency, MBoxRig::maxSlotLatencyBudget);
+            rig.m_slotLatencyBudget = 0;
+
             // Out of range: clamped
             rig.m_insertLatencyBudget = -5;
             expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxInsertLatency, 0);
@@ -407,6 +419,8 @@ public:
             physical->setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 1 });
             int guitarId = 0;
             expect (a.addTrack (std::move (physical), &guitarId).wasOk());
+            applyEdit (playlist, a);
+            expect (playlist.getSongInstance ("B")->findTrack ("Guitar") != nullptr);  // a player of every song
 
             MBoxRenderer renderer;
             auto* running = load (renderer, playlist);
@@ -425,7 +439,7 @@ public:
             expect (rebuilt != nullptr, error);
             expect (rebuilt->m_songs[1] == running->m_songs[1]);
             expect (rebuilt->m_songs[0] != running->m_songs[0]);
-            expect (rebuilt->m_liveInputs == running->m_liveInputs);
+            expect (rebuilt->m_strips == running->m_strips);
             expect (rebuilt->m_masterChains == running->m_masterChains);
 
             const auto& before = *running->m_songs[0];
@@ -433,7 +447,7 @@ public:
             expectEquals ((int) after.m_tracks.size(), 3);
             expect (after.m_tracks[0].m_inserts[0] == before.m_tracks[0].m_inserts[0]);
             expect (after.m_tracks[0].m_mix[0] == before.m_tracks[0].m_mix[0]);
-            expect (after.m_tracks[1].m_liveInput == before.m_tracks[1].m_liveInput);
+            expect (after.m_tracks[1].m_strip == before.m_tracks[1].m_strip);
             expectEquals ((int) after.findTrack (cuesId)->m_infoClicks.size(), 4);
 
             // It plays
@@ -451,12 +465,22 @@ public:
             expectEquals ((int) rebuilt->m_songs[0]->m_tracks.size(), 2);
             expectEquals ((int) rebuilt->m_songs[0]->findTrack (cuesId)->m_infoClicks.size(), 8);
 
-            // A slot the live input doesn't run yet, or a new song: only a full build can
+            // A slot the player's strip doesn't run yet: its chain is added to the running strip
+            auto& strip = running->m_songs[0]->findTrack (guitarId)->m_strip->m_liveInput;
+            expect (strip.getSlotChain ({ 1, 2 }) == nullptr);
             dynamic_cast<MBoxPhysicalTrack*> (a.getTrack (guitarId))->setBankSlotChange ({ 2, 1, 1, 0 }, { 1, 2 });
-            expect (rebuildSongPlayer (playlist, "A", *running, context, error) == nullptr);
-            expect (error.isEmpty(), error);
-            expect (dynamic_cast<MBoxPhysicalTrack*> (a.getTrack (guitarId))->removeBankSlotChange ({ 2, 1, 1, 0 }));
+            rebuilt = rebuildSongPlayer (playlist, "A", *running, context, error);
+            expect (rebuilt != nullptr, error);
+            expect (rebuilt->m_strips == running->m_strips);
+            expect (strip.getSlotChain ({ 1, 2 }) != nullptr);
+            expectEquals ((int) strip.getAllChains().size(), 3);   // dry, 1-1, 1-2
 
+            // Rebuilding again adds nothing: the strip already runs it
+            rebuilt = rebuildSongPlayer (playlist, "A", *running, context, error);
+            expect (rebuilt != nullptr, error);
+            expectEquals ((int) strip.getAllChains().size(), 3);
+
+            // A new song: only a full build can
             playlist.addSong ("C");
             expect (rebuildSongPlayer (playlist, "A", *running, context, error) == nullptr);
             expect (error.isEmpty(), error);
@@ -471,6 +495,7 @@ public:
             physical->setPhysicalInput (1);
             physical->setDIOutput (6);
             song.addTrack (std::move (physical));
+            applyEdit (playlist, song);
 
             MBoxRenderer renderer;
             load (renderer, playlist);
@@ -499,6 +524,7 @@ public:
             physical->setDIOutput (6);
             physical->setMonitored (true);
             song.addTrack (std::move (physical));
+            applyEdit (playlist, song);
 
             MBoxRenderer renderer;
             load (renderer, playlist);
@@ -524,7 +550,7 @@ public:
             renderer.stop();   expectSteady ("stop");
 
             // Switched off live: it fades out, and the stopped transport is silent again
-            auto& monitor = *renderer.getPublishedPlayer()->m_songs[0]->m_tracks[0].m_monitor;
+            auto& monitor = renderer.getPublishedPlayer()->m_songs[0]->m_tracks[0].m_strip->m_monitor;
             monitor.m_on = false;
             output = MBoxTest::render (renderer, 1024, 8, 0.5f);
             expectGreaterThan (output.getSample (0, 0), 0.0f);
@@ -542,6 +568,138 @@ public:
             renderer.setTunerInput (1);
             MBoxTest::render (renderer, 1024, 8, 0.5f);
             expectEquals (peak (MBoxTest::render (renderer, 1024, 8, 0.5f), 0, 1024), 0.0f);
+        }
+
+        beginTest ("Players: input and DI output switched live for every song, with a crossfade");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("A");
+            playlist.addSong ("B");
+            MBoxPlaylistTrack settings;
+            settings.m_name = "Maurice";
+            settings.m_physicalInput = 1;
+            settings.m_DIOutput = 6;
+            int playerId = 0;
+            expect (playlist.addPlayer (settings, &playerId).wasOk());
+
+            MBoxRenderer renderer;
+            auto* player = load (renderer, playlist);
+            auto& strip = *player->m_strips.at (playerId);
+            expect (player->m_songs[0]->m_tracks[0].m_strip == &strip);
+            expect (player->m_songs[1]->m_tracks[0].m_strip == &strip);
+
+            // Each input carries its own level: input n is 0.1 * (n + 1)
+            auto renderInputs = [&renderer] (int numFrames)
+            {
+                constexpr int numInputs = 4, numOutputs = 8;
+                juce::AudioBuffer<float> inputs (numInputs, numFrames), outputs (numOutputs, numFrames);
+
+                for (int ch = 0; ch < numInputs; ++ch)
+                    juce::FloatVectorOperations::fill (inputs.getWritePointer (ch), 0.1f * (float) (ch + 1), numFrames);
+
+                for (int start = 0; start < numFrames; start += 128)
+                {
+                    const auto length = juce::jmin (128, numFrames - start);
+                    std::array<const float*, numInputs> in;
+                    std::array<float*, numOutputs> out;
+
+                    for (int ch = 0; ch < numInputs; ++ch)
+                        in[(size_t) ch] = inputs.getReadPointer (ch, start);
+
+                    for (int ch = 0; ch < numOutputs; ++ch)
+                        out[(size_t) ch] = outputs.getWritePointer (ch, start);
+
+                    renderer.process (in.data(), numInputs, out.data(), numOutputs, length);
+                }
+
+                return outputs;
+            };
+
+            renderer.play();
+            auto output = renderInputs (2048);
+            expectWithinAbsoluteError (output.getSample (6, 2000), 0.2f, 1.0e-5f);
+
+            // To input 4: the same strip, faded over 10 ms from 0.2 to 0.4, no step
+            const auto generation = renderer.getPublishedPlayer()->m_generation;
+            strip.m_input = 3;
+            output = renderInputs (2048);
+            expectEquals (renderer.getPublishedPlayer()->m_generation, generation);
+            expectGreaterThan (output.getSample (6, fade / 2), 0.2f);
+            expectLessThan (output.getSample (6, fade / 2), 0.4f);
+            expectWithinAbsoluteError (output.getSample (6, 2000), 0.4f, 1.0e-5f);
+
+            for (int i = 1; i < 2048; ++i)
+                expectLessThan (std::abs (output.getSample (6, i) - output.getSample (6, i - 1)), 0.01f);
+
+            // DI to output 8: output 7 fades out as output 8 fades in
+            strip.m_diOutput = 7;
+            output = renderInputs (2048);
+            expectGreaterThan (output.getSample (6, fade / 2), 0.0f);
+            expectGreaterThan (output.getSample (7, fade / 2), 0.0f);
+            expectWithinAbsoluteError (output.getSample (6, fade / 2) + output.getSample (7, fade / 2), 0.4f, 1.0e-5f);
+            expectEquals (output.getSample (6, 2000), 0.0f);
+            expectWithinAbsoluteError (output.getSample (7, 2000), 0.4f, 1.0e-5f);
+
+            // No DI
+            strip.m_diOutput = -1;
+            output = renderInputs (2048);
+            expectEquals (output.getMagnitude (7, 1000, 1048), 0.0f);
+        }
+
+        beginTest ("Players: added and removed by a rebuild of every song, sharing the running strips");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("A");
+            playlist.addSong ("B");
+            MBoxPlaylistTrack guitar;
+            guitar.m_name = "Guitar";
+            int guitarId = 0;
+            expect (playlist.addPlayer (guitar, &guitarId).wasOk());
+            playlist.getPlayerTrack (*playlist.getSongInstance ("A"), guitarId)->setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 1 });
+
+            MBoxRenderer renderer;
+            auto* running = load (renderer, playlist);
+            const auto banks = createDefaultBanks();
+            const MBoxRig rig;
+            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
+            juce::String error;
+
+            // Added in song B: every song gets it, and it needs no plugin
+            auto& b = *playlist.getSongInstance ("B");
+            auto maurice = std::make_unique<MBoxPhysicalTrack> (0, "Maurice");
+            maurice->setPhysicalInput (1);
+            expect (b.addTrack (std::move (maurice)).wasOk());
+            bool playersChanged = false;
+            expect (playlist.applySongEdit (b, playersChanged).wasOk());
+            expect (playersChanged);
+            expectEquals ((int) playlist.getPlayers().size(), 2);
+            expect (playlist.getSongInstance ("A")->findTrack ("Maurice") != nullptr);
+
+            auto rebuilt = rebuildSongPlayers (playlist, {}, *running, context, error);
+            expect (rebuilt != nullptr, error);
+            expectEquals ((int) rebuilt->m_strips.size(), 2);
+            expect (rebuilt->m_strips.at (guitarId) == running->m_strips.at (guitarId));
+            expectEquals ((int) rebuilt->m_songs[0]->m_tracks.size(), 2);
+            expectEquals ((int) rebuilt->m_songs[1]->m_tracks.size(), 2);
+
+            renderer.publish (std::move (rebuilt));
+            renderer.play();
+            MBoxTest::render (renderer, 1024, 8, 0.5f);
+            renderer.collectGarbage();
+            running = renderer.getPublishedPlayer();
+
+            // Removed from song A: gone from every song, and its strip goes
+            auto& a = *playlist.getSongInstance ("A");
+            expect (a.removeTrack (a.findTrack ("Maurice")->getId()).wasOk());
+            expect (playlist.applySongEdit (a, playersChanged).wasOk());
+            expect (playersChanged);
+            expect (b.findTrack ("Maurice") == nullptr);
+
+            expect (rebuildSongPlayer (playlist, "A", *running, context, error) == nullptr);  // B still points at it
+            rebuilt = rebuildSongPlayers (playlist, {}, *running, context, error);
+            expect (rebuilt != nullptr, error);
+            expectEquals ((int) rebuilt->m_strips.size(), 1);
+            expect (rebuilt->m_strips.at (guitarId) == running->m_strips.at (guitarId));
         }
 
         beginTest ("Unloading while playing stops and silences");
@@ -639,6 +797,55 @@ public:
 
                 expectGreaterThan (energy, 0.0f);
             }
+
+            // A song switches a running player to a bankslot holding the plugin: the chain is
+            // added to the running strip while the audio thread renders, then used
+            auto banks = createDefaultBanks();
+            banks[0].m_bankSlots[1].m_effectChain = { delay };
+            MBoxRig rig;
+            rig.m_slotLatencyBudget = 512;   // room for the plugin's latency, if any
+            const MBoxPlayerBuildContext context { m_clips, &host, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.1, {}, {}, {} };
+
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("A");
+            MBoxPlaylistTrack guitar;
+            guitar.m_name = "Guitar";
+            guitar.m_physicalInput = 1;
+            int playerId = 0;
+            expect (playlist.addPlayer (guitar, &playerId).wasOk());
+            auto& song = *playlist.getSongInstance ("A");
+            playlist.getPlayerTrack (song, playerId)->setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 1 });
+
+            MBoxRenderer renderer;
+            auto player = buildPlaylistPlayer (playlist, context, error);
+            expect (player != nullptr, error);
+            auto* running = player.get();
+            auto& liveInput = running->m_strips.at (playerId)->m_liveInput;
+            renderer.publish (std::move (player));
+            renderer.play();
+
+            std::atomic<bool> stopAudio { false };
+            std::atomic<int> blocks { 0 };
+            std::thread audio ([&]
+            {
+                while (! stopAudio)
+                {
+                    MBoxTest::render (renderer, 512, 8, 0.25f);
+                    ++blocks;
+                }
+            });
+
+            playlist.getPlayerTrack (song, playerId)->setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 2 });
+            auto rebuilt = rebuildSongPlayer (playlist, "A", *running, context, error);
+            expect (rebuilt != nullptr, error);
+            expect (liveInput.getSlotChain ({ 1, 2 }) != nullptr);
+            renderer.publish (std::move (rebuilt));
+
+            const auto before = blocks.load();
+            expect (MBoxTest::waitUntil ([&] { return blocks.load() > before + 20; }, 5000));
+            stopAudio = true;
+            audio.join();
+            renderer.collectGarbage();
         }
        #endif
     }
@@ -661,10 +868,17 @@ private:
         return raw;
     }
 
+    // After adding or changing physical tracks directly, as MBoxCoreAudio::songChanged does
+    void applyEdit (MBoxPlaylist& playlist, MBoxSong& song)
+    {
+        bool playersChanged = false;
+        expect (playlist.applySongEdit (song, playersChanged).wasOk());
+    }
+
     void addAudioTrack (MBoxSong& song, const juce::File& file, const Bar& start)
     {
         int id = 0;
-        expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, "Backing"), &id).wasOk());
+        expect (song.addTrack (std::make_unique<MBoxAudioTrack> (0, song.makeUniqueTrackName ("Backing")), &id).wasOk());
         expect (song.setAudioFile (id, file).wasOk());
         expect (song.setAudioStart (id, start).wasOk());
     }

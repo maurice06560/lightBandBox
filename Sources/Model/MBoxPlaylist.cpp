@@ -1,5 +1,7 @@
 #include "MBoxPlaylist.h"
 
+#include <algorithm>
+
 //==============================================================================
 // Name validation
 //==============================================================================
@@ -43,7 +45,7 @@ MBoxPlaylist::MBoxPlaylist (const juce::String& name)
 }
 
 MBoxPlaylist::MBoxPlaylist (const MBoxPlaylist& other)
-    : m_name (other.m_name)
+    : m_name (other.m_name), m_players (other.m_players), m_nextPlayerId (other.m_nextPlayerId)
 {
     for (const auto& song : other.m_songs)
         m_songs.push_back (std::make_unique<MBoxSong> (*song));
@@ -77,6 +79,7 @@ juce::Result MBoxPlaylist::addSong (std::unique_ptr<MBoxSong> song)
         return juce::Result::fail ("Playlist " + m_name + " already has a song named " + song->getName());
 
     m_songs.push_back (std::move (song));
+    normalisePlayers();
     return juce::Result::ok();
 }
 
@@ -152,4 +155,397 @@ juce::StringArray MBoxPlaylist::getSongNames() const
         names.add (song->getName());
 
     return names;
+}
+
+//==============================================================================
+// Players
+//==============================================================================
+const MBoxPlaylistTrack* MBoxPlaylist::getPlayer (int playerId) const
+{
+    return const_cast<MBoxPlaylist*> (this)->findPlayer (playerId);
+}
+
+MBoxPlaylistTrack* MBoxPlaylist::findPlayer (int playerId)
+{
+    for (auto& player : m_players)
+        if (player.m_id == playerId)
+            return &player;
+
+    return nullptr;
+}
+
+MBoxPhysicalTrack* MBoxPlaylist::getPlayerTrack (const MBoxSong& song, int playerId)
+{
+    for (const auto& track : song.getTracks())
+        if (auto* physical = dynamic_cast<MBoxPhysicalTrack*> (track.get()); physical != nullptr && physical->getPlayerId() == playerId)
+            return physical;
+
+    return nullptr;
+}
+
+void MBoxPlaylist::syncPlayerTracks (const MBoxPlaylistTrack& player)
+{
+    for (const auto& song : m_songs)
+    {
+        if (auto* track = getPlayerTrack (*song, player.m_id))
+        {
+            track->setName (player.m_name);
+            track->setPhysicalInput (player.m_physicalInput);
+            track->setDIOutput (player.m_DIOutput);
+            track->setMonitored (player.m_monitored);
+            track->setInstrumentType (player.m_instrumentType);
+        }
+    }
+}
+
+juce::Result MBoxPlaylist::canAddTrackEverywhere (const juce::String& name, const MBoxSong* except) const
+{
+    if (name.trim().isEmpty())
+        return juce::Result::fail ("A track needs a name");
+
+    for (const auto& song : m_songs)
+    {
+        if (song.get() == except)
+            continue;
+
+        if (song->findTrack (name) != nullptr)
+            return juce::Result::fail ("Song " + song->getName() + " already has a track named " + name);
+
+        if ((int) song->getTracks().size() >= maxNumberOfTrackPerSong)
+            return juce::Result::fail ("Song " + song->getName() + " already has " + juce::String (maxNumberOfTrackPerSong) + " tracks");
+    }
+
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::addPlayer (const MBoxPlaylistTrack& settings, int* newPlayerId)
+{
+    if (auto result = canAddTrackEverywhere (settings.m_name, nullptr); result.failed())
+        return result;
+
+    auto player = settings;
+    player.m_id = m_nextPlayerId++;
+    player.m_physicalInput = juce::jmax (0, player.m_physicalInput);
+    player.m_DIOutput = juce::jmax (-1, player.m_DIOutput);
+
+    for (const auto& song : m_songs)
+    {
+        auto track = std::make_unique<MBoxPhysicalTrack> (0, player.m_name);
+        track->setPlayerId (player.m_id);
+        const auto added = song->addTrack (std::move (track));
+        jassertquiet (added.wasOk());  // checked above
+    }
+
+    m_players.push_back (player);
+    syncPlayerTracks (player);
+
+    if (newPlayerId != nullptr)
+        *newPlayerId = player.m_id;
+
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::removePlayer (int playerId)
+{
+    auto it = std::find_if (m_players.begin(), m_players.end(), [&] (const auto& player) { return player.m_id == playerId; });
+
+    if (it == m_players.end())
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    for (const auto& song : m_songs)
+        if (auto* track = getPlayerTrack (*song, playerId))
+            song->removeTrack (track->getId());
+
+    m_players.erase (it);
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::renamePlayer (int playerId, const juce::String& name)
+{
+    auto* player = findPlayer (playerId);
+
+    if (player == nullptr)
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    if (name.trim().isEmpty())
+        return juce::Result::fail ("A track needs a name");
+
+    // Changing only the case of the name is allowed
+    for (const auto& song : m_songs)
+        if (auto* other = song->findTrack (name); other != nullptr && other != getPlayerTrack (*song, playerId))
+            return juce::Result::fail ("Song " + song->getName() + " already has a track named " + name);
+
+    player->m_name = name;
+    syncPlayerTracks (*player);
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::setPlayerInput (int playerId, int input)
+{
+    auto* player = findPlayer (playerId);
+
+    if (player == nullptr)
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    player->m_physicalInput = juce::jmax (0, input);
+    syncPlayerTracks (*player);
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::setPlayerDIOutput (int playerId, int output)
+{
+    auto* player = findPlayer (playerId);
+
+    if (player == nullptr)
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    player->m_DIOutput = juce::jmax (-1, output);
+    syncPlayerTracks (*player);
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::setPlayerMonitored (int playerId, bool monitored)
+{
+    auto* player = findPlayer (playerId);
+
+    if (player == nullptr)
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    player->m_monitored = monitored;
+    syncPlayerTracks (*player);
+    return juce::Result::ok();
+}
+
+juce::Result MBoxPlaylist::setPlayerInstrument (int playerId, MBoxInstrumentType type)
+{
+    auto* player = findPlayer (playerId);
+
+    if (player == nullptr)
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    player->m_instrumentType = type;
+    syncPlayerTracks (*player);
+    return juce::Result::ok();
+}
+
+//==============================================================================
+juce::Result MBoxPlaylist::applySongEdit (MBoxSong& song, bool& playersChanged, bool removeMissing)
+{
+    playersChanged = false;
+    juce::StringArray problems;
+
+    // Players the song no longer has
+    std::vector<int> removed;
+
+    for (const auto& player : m_players)
+        if (removeMissing && getPlayerTrack (song, player.m_id) == nullptr)
+            removed.push_back (player.m_id);
+
+    for (const auto playerId : removed)
+    {
+        removePlayer (playerId);
+        playersChanged = true;
+    }
+
+    // Settings changed on the tracks of its players, and physical tracks without a player
+    std::vector<int> newTracks;
+
+    for (const auto& track : song.getTracks())
+    {
+        auto* physical = dynamic_cast<MBoxPhysicalTrack*> (track.get());
+
+        if (physical == nullptr)
+            continue;
+
+        auto* player = findPlayer (physical->getPlayerId());
+
+        if (player == nullptr)
+        {
+            newTracks.push_back (physical->getId());
+            continue;
+        }
+
+        if (physical->getName() != player->m_name)
+        {
+            if (auto result = renamePlayer (player->m_id, physical->getName()); result.failed())
+            {
+                problems.add (result.getErrorMessage());
+                physical->setName (player->m_name);
+            }
+        }
+
+        player->m_physicalInput = physical->getPhysicalInput();
+        player->m_DIOutput = physical->getDIOutput();
+        player->m_monitored = physical->isMonitored();
+        player->m_instrumentType = physical->getInstrumentType();
+        syncPlayerTracks (*player);
+    }
+
+    for (const auto trackId : newTracks)
+    {
+        auto* physical = dynamic_cast<MBoxPhysicalTrack*> (song.getTrack (trackId));
+
+        if (auto result = canAddTrackEverywhere (physical->getName(), &song); result.failed())
+        {
+            problems.add (physical->getName() + " can't be added to every song: " + result.getErrorMessage());
+            song.removeTrack (trackId);
+            continue;
+        }
+
+        MBoxPlaylistTrack player;
+        player.m_id = m_nextPlayerId++;
+        player.m_name = physical->getName();
+        player.m_physicalInput = physical->getPhysicalInput();
+        player.m_DIOutput = physical->getDIOutput();
+        player.m_monitored = physical->isMonitored();
+        player.m_instrumentType = physical->getInstrumentType();
+        physical->setPlayerId (player.m_id);
+
+        for (const auto& other : m_songs)
+        {
+            if (other.get() == &song)
+                continue;
+
+            auto track = std::make_unique<MBoxPhysicalTrack> (0, player.m_name);
+            track->setPlayerId (player.m_id);
+            other->addTrack (std::move (track));
+        }
+
+        m_players.push_back (player);
+        syncPlayerTracks (player);
+        playersChanged = true;
+    }
+
+    return problems.isEmpty() ? juce::Result::ok() : juce::Result::fail (problems.joinIntoString ("\n"));
+}
+
+//==============================================================================
+void MBoxPlaylist::normalisePlayers()
+{
+    // The physical tracks of every song, grouped by name; the existing players come first
+    struct Group
+    {
+        juce::String m_name;
+        const MBoxPlaylistTrack* m_existing { nullptr };
+        std::vector<MBoxPhysicalTrack*> m_tracks;  // in song order
+    };
+
+    std::vector<Group> groups;
+
+    for (const auto& player : m_players)
+        groups.push_back ({ player.m_name, &player, {} });
+
+    for (const auto& song : m_songs)
+    {
+        for (const auto& track : song->getTracks())
+        {
+            auto* physical = dynamic_cast<MBoxPhysicalTrack*> (track.get());
+
+            if (physical == nullptr)
+                continue;
+
+            auto group = std::find_if (groups.begin(), groups.end(),
+                                       [&] (const Group& g) { return g.m_name.equalsIgnoreCase (physical->getName()); });
+
+            if (group == groups.end())
+            {
+                groups.push_back ({ physical->getName(), nullptr, {} });
+                group = std::prev (groups.end());
+            }
+
+            group->m_tracks.push_back (physical);
+        }
+    }
+
+    // The value most tracks have, the earliest one on a tie
+    auto mostCommon = [this] (const Group& group, auto getter, const char* what)
+    {
+        std::vector<std::pair<decltype (getter (group.m_tracks.front())), int>> counts;
+
+        for (auto* track : group.m_tracks)
+        {
+            const auto value = getter (track);
+            auto it = std::find_if (counts.begin(), counts.end(), [&] (const auto& c) { return c.first == value; });
+
+            if (it == counts.end())
+                counts.push_back ({ value, 1 });
+            else
+                ++it->second;
+        }
+
+        auto best = counts.begin();
+
+        for (auto it = counts.begin(); it != counts.end(); ++it)
+            if (it->second > best->second)
+                best = it;
+
+        if (counts.size() > 1)
+            juce::Logger::writeToLog ("MBoxPlaylist: " + m_name + ": the songs' " + group.m_name + " tracks had different "
+                                      + what + "s; the one most songs have is used for all of them");
+
+        return best->first;
+    };
+
+    std::vector<MBoxPlaylistTrack> players;
+
+    for (const auto& group : groups)
+    {
+        MBoxPlaylistTrack player;
+
+        if (group.m_existing != nullptr)
+            player = *group.m_existing;
+        else
+        {
+            player.m_id = m_nextPlayerId++;
+            player.m_name = group.m_name;
+        }
+
+        if (! group.m_tracks.empty())
+        {
+            player.m_physicalInput = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getPhysicalInput(); }, "input");
+            player.m_DIOutput = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getDIOutput(); }, "DI output");
+            player.m_monitored = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->isMonitored(); }, "monitoring");
+            player.m_instrumentType = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getInstrumentType(); }, "instrument");
+        }
+
+        players.push_back (player);
+    }
+
+    m_players = std::move (players);
+
+    // Every song gets a track for each player, with its settings
+    for (const auto& song : m_songs)
+    {
+        for (const auto& player : m_players)
+        {
+            auto* track = dynamic_cast<MBoxPhysicalTrack*> (song->findTrack (player.m_name));
+
+            if (track == nullptr)
+            {
+                // Another kind of track has the player's name: it gives the name up
+                if (auto* other = song->findTrack (player.m_name))
+                {
+                    const auto newName = song->makeUniqueTrackName (player.m_name);
+                    juce::Logger::writeToLog ("MBoxPlaylist: " + m_name + ", song " + song->getName() + ": track " + other->getName()
+                                              + " renamed to " + newName + " (" + player.m_name + " is a player of the playlist)");
+                    other->setName (newName);
+                }
+
+                auto newTrack = std::make_unique<MBoxPhysicalTrack> (0, player.m_name);
+                track = newTrack.get();
+
+                if (auto result = song->addTrack (std::move (newTrack)); result.failed())
+                {
+                    juce::Logger::writeToLog ("MBoxPlaylist: " + m_name + ", song " + song->getName() + ": no room for player "
+                                              + player.m_name + ": " + result.getErrorMessage());
+                    continue;
+                }
+            }
+
+            track->setPlayerId (player.m_id);
+        }
+    }
+
+    for (const auto& player : m_players)
+        syncPlayerTracks (player);
 }

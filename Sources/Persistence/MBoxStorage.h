@@ -20,6 +20,9 @@ using MBoxPlaylists = std::vector<std::unique_ptr<MBoxPlaylist>>;
 // Removed playlists and songs are moved to <root>/.trash rather than deleted, since their
 // folders hold the user's WAV files.
 // Positions are written as "bar.beat.division.tick" strings.
+// A playlist's players (MBoxPlaylistTrack) have no file of their own: every song's track.json
+// keeps its physical tracks with their settings, and MBoxPlaylist::addSong rebuilds the players
+// from them when loading.
 //==============================================================================
 class MBoxStorage
 {

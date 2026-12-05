@@ -266,6 +266,12 @@ juce::Result MBoxSong::addTrack (std::unique_ptr<MBoxTrack> track, int* newId)
     if ((int) m_tracks.size() >= maxNumberOfTrackPerSong)
         return juce::Result::fail ("A song can have at most " + juce::String (maxNumberOfTrackPerSong) + " tracks");
 
+    if (track->getName().trim().isEmpty())
+        return juce::Result::fail ("A track needs a name");
+
+    if (findTrack (track->getName()) != nullptr)
+        return juce::Result::fail ("Song " + m_name + " already has a track named " + track->getName());
+
     int nextId = 1;
 
     for (const auto& existing : m_tracks)
@@ -301,6 +307,43 @@ MBoxTrack* MBoxSong::getTrack (int trackId) const
             return track.get();
 
     return nullptr;
+}
+
+MBoxTrack* MBoxSong::findTrack (const juce::String& name) const
+{
+    for (const auto& track : m_tracks)
+        if (track->getName().equalsIgnoreCase (name))
+            return track.get();
+
+    return nullptr;
+}
+
+juce::Result MBoxSong::renameTrack (int trackId, const juce::String& name)
+{
+    auto* track = getTrack (trackId);
+
+    if (track == nullptr)
+        return juce::Result::fail ("No track " + juce::String (trackId));
+
+    if (name.trim().isEmpty())
+        return juce::Result::fail ("A track needs a name");
+
+    // Changing only the case of the name is allowed
+    if (auto* other = findTrack (name); other != nullptr && other != track)
+        return juce::Result::fail ("Song " + m_name + " already has a track named " + name);
+
+    track->setName (name);
+    return juce::Result::ok();
+}
+
+juce::String MBoxSong::makeUniqueTrackName (const juce::String& name) const
+{
+    if (findTrack (name) == nullptr)
+        return name;
+
+    for (int suffix = 2;; ++suffix)
+        if (const auto candidate = name + " " + juce::String (suffix); findTrack (candidate) == nullptr)
+            return candidate;
 }
 
 juce::Result MBoxSong::setAudioFile (int trackId, const juce::File& file)
@@ -423,6 +466,31 @@ juce::Result MBoxSong::validateAfterLoad()
         for (size_t j = i + 1; j < m_tracks.size(); ++j)
             if (m_tracks[i]->getId() == m_tracks[j]->getId())
                 return juce::Result::fail ("Song " + m_name + ": two tracks have the id " + juce::String (m_tracks[i]->getId()));
+
+    // Files written before track names had to be unique: duplicates get a suffix
+    for (size_t i = 1; i < m_tracks.size(); ++i)
+    {
+        auto& track = *m_tracks[i];
+        const auto clashes = [&] (const juce::String& name)
+        {
+            for (size_t j = 0; j < m_tracks.size(); ++j)
+                if (j != i && m_tracks[j]->getName().equalsIgnoreCase (name))
+                    return true;
+
+            return false;
+        };
+
+        if (! clashes (track.getName()))
+            continue;
+
+        auto name = track.getName();
+
+        for (int suffix = 2; clashes (name); ++suffix)
+            name = track.getName() + " " + juce::String (suffix);
+
+        juce::Logger::writeToLog ("MBoxSong: " + m_name + ": track " + track.getName() + " renamed to " + name + " (track names must be unique)");
+        track.setName (name);
+    }
 
     sortAndCompleteGrids();
     clampPositionsToSignatures();

@@ -191,25 +191,48 @@ namespace
         });
     }
 
-    // How buildSong gets its chains and live inputs
+    // How buildSong gets its chains and strips
     struct SongBuild
     {
-        SongBuild (std::map<std::pair<int, int>, std::shared_ptr<MBoxLiveInput>>& liveInputs, const MBoxSongPlayer* previous = nullptr)
-            : m_liveInputs (liveInputs), m_previous (previous)
+        SongBuild (const MBoxPlaylist& playlist, std::map<int, std::shared_ptr<MBoxPlayerStrip>>& strips, bool reusing)
+            : m_playlist (playlist), m_strips (strips), m_reusing (reusing)
         {
         }
 
-        std::map<std::pair<int, int>, std::shared_ptr<MBoxLiveInput>>& m_liveInputs;
-        const MBoxSongPlayer* m_previous { nullptr };  // a single-song rebuild: the running song, to reuse from
+        const MBoxPlaylist& m_playlist;
+        std::map<int, std::shared_ptr<MBoxPlayerStrip>>& m_strips;
+        const bool m_reusing;                          // a rebuild on top of a running player
+        const MBoxSongPlayer* m_previous { nullptr };  // a rebuild: the running song, to reuse from
         std::vector<MBoxEffectChain*> m_newInserts;    // created by this build, still to prepare
-        bool m_needsFullBuild { false };               // a single-song rebuild can't do it
+        std::vector<MBoxPlayerStrip*> m_newStrips;     // a rebuild: created by it, still to prepare
+
+        // A rebuild: slot chains for running strips, added to them once prepared and warmed up
+        struct NewSlotChain
+        {
+            MBoxPlayerStrip* m_strip;
+            MBoxSlotRef m_slot;
+            std::unique_ptr<MBoxEffectChain> m_chain;
+        };
+
+        std::vector<NewSlotChain> m_newSlotChains;
+
+        bool isNewStrip (const MBoxPlayerStrip* strip) const
+        {
+            return std::find (m_newStrips.begin(), m_newStrips.end(), strip) != m_newStrips.end();
+        }
+
+        bool hasNewSlotChain (const MBoxPlayerStrip* strip, const MBoxSlotRef& slot) const
+        {
+            return std::any_of (m_newSlotChains.begin(), m_newSlotChains.end(),
+                                [&] (const auto& c) { return c.m_strip == strip && c.m_slot == slot; });
+        }
     };
 
-    // Builds one song's player. Without a previous song it creates every chain, and adds live
-    // inputs and slot chains as needed. With one (a single-song rebuild) it reuses the inserts
-    // and mix states of the tracks whose plugins are unchanged, and only uses the live inputs
-    // as they are (they are running): if one is missing, or lacks a slot, m_needsFullBuild is
-    // set. Returns nullptr then, or with an error on failure or cancellation.
+    // Builds one song's player. Without reuse it creates every chain, and adds strips and slot
+    // chains as needed. With reuse (a rebuild) it reuses the inserts and mix states of the
+    // tracks whose plugins are unchanged; a running strip lacking a slot gets a new chain in
+    // m_newSlotChains (added once ready), and a new player gets a new strip. Returns nullptr
+    // with an error on failure or cancellation.
     std::shared_ptr<MBoxSongPlayer> buildSong (const MBoxSong& song, const MBoxPlayerBuildContext& context,
                                                SongBuild& build, juce::String& error)
     {
@@ -222,8 +245,7 @@ namespace
         player->m_endSongAction = song.getEndSongAction();
         buildMetronome (song, *player);
 
-        const auto reusing = build.m_previous != nullptr;
-        std::map<int, int> tracksPerInput;
+        const auto reusing = build.m_reusing;
 
         for (const auto& modelTrack : song.getTracks())
         {
@@ -255,38 +277,33 @@ namespace
             }
             else if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (modelTrack.get()))
             {
-                track.m_physicalInput = physical->getPhysicalInput();
-                track.m_diOutput = physical->getDIOutput();
+                const auto* modelPlayer = build.m_playlist.getPlayer (physical->getPlayerId());
 
-                const std::pair<int, int> key { track.m_physicalInput, tracksPerInput[track.m_physicalInput]++ };
-                auto found = build.m_liveInputs.find (key);
-
-                if (found == build.m_liveInputs.end())
+                if (modelPlayer == nullptr)
                 {
-                    if (reusing)
-                    {
-                        build.m_needsFullBuild = true;
-                        return nullptr;
-                    }
-
-                    found = build.m_liveInputs.emplace (key, std::make_shared<MBoxLiveInput>()).first;
+                    error = where + "it plays no player of the playlist";
+                    return nullptr;
                 }
 
-                auto* liveInput = found->second.get();
-                track.m_liveInput = liveInput;
+                auto found = build.m_strips.find (modelPlayer->m_id);
+
+                if (found == build.m_strips.end())
+                {
+                    found = build.m_strips.emplace (modelPlayer->m_id, std::make_shared<MBoxPlayerStrip> (*modelPlayer)).first;
+
+                    if (reusing)
+                        build.m_newStrips.push_back (found->second.get());
+                }
+
+                track.m_strip = found->second.get();
+                auto* liveInput = &track.m_strip->m_liveInput;
 
                 for (const auto& [position, slot] : physical->getBankSlotChanges())
                 {
                     track.m_slotChanges.push_back ({ player->m_timeline.barToFrames (position), slot });
 
-                    if (liveInput->getSlotChain (slot) != nullptr)
+                    if (liveInput->getSlotChain (slot) != nullptr || build.hasNewSlotChain (track.m_strip, slot))
                         continue;
-
-                    if (reusing)
-                    {
-                        build.m_needsFullBuild = true;
-                        return nullptr;
-                    }
 
                     auto chain = createChain (context, getBankSlot (context.m_banks, slot).m_effectChain, 1, error);
 
@@ -296,7 +313,11 @@ namespace
                         return nullptr;
                     }
 
-                    liveInput->addSlotChain (slot, std::move (chain));
+                    // A running strip only gets it once it's ready
+                    if (reusing && ! build.isNewStrip (track.m_strip))
+                        build.m_newSlotChains.push_back ({ track.m_strip, slot, std::move (chain) });
+                    else
+                        liveInput->addSlotChain (slot, std::move (chain));
                 }
             }
             else if (const auto* info = dynamic_cast<const MBoxInfoTrack*> (modelTrack.get()))
@@ -313,9 +334,11 @@ namespace
             }
 
             const auto numChannels = track.m_type == TrackType::Audio ? 2 : 1;
-            const auto* previousTrack = reusing ? const_cast<MBoxSongPlayer*> (build.m_previous)->findTrack (track.m_trackId) : nullptr;
+            const auto* previousTrack = build.m_previous != nullptr ? const_cast<MBoxSongPlayer*> (build.m_previous)->findTrack (track.m_trackId)
+                                                                    : nullptr;
 
-            if (previousTrack != nullptr && previousTrack->m_type != track.m_type)
+            // A track id can be reused after a track was removed: only the same track is reused from
+            if (previousTrack != nullptr && (previousTrack->m_type != track.m_type || previousTrack->m_strip != track.m_strip))
                 previousTrack = nullptr;
 
             for (int bus = 1; bus <= numberOfMixBus; ++bus)
@@ -358,16 +381,6 @@ namespace
                 mix->m_currentBalance = mix->m_balance;
             }
 
-            // Input monitoring: a running state keeps its fade, so the input isn't cut by the swap.
-            // The flag is an atomic, so writing it from here is safe; it already holds this value
-            // unless the model was changed without MBoxCoreAudio::setTrackMonitor.
-            if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (modelTrack.get()))
-            {
-                track.m_monitor = previousTrack != nullptr && previousTrack->m_monitor != nullptr
-                                      ? previousTrack->m_monitor : std::make_shared<MBoxMonitorState>();
-                track.m_monitor->m_on = physical->isMonitored();
-            }
-
             player->m_tracks.push_back (std::move (track));
         }
 
@@ -387,7 +400,7 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     auto playlistPlayer = std::make_unique<MBoxPlaylistPlayer>();
     playlistPlayer->m_playlistName = playlist.getName();
 
-    SongBuild build (playlistPlayer->m_liveInputs);
+    SongBuild build (playlist, playlistPlayer->m_strips, false);
     const auto& songs = playlist.getSongs();
 
     for (size_t songIndex = 0; songIndex < songs.size(); ++songIndex)
@@ -419,15 +432,15 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     // Prepare every chain, then pad them all to one latency: live slot chains to the largest
     // slot latency, and inserts so that every track path totals m_totalLatency. The inserts take
     // at least the rig's budget, so a single-song rebuild has room for a new latent plugin.
-    int maxSlotLatency = 0;
+    int maxSlotLatency = juce::jlimit (0, MBoxRig::maxSlotLatencyBudget, context.m_rig.m_slotLatencyBudget);
     int maxInsertLatency = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, context.m_rig.m_insertLatencyBudget);
 
-    for (auto& [key, liveInput] : playlistPlayer->m_liveInputs)
-        for (auto* chain : liveInput->getAllChains())
+    for (auto& [id, strip] : playlistPlayer->m_strips)
+        for (auto* chain : strip->m_liveInput.getAllChains())
             chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
 
-    for (auto& [key, liveInput] : playlistPlayer->m_liveInputs)
-        maxSlotLatency = juce::jmax (maxSlotLatency, liveInput->getLatencySamples());
+    for (auto& [id, strip] : playlistPlayer->m_strips)
+        maxSlotLatency = juce::jmax (maxSlotLatency, strip->m_liveInput.getLatencySamples());
 
     for (auto* inserts : build.m_newInserts)
     {
@@ -439,8 +452,8 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     playlistPlayer->m_maxInsertLatency = maxInsertLatency;
     playlistPlayer->m_totalLatency = maxSlotLatency + maxInsertLatency;
 
-    for (auto& [key, liveInput] : playlistPlayer->m_liveInputs)
-        liveInput->prepare (context.m_sampleRate, context.m_maxBlockSize, maxSlotLatency);
+    for (auto& [id, strip] : playlistPlayer->m_strips)
+        strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize, maxSlotLatency);
 
     for (auto& player : playlistPlayer->m_songs)
         for (auto& track : player->m_tracks)
@@ -456,7 +469,7 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
 
     //==========================================================================
     // Warm up every plugin now, so the first use in the show makes no noise
-    for (auto& [key, liveInput] : playlistPlayer->m_liveInputs)
+    for (auto& [id, strip] : playlistPlayer->m_strips)
     {
         if (isCancelled (context))
         {
@@ -464,7 +477,7 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
             return nullptr;
         }
 
-        liveInput->warmUp (context.m_warmUpSeconds);
+        strip->m_liveInput.warmUp (context.m_warmUpSeconds);
     }
 
     for (auto* inserts : build.m_newInserts)
@@ -479,32 +492,84 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     return playlistPlayer;
 }
 
-std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playlist, const juce::String& songName,
-                                                       MBoxPlaylistPlayer base, const MBoxPlayerBuildContext& context,
-                                                       juce::String& error)
+std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& playlist, const juce::StringArray& songNames,
+                                                        MBoxPlaylistPlayer base, const MBoxPlayerBuildContext& context,
+                                                        juce::String& error)
 {
     error.clear();
     const auto& songs = playlist.getSongs();
-    const auto songIndex = playlist.getSongIndex (songName);
 
-    if (songIndex < 0 || songs.size() != base.m_songs.size())
+    if (songs.size() != base.m_songs.size())
         return nullptr;
 
     for (size_t i = 0; i < songs.size(); ++i)
         if (base.m_songs[i] == nullptr || ! songs[i]->getName().equalsIgnoreCase (base.m_songs[i]->m_name))
             return nullptr;
 
+    std::vector<int> songIndexes;
+
+    for (int i = 0; i < (int) songs.size(); ++i)
+        if (songNames.isEmpty() || songNames.contains (songs[(size_t) i]->getName(), true))
+            songIndexes.push_back (i);
+
+    if (songIndexes.empty() || (! songNames.isEmpty() && (int) songIndexes.size() != songNames.size()))
+        return nullptr;
+
     auto playlistPlayer = std::make_unique<MBoxPlaylistPlayer> (std::move (base));
     playlistPlayer->m_generation = 0;
 
-    SongBuild build (playlistPlayer->m_liveInputs, playlistPlayer->m_songs[(size_t) songIndex].get());
-    auto player = buildSong (*songs[(size_t) songIndex], context, build, error);
+    // The strips of players removed from the playlist go. The songs not rebuilt may still
+    // point at them: that takes rebuilding every song.
+    for (auto it = playlistPlayer->m_strips.begin(); it != playlistPlayer->m_strips.end();)
+    {
+        if (playlist.getPlayer (it->first) != nullptr)
+            ++it;
+        else if (songIndexes.size() == songs.size())
+            it = playlistPlayer->m_strips.erase (it);
+        else
+            return nullptr;
+    }
 
-    if (player == nullptr)
-        return nullptr;
+    SongBuild build (playlist, playlistPlayer->m_strips, true);
+    std::vector<std::shared_ptr<MBoxSongPlayer>> players;
 
-    if (context.m_onProgress)
-        context.m_onProgress (0.5f);
+    for (size_t i = 0; i < songIndexes.size(); ++i)
+    {
+        const auto songIndex = (size_t) songIndexes[i];
+        build.m_previous = playlistPlayer->m_songs[songIndex].get();
+        auto player = buildSong (*songs[songIndex], context, build, error);
+
+        if (player == nullptr)
+            return nullptr;
+
+        players.push_back (std::move (player));
+
+        if (context.m_onProgress)
+            context.m_onProgress (0.5f * (float) (i + 1) / (float) songIndexes.size());
+    }
+
+    // New slot chains, of new strips or for running ones, fit in the slot latency the playlist
+    // is padded to, or it takes a full build
+    for (auto* strip : build.m_newStrips)
+    {
+        for (auto* chain : strip->m_liveInput.getAllChains())
+            chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
+
+        if (strip->m_liveInput.getLatencySamples() > playlistPlayer->m_maxSlotLatency)
+            return nullptr;
+
+        strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize, playlistPlayer->m_maxSlotLatency);
+    }
+
+    for (auto& newChain : build.m_newSlotChains)
+    {
+        newChain.m_chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
+
+        if (newChain.m_chain->getLatencySamples() > playlistPlayer->m_maxSlotLatency)
+            return nullptr;
+
+        newChain.m_chain->setCompensatedLatency (playlistPlayer->m_maxSlotLatency);
+    }
 
     // The new chains fit in the latency the playlist is padded to, or it takes a full build
     for (auto* inserts : build.m_newInserts)
@@ -515,11 +580,12 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playl
             return nullptr;
     }
 
-    for (auto& track : player->m_tracks)
-        for (auto& inserts : track.m_inserts)
-            if (isNew (build, inserts.get()))
-                inserts->setCompensatedLatency (track.m_type == TrackType::Physical ? playlistPlayer->m_maxInsertLatency
-                                                                                    : playlistPlayer->m_totalLatency);
+    for (auto& player : players)
+        for (auto& track : player->m_tracks)
+            for (auto& inserts : track.m_inserts)
+                if (isNew (build, inserts.get()))
+                    inserts->setCompensatedLatency (track.m_type == TrackType::Physical ? playlistPlayer->m_maxInsertLatency
+                                                                                        : playlistPlayer->m_totalLatency);
 
     for (auto* inserts : build.m_newInserts)
     {
@@ -532,10 +598,35 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playl
         inserts->warmUp (context.m_warmUpSeconds);
     }
 
-    playlistPlayer->m_songs[(size_t) songIndex] = std::move (player);
+    for (auto* strip : build.m_newStrips)
+        strip->m_liveInput.warmUp (context.m_warmUpSeconds);
+
+    for (auto& newChain : build.m_newSlotChains)
+        newChain.m_chain->warmUp (context.m_warmUpSeconds);
+
+    if (isCancelled (context))
+    {
+        error = "Cancelled";
+        return nullptr;
+    }
+
+    // Ready: the running strips get their new chains. If this player is never published (a
+    // newer load replaces it), they just keep an unused chain.
+    for (auto& newChain : build.m_newSlotChains)
+        newChain.m_strip->m_liveInput.addSlotChain (newChain.m_slot, std::move (newChain.m_chain));
+
+    for (size_t i = 0; i < songIndexes.size(); ++i)
+        playlistPlayer->m_songs[(size_t) songIndexes[i]] = std::move (players[i]);
 
     if (context.m_onProgress)
         context.m_onProgress (1.0f);
 
     return playlistPlayer;
+}
+
+std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playlist, const juce::String& songName,
+                                                       MBoxPlaylistPlayer base, const MBoxPlayerBuildContext& context,
+                                                       juce::String& error)
+{
+    return rebuildSongPlayers (playlist, juce::StringArray (songName), std::move (base), context, error);
 }
