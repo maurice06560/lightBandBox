@@ -39,7 +39,7 @@ MBoxCoreAudio (exported; std:: types only)
     │       ├── MBoxTrack (n, max 16)    MBoxAudioTrack | MBoxPhysicalTrack | MBoxInfoTrack
     │       └── MBoxTrackMix (one per track, per mix bus)  ──by m_trackId──> MBoxTrack
     ├── MBoxRig                          rack-wide
-    │   ├── MBoxMixBus (3)               outputs, master section, MBoxMetronome
+    │   ├── MBoxMixBus (3)               outputs, master section, MBoxClickSend
     │   └── MBoxDeviceSettings
     ├── MBoxBanks = MBoxBank (5)         rack-wide
     │   └── MBoxBankSlot (5)             a mono effect chain: MBoxEffect (n)
@@ -218,10 +218,10 @@ class MBoxMixBus                     // rack-wide (in rig.json); id 1 to 2 (numb
     double                  m_masterVolume  { 0.0 };
     double                  m_masterBalance { 0.0 };
     std::pair<int, int>     m_outputs { 0, 1 };    // 0-based; mono when second is -1, silent when first is -1
-    MBoxMetronome           m_metronome;
+    MBoxClickSend           m_clickSend;
 };
 
-struct MBoxMetronome
+struct MBoxClickSend
 {
     double m_volume { 0.0 };   // dB
     bool   m_on { true };      // whether the click (count-in included) plays in this bus at all
@@ -229,7 +229,7 @@ struct MBoxMetronome
 ```
 
 - Whether the metronome clicks is per song (`MBoxSong::m_metronomeState`), shared by all buses.
-  Its level and whether a bus hears it are per bus. There is no tone setting.
+  Its level and whether a bus hears it are per bus (`MBoxMixBus::m_clickSend`). There is no tone setting.
 - Signal path: a physical track is mono through mono inserts, then panned to stereo with
   constant-power panning (-3 dB at centre). An audio track is stereo through stereo inserts,
   and balance sets its left/right levels. The metronome and info clicks are mono and centred.

@@ -782,10 +782,10 @@ void MixerPanel::sessionChanged()
         if (strip->trackId == Strip::clickId)
         {
             if (! strip->fader.getFader().isMouseButtonDown())
-                strip->fader.setVolume (UIHelpers::toFaderDb (mixBus.getMetronomeVolume()), juce::dontSendNotification);
+                strip->fader.setVolume (UIHelpers::toFaderDb (mixBus.getClickVolume()), juce::dontSendNotification);
 
             // Dimmed where the click is off
-            const auto on = mixBus.isMetronomeOn();
+            const auto on = mixBus.isClickOn();
             strip->clickOn.setToggleState (on, juce::dontSendNotification);
             strip->clickOn.setButtonText (on ? "On" : "Off");
             strip->fader.setAlpha (on ? 1.0f : 0.45f);

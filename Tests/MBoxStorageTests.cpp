@@ -159,7 +159,7 @@ private:
         rig.m_mixBuses[0].rename ("FOH");
         rig.m_mixBuses[1].setOutputs ({ 7, -1 });
         rig.m_mixBuses[0].setMasterVolume (-3.0);
-        rig.m_mixBuses[0].setMetronomeVolume (-12.0);
+        rig.m_mixBuses[0].setClickVolume (-12.0);
         rig.m_device.m_typeName = "CoreAudio";
         rig.m_device.m_bufferSize = 64;
 

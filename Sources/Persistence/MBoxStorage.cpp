@@ -282,8 +282,8 @@ juce::var MBoxStorage::rigToJson (const MBoxRig& rig)
         set (busJson, "outputs", juce::Array<juce::var> { bus.getOutputs().first, bus.getOutputs().second });
         set (busJson, "masterVolume", bus.getMasterVolume());
         set (busJson, "masterBalance", bus.getMasterBalance());
-        set (busJson, "metronomeVolume", bus.getMetronomeVolume());
-        set (busJson, "metronomeOn", bus.isMetronomeOn());
+        set (busJson, "metronomeVolume", bus.getClickVolume());
+        set (busJson, "metronomeOn", bus.isClickOn());
         set (busJson, "masterEffects", effectsToJson (bus.getMasterEffectChain()));
         buses.add (busJson);
     }
@@ -343,8 +343,8 @@ juce::Result MBoxStorage::rigFromJson (const juce::var& json, MBoxRig& rig)
 
         bus.setMasterVolume (get (busJson, "masterVolume", 0.0));
         bus.setMasterBalance (get (busJson, "masterBalance", 0.0));
-        bus.setMetronomeVolume (get (busJson, "metronomeVolume", 0.0));
-        bus.setMetronomeOn (get (busJson, "metronomeOn", true));
+        bus.setClickVolume (get (busJson, "metronomeVolume", 0.0));
+        bus.setClickOn (get (busJson, "metronomeOn", true));
 
         if (auto result = effectsFromJson (get (busJson, "masterEffects"), bus.getMasterEffectChain()); result.failed())
             return juce::Result::fail ("rig.json: mix bus " + juce::String (id) + ": " + result.getErrorMessage());

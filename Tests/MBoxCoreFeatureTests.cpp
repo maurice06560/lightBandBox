@@ -34,8 +34,8 @@ public:
             beginTest ("The click can be switched off per mix bus");
             {
                 expect (core.setMetronomeInMix (2, false).wasOk());
-                expect (! core.getRig()->m_mixBuses[1].isMetronomeOn());
-                expect (core.getRig()->m_mixBuses[0].isMetronomeOn());
+                expect (! core.getRig()->m_mixBuses[1].isClickOn());
+                expect (core.getRig()->m_mixBuses[0].isClickOn());
                 expect (! core.setMetronomeInMix (3, false).wasOk());
             }
 
@@ -186,7 +186,7 @@ public:
                 expectEquals ((int) request ("{\"id\":1,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":2}}")["error"]["code"],
                               (int) MBoxComAPI::badParameters);
                 expect (request ("{\"id\":2,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":2,\"on\":true}}").hasProperty ("result"));
-                expect (core.getRig()->m_mixBuses[1].isMetronomeOn());
+                expect (core.getRig()->m_mixBuses[1].isClickOn());
                 expect (request ("{\"id\":3,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":1,\"on\":false}}").hasProperty ("result"));
                 expect (request ("{\"id\":6,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":3,\"on\":false}}")["error"].isObject());
 
@@ -200,8 +200,8 @@ public:
         {
             MBoxCoreAudio core (options);
             expect (core.getInitialisationResult().wasOk(), core.getInitialisationResult().m_message);
-            expect (core.getRig()->m_mixBuses[1].isMetronomeOn());
-            expect (! core.getRig()->m_mixBuses[0].isMetronomeOn());
+            expect (core.getRig()->m_mixBuses[1].isClickOn());
+            expect (! core.getRig()->m_mixBuses[0].isClickOn());
             expectEquals ((int) core.getBanks()[0].m_bankSlots[0].m_effectChain.front().m_state.getSize(), 3);
             expect (core.getPlaylistNames() == std::vector<std::string> { "Set", "Set copy", "Clicks", "Clicks 2" });
         }

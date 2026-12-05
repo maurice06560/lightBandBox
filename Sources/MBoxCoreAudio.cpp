@@ -794,7 +794,7 @@ void MBoxCoreAudio::Impl::pushBusToRenderer (int bus)
 {
     const auto& settings = m_rig.m_mixBuses[(size_t) bus - 1];
     getRenderer().setBus (bus, settings.getOutputs(), settings.getMasterVolume(), settings.getMasterBalance(),
-                          settings.getMetronomeVolume(), settings.isMetronomeOn());
+                          settings.getClickVolume(), settings.isClickOn());
 }
 
 void MBoxCoreAudio::Impl::pushDmxSettings()
@@ -919,8 +919,8 @@ MBoxResult MBoxCoreAudio::Impl::changeBus (int bus, const std::function<void (MB
     set (data, "bus", bus);
     set (data, "masterVolume", settings.getMasterVolume());
     set (data, "masterBalance", settings.getMasterBalance());
-    set (data, "metronomeVolume", settings.getMetronomeVolume());
-    set (data, "metronomeOn", settings.isMetronomeOn());
+    set (data, "metronomeVolume", settings.getClickVolume());
+    set (data, "metronomeOn", settings.isClickOn());
     emit (MBoxComAPI::Event::mixChanged, data);
     return MBoxResult::ok();
 }
@@ -1861,12 +1861,12 @@ MBoxResult MBoxCoreAudio::setBusBalance (int bus, double balance)
 
 MBoxResult MBoxCoreAudio::setMetronomeVolume (int bus, double volumeDb)
 {
-    return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setMetronomeVolume (volumeDb); });
+    return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setClickVolume (volumeDb); });
 }
 
 MBoxResult MBoxCoreAudio::setMetronomeInMix (int bus, bool on)
 {
-    return m_impl->changeBus (bus, [on] (MBoxMixBus& b) { b.setMetronomeOn (on); });
+    return m_impl->changeBus (bus, [on] (MBoxMixBus& b) { b.setClickOn (on); });
 }
 
 float MBoxCoreAudio::takeTrackPeak (int bus, int trackId)

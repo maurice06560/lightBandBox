@@ -263,9 +263,9 @@ public:
         const auto& bus = m_session.getSelectedMixBus();
 
         if (! m_volume.isMouseButtonDown())
-            m_volume.setValue (bus.getMetronomeVolume(), juce::dontSendNotification);
+            m_volume.setValue (bus.getClickVolume(), juce::dontSendNotification);
 
-        m_volumeValue.setText (UIHelpers::volumeText (bus.getMetronomeVolume()) + " in " + bus.getName(), juce::dontSendNotification);
+        m_volumeValue.setText (UIHelpers::volumeText (bus.getClickVolume()) + " in " + bus.getName(), juce::dontSendNotification);
     }
 
     void resized() override

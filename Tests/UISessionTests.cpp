@@ -209,7 +209,7 @@ public:
 
             session.selectBus (2);
             expect (session.setMetronomeInMix (false).wasOk());
-            expect (! session.getRig().m_mixBuses[1].isMetronomeOn());
+            expect (! session.getRig().m_mixBuses[1].isClickOn());
             session.selectBus (1);
 
             expect (! session.canPastePlaylist());

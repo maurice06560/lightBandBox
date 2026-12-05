@@ -36,7 +36,7 @@ std::pair<int, int> MBoxMixBus::getOutputs() const  { return m_outputs; }
 
 void MBoxMixBus::setMasterVolume (double volumeDb) noexcept     { m_masterVolume = juce::jmin (maxVolumeDb, volumeDb); }
 void MBoxMixBus::setMasterBalance (double balance) noexcept     { m_masterBalance = juce::jlimit (-1.0, 1.0, balance); }
-void MBoxMixBus::setMetronomeVolume (double volumeDb) noexcept  { m_metronome.m_volume = juce::jmin (maxVolumeDb, volumeDb); }
+void MBoxMixBus::setClickVolume (double volumeDb) noexcept      { m_clickSend.m_volume = juce::jmin (maxVolumeDb, volumeDb); }
 
 //==============================================================================
 // MBoxRig

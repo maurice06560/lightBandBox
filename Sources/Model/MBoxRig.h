@@ -8,10 +8,11 @@
 #include <utility>
 
 //==============================================================================
-// The metronome in one mix bus: its level in dB, and whether it plays there at all. Whether
-// it clicks is set per song (MetronomeState); a bus with m_on false never hears it.
+// How one mix bus hears the click (metronome and count-in): its level in dB, and whether it
+// plays there at all (a bus with m_on false never hears it). Whether the click sounds is set
+// per song (MBoxSong::getMetronomeState()), for every bus.
 //==============================================================================
-struct MBoxMetronome
+struct MBoxClickSend
 {
     double m_volume { 0.0 };
     bool m_on { true };
@@ -41,10 +42,11 @@ public:
     double getMasterVolume() const noexcept  { return m_masterVolume; }
     void setMasterBalance (double balance) noexcept;
     double getMasterBalance() const noexcept  { return m_masterBalance; }
-    void setMetronomeVolume (double volumeDb) noexcept;
-    double getMetronomeVolume() const noexcept  { return m_metronome.m_volume; }
-    void setMetronomeOn (bool on) noexcept      { m_metronome.m_on = on; }
-    bool isMetronomeOn() const noexcept         { return m_metronome.m_on; }
+    // The click send: the bus's level of the song's click, and whether it hears it at all
+    void setClickVolume (double volumeDb) noexcept;
+    double getClickVolume() const noexcept  { return m_clickSend.m_volume; }
+    void setClickOn (bool on) noexcept      { m_clickSend.m_on = on; }
+    bool isClickOn() const noexcept         { return m_clickSend.m_on; }
 
     std::vector<MBoxEffect>& getMasterEffectChain() noexcept              { return m_masterEffectChain; }
     const std::vector<MBoxEffect>& getMasterEffectChain() const noexcept  { return m_masterEffectChain; }
@@ -56,7 +58,7 @@ private:
     double m_masterVolume { 0.0 };
     double m_masterBalance { 0.0 };
     std::pair<int, int> m_outputs { 0, 1 };
-    MBoxMetronome m_metronome;
+    MBoxClickSend m_clickSend;
 };
 
 //==============================================================================
