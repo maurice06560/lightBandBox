@@ -54,6 +54,7 @@ private:
 
     ui::Label m_songTitle { {}, ui::Label::Style::Title };
     ui::Label m_songCaption { {}, ui::Label::Style::Caption };
+    ui::Label m_mixBus { {}, ui::Label::Style::Title };     // "Mixbus: <name>", right of the title
     /** The position readout. Bar, beat, division and tick each get a fixed slot sized for their widest
         value, so a field gaining a digit (a tick going 9 -> 10 -> 100) never shifts the others.
         Other text (the count-in) is shown whole, like a plain label.
