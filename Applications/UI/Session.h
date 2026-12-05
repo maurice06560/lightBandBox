@@ -255,6 +255,11 @@ public:
     // places it at start. The right locator moves to the WAV's end if that is later.
     juce::Result importWav (int trackId, const Bar& start, const juce::File& file);
     juce::Result moveWav (int trackId, const Bar& start);
+    // Moves several WAVs of the selected song in one edit (one rebuild), e.g. a WAV sync. With a
+    // right locator, also puts it back there afterwards (to undo a move that extended it).
+    // Nothing changes when one move fails.
+    juce::Result moveWavs (const std::vector<std::pair<int, Bar>>& starts, std::optional<Bar> rightLocator,
+                           const juce::String& successMessage);
 
     // Writes the data folder now (it is also saved about a second after every change)
     juce::Result saveAll();

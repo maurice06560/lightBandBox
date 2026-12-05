@@ -4,7 +4,7 @@
 TransportBar::TransportBar (Session& session)
     : m_session (session)
 {
-    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_mixerToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption,
+    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_mixerToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption, &m_mixBus,
                                                               &m_position, &m_time, &m_tempo, &m_signature,
                                                               &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption,
                                                               &m_save, &m_banks, &m_audio, &m_tuner, &m_analysis })
@@ -12,6 +12,9 @@ TransportBar::TransportBar (Session& session)
 
     for (auto* caption : { &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption })
         caption->setJustificationType (juce::Justification::centred);
+
+    m_mixBus.setJustificationType (juce::Justification::centredRight);
+    m_mixBus.setTooltip ("The mix bus the mixer shows and edits");
 
     m_browserToggle.setTooltip ("Show / hide the playlists (A or Cmd-1)");
     m_editorToggle.setTooltip ("Show / hide the editor (D or Cmd-2)");
@@ -195,7 +198,9 @@ void TransportBar::resized()
         values[i]->setBounds (column.reduced (0, 2));
     }
 
-    m_songTitle.setBounds (area.removeFromTop (area.getHeight() * 3 / 5));
+    auto titleRow = area.removeFromTop (area.getHeight() * 3 / 5);
+    m_mixBus.setBounds (titleRow.removeFromRight (juce::jmin (240, titleRow.getWidth() / 2)));
+    m_songTitle.setBounds (titleRow);
     m_songCaption.setBounds (area);
 }
 
@@ -203,6 +208,8 @@ void TransportBar::resized()
 void TransportBar::sessionChanged()
 {
     auto* song = m_session.getSelectedSong();
+
+    m_mixBus.setText ("Submix: " + m_session.getSelectedMixBus().getName(), juce::dontSendNotification);
 
     if (song != nullptr)
     {

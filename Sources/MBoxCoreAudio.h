@@ -72,6 +72,34 @@ struct MBOX_EXPORT MBoxDeviceInfo
     std::vector<std::string> m_outputNames;  // one per output channel
 };
 
+// The delay from a physical input to an output, in samples at m_sampleRate. Every path of the
+// loaded playlist is padded to the same latency, so a live input on mix bus b is heard
+// m_deviceInput + m_slotChains + m_inserts + m_masterChains[b - 1] + m_deviceOutput after it
+// reaches the interface.
+struct MBOX_EXPORT MBoxLatencyInfo
+{
+    double m_sampleRate { 0.0 };
+    // As the driver reports them: converters, safety offset and one buffer each. 0 without a device.
+    int m_deviceInput { 0 };
+    int m_deviceOutput { 0 };
+    bool m_playlistLoaded { false };    // the plugin latencies are 0 without a loaded playlist
+    int m_slotChains { 0 };             // bank slot chains, padded to the longest (or the rig's budget)
+    int m_inserts { 0 };                // physical track inserts, padded the same way
+    std::vector<int> m_masterChains;    // one per mix bus
+
+    // The whole input-to-output delay on a mix bus (1-based)
+    int getTotalSamples (int bus) const noexcept
+    {
+        const auto master = bus >= 1 && bus <= (int) m_masterChains.size() ? m_masterChains[(size_t) bus - 1] : 0;
+        return m_deviceInput + m_slotChains + m_inserts + master + m_deviceOutput;
+    }
+
+    double getTotalMilliseconds (int bus) const noexcept
+    {
+        return m_sampleRate > 0.0 ? 1000.0 * getTotalSamples (bus) / m_sampleRate : 0.0;
+    }
+};
+
 // Which effect chain an effect call refers to. Numbers are 1-based.
 struct MBOX_EXPORT MBoxEffectTarget
 {
@@ -325,6 +353,9 @@ class MBOX_EXPORT MBoxCoreAudio {
     std::vector<std::string> getAvailableDeviceTypes() const;
     std::vector<std::string> getAvailableDeviceNames (const std::string& type, bool forInput) const;
     MBoxDeviceInfo getCurrentDevice() const;
+    // The current input-to-output latency: the device's, and the loaded playlist's plugins'.
+    // Cheap (cached values), so a UI can poll it.
+    MBoxLatencyInfo getLatency() const;
     std::vector<int> getAvailableBufferSizes() const;
     // Empty names mean the type's default devices
     MBoxResult setAudioDevice (const std::string& type, const std::string& inputDevice, const std::string& outputDevice);

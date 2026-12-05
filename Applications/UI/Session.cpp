@@ -1150,6 +1150,58 @@ juce::Result Session::moveWav (int trackId, const Bar& start)
     return result;
 }
 
+juce::Result Session::moveWavs (const std::vector<std::pair<int, Bar>>& starts, std::optional<Bar> rightLocator,
+                                const juce::String& successMessage)
+{
+    return editSong ([&] (MBoxSong& song)
+                     {
+                         // Remembered first, so a failure leaves the song as it was
+                         std::vector<std::pair<int, Bar>> previous;
+                         const auto previousLocator = song.getRightLocator();
+
+                         auto restore = [&]
+                         {
+                             for (const auto& [id, start] : previous)
+                                 song.setAudioStart (id, start);
+
+                             song.setRightLocator (previousLocator);
+                         };
+
+                         for (const auto& [trackId, start] : starts)
+                         {
+                             const auto* audio = dynamic_cast<const MBoxAudioTrack*> (song.getTrack (trackId));
+
+                             if (audio == nullptr)
+                             {
+                                 restore();
+                                 return juce::Result::fail ("No audio track " + juce::String (trackId));
+                             }
+
+                             previous.emplace_back (trackId, audio->getAudioStart());
+
+                             if (auto result = song.setAudioStart (trackId, start); result.failed())
+                             {
+                                 restore();
+                                 return result;
+                             }
+                         }
+
+                         if (rightLocator.has_value())
+                         {
+                             if (auto result = song.setRightLocator (*rightLocator); result.failed())
+                             {
+                                 restore();
+                                 return result;
+                             }
+
+                             song.extendRightLocatorToAudio();   // never before the end of a WAV
+                         }
+
+                         return juce::Result::ok();
+                     },
+                     successMessage);
+}
+
 juce::Result Session::saveAll()
 {
     const auto result = toResult (m_core.save());

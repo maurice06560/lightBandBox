@@ -48,6 +48,10 @@ public:
     // Without a device: the null device's ("Input 1", "Input 2", "Output 1"...).
     juce::StringArray getChannelNames (bool input) const;
     double getSampleRate() const;
+    // The open device's input and output latency in samples, as its driver reports them when
+    // it starts (one buffer each included). 0 when running without a device. Any thread.
+    int getInputLatency() const noexcept   { return m_nullDevice != nullptr ? 0 : m_inputLatency.load(); }
+    int getOutputLatency() const noexcept  { return m_nullDevice != nullptr ? 0 : m_outputLatency.load(); }
 
     // Opens another device. Empty names mean the type's default devices, an empty type the
     // current type, and a buffer size of 0 the preferred one. Fails, leaving no device open,
@@ -102,6 +106,7 @@ private:
     std::unique_ptr<NullDevice> m_nullDevice;
 
     double m_sampleRate { 44100.0 }; // set in audioDeviceAboutToStart
+    std::atomic<int> m_inputLatency { 0 }, m_outputLatency { 0 };   // likewise
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MBoxAudioEngine)
 };

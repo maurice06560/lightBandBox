@@ -394,6 +394,8 @@ void MBoxAudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 {
     // Called before the first callback, and again whenever the device restarts (for example after a sample rate change)
     m_sampleRate = device->getCurrentSampleRate();
+    m_inputLatency = device->getInputLatencyInSamples();
+    m_outputLatency = device->getOutputLatencyInSamples();
     m_renderer.prepare (m_sampleRate);
 }
 

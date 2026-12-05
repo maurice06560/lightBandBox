@@ -75,7 +75,7 @@ ArrangementView::ArrangementView (Session& session)
 {
     m_formats.registerBasicFormats();
 
-    for (auto* c : std::initializer_list<juce::Component*> { &m_horizontal, &m_vertical, &m_addTrack, &m_removeTrack, &m_zoomCaption, &m_zoom, &m_globalLanesToggle })
+    for (auto* c : std::initializer_list<juce::Component*> { &m_horizontal, &m_vertical, &m_addTrack, &m_removeTrack, &m_zoomCaption, &m_zoom, &m_syncWavs, &m_globalLanesToggle })
         addAndMakeVisible (c);
 
     m_horizontal.addListener (this);
@@ -95,6 +95,9 @@ ArrangementView::ArrangementView (Session& session)
     m_zoom.setSliderSnapsToMousePosition (true);
     m_zoom.setTooltip ("Left: the whole song. Right: one bar.");
     m_zoom.onValueChange = [this] { setZoomProportion (m_zoom.getValue(), cursorX()); };
+
+    m_syncWavs.setTooltip ("Sync the WAVs to the grid around the edit cursor (while stopped)");
+    m_syncWavs.onClick = [this] { startWavSync(); };
 
     m_globalLanesToggle.setToggleState (m_globalLanesShown, juce::dontSendNotification);
     m_globalLanesToggle.setTooltip ("Collapse / show the Tempo and Signature lanes (G)");
@@ -121,6 +124,7 @@ void ArrangementView::sessionChanged()
     const auto unlocked = ! m_session.isEditLocked();
     m_removeTrack.setEnabled (song != nullptr && ! song->getTracks().empty() && unlocked);
     m_addTrack.setEnabled (song != nullptr && unlocked);
+    updateSyncButton();
 
     // A newly selected song opens zoomed out on the whole song; otherwise keep the zoom proportion,
     // since the song length (and so the zoom range) may have changed.
@@ -446,6 +450,8 @@ void ArrangementView::resized()
     corner.removeFromLeft (10);
     m_zoomCaption.setBounds (corner.removeFromLeft (36));
     m_globalLanesToggle.setBounds (corner.removeFromRight (24));
+    corner.removeFromRight (4);
+    m_syncWavs.setBounds (corner.removeFromRight (24));
     corner.removeFromRight (6);
     m_zoom.setBounds (corner);
 
@@ -453,6 +459,59 @@ void ArrangementView::resized()
     setZoomProportion (m_zoom.getValue(), cursorX());
     m_vertical.setBounds (getWidth() - scrollBarSize, tracksTop(), scrollBarSize, getHeight() - tracksTop() - scrollBarSize);
     updateScrollBars();
+}
+
+//==============================================================================
+void ArrangementView::updateSyncButton()
+{
+    const auto* song = m_session.getSelectedSong();
+    const auto hasWav = song != nullptr
+                     && std::any_of (song->getTracks().begin(), song->getTracks().end(), [] (const auto& track)
+                                     {
+                                         const auto* audio = dynamic_cast<const MBoxAudioTrack*> (track.get());
+                                         return audio != nullptr && audio->getLengthInFrames() > 0;
+                                     });
+
+    m_syncWavs.setEnabled (hasWav && ! m_session.isEditLocked() && m_syncPanel == nullptr);
+}
+
+void ArrangementView::startWavSync()
+{
+    auto* song = m_session.getSelectedSong();
+
+    if (song == nullptr || m_syncPanel != nullptr || ! m_session.canEdit())
+        return;
+
+    // The audible WAVs (not muted, nor silenced by a solo, in the bus shown), as the lanes grey them
+    WavSync::Request request;
+    request.m_timeline = song->getTimeline();
+    request.m_cursor = m_session.getCursor();
+
+    for (const auto& track : song->getTracks())
+        if (const auto* audio = dynamic_cast<const MBoxAudioTrack*> (track.get());
+            audio != nullptr && audio->getLengthInFrames() > 0
+            && UIHelpers::isAudible (*song, m_session.getSelectedBus(), audio->getId()))
+            request.m_tracks.push_back ({ audio->getId(), audio->getName(), wavFileFor (*audio), audio->getAudioStart(), audio->getLengthInFrames() });
+
+    if (request.m_tracks.empty())
+    {
+        m_session.setStatus ("No audible WAV to sync: unmute one first", true);
+        return;
+    }
+
+    m_syncPanel = std::make_unique<WavSyncPanel> (m_session, std::move (request));
+    m_syncPanel->onClose = [this]
+    {
+        m_syncPanel.reset();
+        updateSyncButton();
+    };
+
+    // Top of the tracks, centred over the timeline
+    const auto timeline = timelineArea();
+    const auto size = m_syncPanel->getPreferredBounds();
+    m_syncPanel->setTopLeftPosition (timeline.getCentreX() - size.getWidth() / 2, tracksTop() + 16);
+    addChildComponent (*m_syncPanel);
+    updateSyncButton();
 }
 
 void ArrangementView::setGlobalLanesShown (bool shouldShow)
