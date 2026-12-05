@@ -2000,8 +2000,8 @@ void ArrangementView::mouseDoubleClick (const juce::MouseEvent& e)
                                    [this, trackId] (const juce::String& name)
                                    {
                                        m_session.selectTrack (trackId);
-                                       m_session.editTrack ([&name] (MBoxTrack& t) { t.setName (name); return juce::Result::ok(); },
-                                                            "Track renamed to " + name);
+                                       m_session.editSong ([&name, trackId] (MBoxSong& s) { return s.renameTrack (trackId, name); },
+                                                           "Track renamed to " + name);
                                    });
             break;
         }
@@ -2039,7 +2039,15 @@ void ArrangementView::addTrack()
     {
         int newId = 0;
 
-        if (m_session.editSong ([&] (MBoxSong& s) { return s.addTrack (make(), &newId); }, message).wasOk())
+        const auto added = m_session.editSong ([&] (MBoxSong& s)
+                                               {
+                                                   auto track = make();
+                                                   track->setName (s.makeUniqueTrackName (track->getName()));
+                                                   return s.addTrack (std::move (track), &newId);
+                                               },
+                                               message);
+
+        if (added.wasOk())
             m_session.selectTrack (newId);
     };
 
@@ -2160,8 +2168,8 @@ void ArrangementView::askForPhysicalTrack()
             const auto type = (MBoxInstrumentType) juce::jmax (0, window->getComboBoxComponent ("instrument")->getSelectedId() - 1);
             const auto channel = juce::jmax (0, window->getComboBoxComponent ("input")->getSelectedItemIndex());
 
-            if (trackName.isEmpty())
-                trackName = "Input";
+            if (trackName.isEmpty() && safe->m_session.getSelectedSong() != nullptr)
+                trackName = safe->m_session.getSelectedSong()->makeUniqueTrackName ("Input");
 
             auto& session = safe->m_session;
             int newId = 0;
@@ -2171,7 +2179,7 @@ void ArrangementView::askForPhysicalTrack()
                                                      track->setPhysicalInput (channel);
                                                      return s.addTrack (std::move (track), &newId);
                                                  },
-                                                 trackName + " added on input " + juce::String (channel + 1));
+                                                 trackName + " added on input " + juce::String (channel + 1) + ", in every song of the playlist");
 
             if (! added.wasOk())
                 return;
@@ -2190,7 +2198,12 @@ void ArrangementView::removeSelectedTrack()
     if (m_session.getSelectedTrack() == nullptr)
         return;
 
-    UIHelpers::ask ("Remove track", "Remove " + m_session.getSelectedTrack()->getName() + " from this song?", { "Remove", "Cancel" },
+    // A physical track is a player of the playlist: it goes from every song
+    const auto* selected = m_session.getSelectedTrack();
+    const auto everySong = selected->getType() == TrackType::Physical;
+
+    UIHelpers::ask ("Remove track", "Remove " + selected->getName() + (everySong ? " from every song of the playlist?" : " from this song?"),
+                    { "Remove", "Cancel" },
                     [this, trackId] (int choice)
                     {
                         if (choice == 0)

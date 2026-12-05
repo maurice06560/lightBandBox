@@ -1579,7 +1579,7 @@ public:
         m_input.onChange = [this]
         {
             const auto channel = m_input.getSelectedId() - 1;
-            editPhysical ([channel] (MBoxPhysicalTrack& t) { t.setPhysicalInput (channel); }, "Input " + juce::String (channel + 1));
+            m_session.setTrackInput (m_session.getSelectedTrackId(), channel);
         };
 
         m_diOutput.setTooltip ("Sends this track's own sound (after its bankslot effects) straight to an output, before any mix");
@@ -1596,8 +1596,7 @@ public:
             juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<TrackPage> (this), output]
             {
                 if (safe != nullptr)
-                    safe->editPhysical ([output] (MBoxPhysicalTrack& t) { t.setDIOutput (output); },
-                                        output < 0 ? juce::String ("DI output off") : "DI output " + juce::String (output + 1));
+                    safe->m_session.setTrackDIOutput (safe->m_session.getSelectedTrackId(), output);
             });
         };
 
@@ -1677,15 +1676,9 @@ public:
         makeEditable (m_name, [this] (const juce::String& text)
         {
             const auto name = text.trim();
-            m_session.editTrack ([name] (MBoxTrack& t)
-                                 {
-                                     if (name.isEmpty())
-                                         return juce::Result::fail ("A track needs a name");
-
-                                     t.setName (name);
-                                     return juce::Result::ok();
-                                 },
-                                 "Track renamed to " + name);
+            const auto trackId = m_session.getSelectedTrackId();
+            m_session.editSong ([name, trackId] (MBoxSong& s) { return s.renameTrack (trackId, name); },
+                                "Track renamed to " + name);
         });
 
         makeEditable (m_volume, [this] (const juce::String& text)
@@ -2021,20 +2014,6 @@ private:
     static constexpr int firstOutputId = 1;
     static constexpr const char* notConnected = "  (not connected)";
 
-    void editPhysical (const std::function<void (MBoxPhysicalTrack&)>& edit, const juce::String& message)
-    {
-        m_session.editTrack ([&edit] (MBoxTrack& t)
-                             {
-                                 auto* physical = dynamic_cast<MBoxPhysicalTrack*> (&t);
-
-                                 if (physical == nullptr)
-                                     return juce::Result::fail ("Not a physical track");
-
-                                 edit (*physical);
-                                 return juce::Result::ok();
-                             },
-                             message);
-    }
 
     void chooseWav()
     {

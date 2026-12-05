@@ -65,7 +65,8 @@ namespace MBoxComAPI
         // params: position ("bar.beat.division.tick"). Plays the selected song from there
         constexpr const char* playFrom = "playFrom";
         // params: bus. result: tracks: [{trackId, name, type, volume, balance, mute, solo}],
-        // physical tracks also with monitor (bool), audio and physical tracks with instrument
+        // physical tracks also with monitor (bool), input and diOutput (1-based, diOutput 0 for
+        // none), audio and physical tracks with instrument
         constexpr const char* getMix = "getMix";
         // params: bus, track, and volume (dB) / balance (-1..1) / mute (bool) / solo (bool)
         constexpr const char* setTrackVolume = "setTrackVolume";
@@ -75,6 +76,11 @@ namespace MBoxComAPI
         // params: track, on (bool). Input monitoring of a physical track of the selected song
         // (every bus): its input is also heard while stopped or paused
         constexpr const char* setTrackMonitor = "setTrackMonitor";
+        // params: track, input (1-based) / output (1-based, 0 for none). The device input and
+        // DI output of a physical track of the selected song: they belong to its player, so
+        // they change in every song of the playlist. Applied live, without a rebuild.
+        constexpr const char* setTrackInput = "setTrackInput";
+        constexpr const char* setTrackDIOutput = "setTrackDIOutput";
         // params: track, instrument ("kick", "cleanGuitar", ... or "unknown" for generic). The
         // instrument of an audio or physical track of the selected song, for the analysis
         constexpr const char* setTrackInstrument = "setTrackInstrument";
@@ -194,7 +200,8 @@ namespace MBoxComAPI
         // playlist, song
         constexpr const char* songChanged = "songChanged";
         // bus, and the changed track or bus values; or track and monitor (no bus) after
-        // setTrackMonitor; or track and instrument after setTrackInstrument
+        // setTrackMonitor; track and input / diOutput after setTrackInput / setTrackDIOutput;
+        // or track and instrument after setTrackInstrument
         constexpr const char* mixChanged = "mixChanged";
         // the device's type, input, output, bufferSize, sampleRate
         constexpr const char* deviceChanged = "deviceChanged";

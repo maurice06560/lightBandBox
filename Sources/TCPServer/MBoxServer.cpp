@@ -985,6 +985,17 @@ namespace
             return Outcome::from (core.setTrackMonitor (track, on));
         }
 
+        if (method == M::setTrackInput || method == M::setTrackDIOutput)
+        {
+            const auto input = method == M::setTrackInput;
+            int track = 0, channel = 0;
+
+            if (! getInt (params, "track", track) || ! getInt (params, input ? "input" : "output", channel))
+                return badParameters (input ? "track and input" : "track and output");
+
+            return Outcome::from (input ? core.setTrackInput (track, channel) : core.setTrackDIOutput (track, channel));
+        }
+
         if (method == M::setBusVolume || method == M::setBusBalance || method == M::setMetronomeVolume)
         {
             int bus = 0;

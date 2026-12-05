@@ -35,19 +35,23 @@ MBoxCoreAudio (exported; std:: types only)
 └── Impl
     ├── MBoxStorage                      the JSON data folder
     ├── MBoxPlaylist (n)                 ordered, names unique ignoring case
+    │   ├── MBoxPlaylistTrack (n)        the players: name, input, DI output, monitor, instrument
     │   └── MBoxSong (n)                 ordered, names unique ignoring case
-    │       ├── MBoxTrack (n, max 16)    MBoxAudioTrack | MBoxPhysicalTrack | MBoxInfoTrack
+    │       ├── MBoxTrack (n, max 16)    MBoxAudioTrack | MBoxPhysicalTrack | MBoxInfoTrack ...
+    │       │                            names unique ignoring case
     │       └── MBoxTrackMix (one per track, per mix bus)  ──by m_trackId──> MBoxTrack
     ├── MBoxRig                          rack-wide
     │   ├── MBoxMixBus (3)               outputs, master section, MBoxClickSend
     │   ├── MBoxDeviceSettings, MBoxDmxSettings
-    │   └── m_insertLatencyBudget        the least latency the inserts are padded to (samples)
+    │   ├── m_insertLatencyBudget        the least latency the inserts are padded to (samples)
+    │   └── m_slotLatencyBudget          the least latency the bankslot chains are padded to
     ├── MBoxBanks = MBoxBank (5)         rack-wide
     │   └── MBoxBankSlot (5)             a mono effect chain: MBoxEffect (n)
     ├── MBoxPluginHost, MBoxAudioClipCache, MBoxAudioEngine (MBoxRenderer), MBoxServer
     └── the loaded playlist's runtime player (see "Runtime objects")
 
 MBoxPhysicalTrack ── slot automation (Bar, MBoxSlotRef) ──> MBoxBankSlot
+MBoxPhysicalTrack ── m_playerId ──> MBoxPlaylistTrack (one per player in every song)
 ```
 
 Model classes are plain data, edited on the message thread. The audio thread never reads them:
@@ -88,6 +92,17 @@ once, so no error builds up. It is immutable, so the audio thread can share it.
 ```cpp
 juce::String                           m_name;
 std::vector<std::unique_ptr<MBoxSong>> m_songs;
+std::vector<MBoxPlaylistTrack>         m_players;
+
+struct MBoxPlaylistTrack        // a player: a musician's live input, for the whole playlist
+{
+    int m_id;                   // unique in the playlist, the runtime strip's key
+    juce::String m_name;
+    int m_physicalInput { 0 };  // 0-based input channel
+    int m_DIOutput { -1 };      // 0-based output channel, -1 for none
+    bool m_monitored { false };
+    MBoxInstrumentType m_instrumentType { MBoxInstrumentType::Unknown };
+};
 ```
 
 `addSong`, `removeSong`, `renameSong`, `moveSong` (0-based), `rename`, `getSongInstance`,
@@ -95,6 +110,25 @@ std::vector<std::unique_ptr<MBoxSong>> m_songs;
 over 64 characters, characters invalid on Windows, macOS or Linux, leading or trailing spaces,
 a trailing dot and reserved Windows names. A song belongs to one playlist; `copyPlaylist` makes
 deep copies, WAV files included.
+
+Players: where an instrument is plugged in, and where its DI goes, is the same for the whole
+set. Invariant: every song has exactly one physical track per player (`m_playerId`), carrying
+the player's name, input, DI output, monitoring and instrument, and no other physical track.
+The song's own part of it is its slot automation and its inserts (in the song's mixes).
+
+- `addPlayer`, `removePlayer`, `renamePlayer`, `setPlayerInput`, `setPlayerDIOutput`,
+  `setPlayerMonitored`, `setPlayerInstrument` edit a player in every song. A player's name
+  can't be one any song's track already has.
+- `applySongEdit (song)`: after a song was edited directly, an edit of a physical track applies
+  to the playlist: a new physical track becomes a player every song gets, one removed is removed
+  from every song, a changed setting goes to every song. What can't be applied is undone in the
+  song. `MBoxCoreAudio::songChanged` calls it (and so does every load, for edits made without
+  `songChanged`).
+- A new song gets every player's track. Players aren't stored on their own: each song's
+  `track.json` keeps its physical tracks with their settings, and loading rebuilds the players
+  from them, matching names ignoring case. Where songs disagree (files written before players
+  existed), the value most songs have wins, the earliest song on a tie; a song lacking a player
+  gets its track (another kind of track with that name is renamed with a number).
 
 ## MBoxSong
 
@@ -178,7 +212,10 @@ struct MBoxDmxCue                              // one channel of one universe
 
 - A physical track's input goes through the bank slot active at the playhead: the last entry
   at or before it, or the first entry before any. Then to its DI output (if any), then to the
-  mixes.
+  mixes. Its name, input, DI output, monitoring and instrument are its player's (see
+  `MBoxPlaylist`); its slot automation is the song's.
+- Track names are unique within a song, ignoring case (`addTrack` and `renameTrack` refuse a
+  duplicate; `makeUniqueTrackName` adds a number). Files with duplicates load with a number added.
 - The instrument (`m_instrumentType`, saved as `instrument`, e.g. `"kick"`, only when not
   `unknown`): what an audio or physical track plays. The analysis measures the track's capture
   points with that instrument's profiles (`Docs/AnalysisUIPlan.md`); audio is unaffected. A
@@ -334,15 +371,16 @@ changed, so it saves and updates the running player:
 
 | Call | After changing | Effect on the loaded playlist |
 |---|---|---|
-| `songChanged (playlist, song)` | one song: tracks, cues, locators, grids, inserts, song end | rebuilds that song only (see below) |
+| `songChanged (playlist, song)` | one song: tracks, cues, locators, grids, inserts, song end | rebuilds that song only (see below); a physical track added or removed changes the players, and every song is rebuilt on the running player |
 | `metronomeChanged (playlist, song)` | a song's metronome state | applied live, no rebuild |
 | `rigChanged()` | buses, master chains, device | rebuilds the playlist |
 | `banksChanged()` | banks and slot chains | rebuilds the playlist |
 | `effectChanged (target, effect)` | a running plugin's settings | saved; no rebuild |
 
-Live values (track volume, balance, mute, solo; bus master volume and balance; metronome volume
-and on/off per bus; effect bypass and parameters) go to the model and the running player at
-once.
+Live values (track volume, balance, mute, solo; a player's input, DI output and monitoring
+through `setTrackInput`, `setTrackDIOutput`, `setTrackMonitor`; bus master volume and balance;
+metronome volume and on/off per bus; effect bypass and parameters) go to the model and the
+running player at once.
 
 ## Runtime objects (`Sources/Audio/MBoxSongPlayer.h`)
 
@@ -353,7 +391,7 @@ model, and the renderer swaps it in with one atomic pointer between audio blocks
 struct MBoxPlaylistPlayer
 {
     std::vector<std::shared_ptr<MBoxSongPlayer>> m_songs;
-    std::map<std::pair<int, int>, std::shared_ptr<MBoxLiveInput>> m_liveInputs;   // (input, n-th on it in a song)
+    std::map<int, std::shared_ptr<MBoxPlayerStrip>> m_strips;   // one per player, by player id
     std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_masterChains;
     int m_maxSlotLatency, m_maxInsertLatency, m_totalLatency;
 };
@@ -369,8 +407,16 @@ struct MBoxSongPlayer
                                    // the info clicks, the MIDI events (frames, port index), the
                                    // DMX cues per channel, and per bus its inserts
                                    // (MBoxEffectChain) and mix state (atomics); physical
-                                   // tracks also a monitor state (MBoxMonitorState, live)
+                                   // tracks point at their player's strip
     int m_dmxUniverses;            // the highest universe its DMX tracks drive
+};
+
+struct MBoxPlayerStrip           // a player's runtime part, shared by every song
+{
+    int m_playerId;
+    std::atomic<int> m_input, m_diOutput;   // live: no rebuild to switch
+    MBoxLiveInput m_liveInput;              // the slot chains of every song
+    MBoxMonitorState m_monitor;             // live
 };
 ```
 
@@ -379,8 +425,11 @@ struct MBoxSongPlayer
 - Every plugin chain is created (on the message thread), prepared and warmed up at load, so the
   first use in a show makes no noise. Plugin latency is compensated: every path (WAVs, live
   inputs, clicks) is padded to `m_totalLatency`.
-- Live inputs are shared by all the songs, so an instrument's chain keeps running across songs.
-  A slot switch crossfades over 10 ms, and the old chain's tail rings out.
+- A player's strip is shared by all the songs, so an instrument's chain keeps running across
+  songs. A slot switch crossfades over 10 ms, and the old chain's tail rings out. Switching the
+  player's input or DI output only stores an atomic: the renderer crossfades from the old
+  channel to the new one over 10 ms, without a rebuild. The device inputs themselves need no
+  object of their own: the renderer meters them and hands the tuner its input.
 - MIDI and DMX run on the same frame clock, as heard (latency included), and nothing touches a
   device or the network on the audio thread. The renderer queues MIDI messages in a lock-free
   FIFO that `MBoxMidiSender` drains every millisecond to the MIDI output devices (opened by
@@ -388,13 +437,22 @@ struct MBoxSongPlayer
   paused (and at once after a jump) into a triple buffer; `MBoxDmxSender` sends the latest one
   40 times per second to the outputs (Art-Net for now: `MBoxDmxOutput` is the interface for
   the rack's future DMX controller).
-- `songChanged` rebuilds only that song's player, sharing the other songs, the live inputs and
+- `songChanged` rebuilds only that song's player, sharing the other songs, the strips and
   the master chains with the running player. Tracks keep their running inserts and mix state
-  when their plugins are unchanged (same plugins, order and bypass). It falls back to a full
-  rebuild when a new chain is longer than the playlist's latency, or a physical track needs a
-  bank slot its live input doesn't run yet. The inserts' padding (`m_maxInsertLatency`) is at
-  least the rig's `m_insertLatencyBudget` (0 by default), so a new latent insert that fits in
-  it only rebuilds its song, at the cost of that much latency on every live input.
+  when their plugins are unchanged (same plugins, order and bypass). When players were added or
+  removed, every song is rebuilt that way (`rebuildSongPlayers`): a new player gets a strip
+  with only its dry chain (no plugin to create or warm up), a removed one's strip is dropped.
+- When a song switches a player to a bank slot its strip doesn't run yet, the rebuild creates,
+  prepares and warms up that one chain, then adds it to the running strip: `MBoxLiveInput` keeps
+  its chains in a fixed array (every bank slot plus the dry chain) whose count is an atomic, so
+  a chain is added while the audio thread runs, without a lock on its side. If the player built
+  on it is never published, the strip just keeps an unused chain.
+- A rebuild falls back to a full one when a new insert or slot chain is longer than the
+  latency the playlist is padded to, or the song list changed. The inserts' padding
+  (`m_maxInsertLatency`) is at least the rig's `m_insertLatencyBudget`, and the slot chains'
+  (`m_maxSlotLatency`) at least its `m_slotLatencyBudget` (both 0 by default, set in the UI's
+  audio panel), so a new latent plugin that fits only rebuilds its song, at the cost of that
+  much latency: on every live input for the inserts' budget, on every path for the slots'.
 
 ## Transport rules
 

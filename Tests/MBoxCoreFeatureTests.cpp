@@ -1,5 +1,6 @@
 #include "MBoxTestUtilities.h"
 #include "TCPServer/MBoxServer.h"
+#include "Audio/MBoxAudioEngine.h"
 
 //==============================================================================
 // The API added for the UI (UIPortPlan step 4), through MBoxCoreAudio with the null device:
@@ -194,6 +195,74 @@ public:
                 expect (request ("{\"id\":5,\"method\":\"playFrom\",\"params\":{\"position\":\"1.3.1.0\"}}").hasProperty ("result"));
                 expect (core.stop().wasOk());
             }
+
+            beginTest ("Players: an input or DI switch is live in every song, a new player keeps the running strips");
+            {
+                expect (core.addPlaylist ("Band").wasOk());
+                expect (core.addSong ("Band", "One").wasOk());
+                expect (core.addSong ("Band", "Two").wasOk());
+
+                // Added in song One: song Two gets it too
+                auto* one = core.getSongInstance ("Band", "One");
+                auto guitar = std::make_unique<MBoxPhysicalTrack> (0, "Guitar");
+                guitar->setPhysicalInput (1);
+                int guitarTrack = 0;
+                expect (one->addTrack (std::move (guitar), &guitarTrack).wasOk());
+                expect (core.songChanged ("Band", "One").wasOk());
+                auto* two = dynamic_cast<MBoxPhysicalTrack*> (core.getSongInstance ("Band", "Two")->findTrack ("Guitar"));
+                expect (two != nullptr);
+
+                expect (core.selectSong ("Band", "One").wasOk());
+                expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading && core.getTransportInfo().m_song == "One"; }));
+                auto& renderer = core.getAudioEngine()->getRenderer();
+                auto* loaded = renderer.getPublishedPlayer();
+                expect (loaded != nullptr);
+                expectEquals ((int) loaded->m_strips.size(), 1);
+                auto strip = loaded->m_strips.begin()->second;
+
+                // Switched live: the same player stays published
+                expect (core.setTrackInput (guitarTrack, 2).wasOk());
+                expect (core.setTrackDIOutput (guitarTrack, 7).wasOk());
+                expect (! core.setTrackInput (guitarTrack, 0).wasOk());
+                expect (! core.setTrackInput (999, 1).wasOk());
+                expectEquals (strip->m_input.load(), 1);
+                expectEquals (strip->m_diOutput.load(), 6);
+                expectEquals (two->getPhysicalInput(), 1);
+                expectEquals (two->getDIOutput(), 6);
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+                expect (renderer.getPublishedPlayer() == loaded);
+                expect (! core.getTransportInfo().m_loading);
+
+                const auto mix = juce::JSON::parse (core.getMixJson (1));
+                expectEquals ((int) mix[0]["input"], 2);
+                expectEquals ((int) mix[0]["diOutput"], 7);
+
+                // Over TCP too
+                MBoxServer server (core);
+                bool hello = true;
+                auto request = [&] (const juce::String& line) { return juce::JSON::parse (server.handleRequestLine (line, hello)); };
+                expect (request ("{\"id\":7,\"method\":\"setTrackInput\",\"params\":{\"track\":" + juce::String (guitarTrack) + ",\"input\":1}}").hasProperty ("result"));
+                expect (request ("{\"id\":8,\"method\":\"setTrackDIOutput\",\"params\":{\"track\":" + juce::String (guitarTrack) + ",\"output\":0}}").hasProperty ("result"));
+                expectEquals (strip->m_input.load(), 0);
+                expectEquals (strip->m_diOutput.load(), -1);
+
+                // A new player: every song is rebuilt on the running player, keeping its strip
+                expect (core.getSongInstance ("Band", "Two")->addTrack (std::make_unique<MBoxPhysicalTrack> (0, "Bass")).wasOk());
+                expect (core.songChanged ("Band", "Two").wasOk());
+                expect (one->findTrack ("Bass") != nullptr);
+                expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading && renderer.getPublishedPlayer() != loaded; }));
+                auto* rebuilt = renderer.getPublishedPlayer();
+                expectEquals ((int) rebuilt->m_strips.size(), 2);
+                expect (rebuilt->m_strips.count (strip->m_playerId) == 1 && rebuilt->m_strips.at (strip->m_playerId) == strip);
+
+                // The same name as another song's track can't be a player
+                expect (one->addTrack (std::make_unique<MBoxAudioTrack> (0, "Loop")).wasOk());
+                expect (core.songChanged ("Band", "One").wasOk());
+                expect (core.getSongInstance ("Band", "Two")->addTrack (std::make_unique<MBoxPhysicalTrack> (0, "loop")).wasOk());
+                expect (! core.songChanged ("Band", "Two").wasOk());
+                expect (core.getSongInstance ("Band", "Two")->findTrack ("loop") == nullptr);
+                expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading; }));
+            }
         }
 
         beginTest ("The click per mix and edited effect states are saved");
@@ -203,7 +272,17 @@ public:
             expect (core.getRig()->m_mixBuses[1].isClickOn());
             expect (! core.getRig()->m_mixBuses[0].isClickOn());
             expectEquals ((int) core.getBanks()[0].m_bankSlots[0].m_effectChain.front().m_state.getSize(), 3);
-            expect (core.getPlaylistNames() == std::vector<std::string> { "Set", "Set copy", "Clicks", "Clicks 2" });
+            expect (core.getPlaylistNames() == std::vector<std::string> { "Set", "Set copy", "Clicks", "Clicks 2", "Band" });
+
+            // The players come back from the songs' physical tracks
+            for (const auto* songName : { "One", "Two" })
+            {
+                auto* song = core.getSongInstance ("Band", songName);
+                auto* guitar = dynamic_cast<MBoxPhysicalTrack*> (song->findTrack ("Guitar"));
+                expect (guitar != nullptr && guitar->getPlayerId() != 0);
+                expectEquals (guitar->getPhysicalInput(), 0);
+                expect (song->findTrack ("Bass") != nullptr);
+            }
         }
     }
 };

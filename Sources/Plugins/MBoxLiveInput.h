@@ -3,6 +3,9 @@
 #include "MBoxEffectChain.h"
 #include "../Model/MBoxBank.h"
 
+#include <array>
+#include <atomic>
+#include <mutex>
 #include <optional>
 
 //==============================================================================
@@ -17,13 +20,22 @@
 //   rung out (the plugin's reported tail, at least 1 s, at most 10 s), so a reverb or delay
 //   from the previous slot decays naturally instead of being cut.
 // The first slot used after prepare() starts at full level, without a fade.
+//
+// Chains are only ever added, up to maxChains (every bank slot, plus the dry chain), in a
+// fixed array whose count is an atomic: a rebuild can add a prepared, warmed-up chain while
+// the audio thread runs process(), without a lock on the audio side.
 //==============================================================================
 class MBoxLiveInput
 {
 public:
     MBoxLiveInput();
 
-    // Adds the chain for a slot. Call before prepare().
+    static constexpr int maxChains = numberOfBanks * numberOfSlotsPerBanks + 1;
+
+    // Adds the chain for a slot (ignored when the slot already has one). Before prepare(), on a
+    // live input not yet handed to the audio thread; or on a running one, with a chain already
+    // prepared, padded to the others' latency and warmed up: the audio thread can use it at
+    // once. Any thread but the audio thread.
     void addSlotChain (const MBoxSlotRef& slot, std::unique_ptr<MBoxEffectChain> chain);
     MBoxEffectChain* getSlotChain (const MBoxSlotRef& slot) const;
     std::vector<MBoxEffectChain*> getAllChains() const;
@@ -53,8 +65,11 @@ private:
     };
 
     int findEntry (const std::optional<MBoxSlotRef>& slot) const noexcept;
+    int numEntries() const noexcept  { return m_numEntries.load (std::memory_order_acquire); }
 
-    std::vector<Entry> m_entries;  // m_entries[0] is the dry chain
+    std::array<Entry, (size_t) maxChains> m_entries;  // m_entries[0] is the dry chain
+    std::atomic<int> m_numEntries { 0 };              // written after the entry it publishes
+    std::mutex m_addLock;                             // between the threads adding chains
     int m_active { -1 };
     double m_sampleRate { 44100.0 };
     int m_fadeFrames { 441 };

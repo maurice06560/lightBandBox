@@ -90,6 +90,8 @@ public:
             physical->setPhysicalInput (1);
             physical->setDIOutput (6);
             playlist.getSongInstance ("Song")->addTrack (std::move (physical));
+            bool playersChanged = false;
+            expect (playlist.applySongEdit (*playlist.getSongInstance ("Song"), playersChanged).wasOk());
 
             MBoxAudioClipCache clips;
             const auto banks = createDefaultBanks();

@@ -52,6 +52,39 @@ struct MBoxMonitorState
 };
 
 //==============================================================================
+// The runtime part of a player (MBoxPlaylistTrack): its live input (the slot chains of every
+// song), the device input it reads, the output its DI goes to, and its input monitoring. One
+// per player, shared by every song of the playlist player and by the players a rebuild makes,
+// so a running chain keeps going through a swap.
+//
+// The input and DI output are atomics the message thread writes (MBoxCoreAudio::setTrackInput
+// and setTrackDIOutput): no rebuild. The audio thread crossfades from the previous input or
+// output to the new one over a short fade, so a switch doesn't click.
+//==============================================================================
+struct MBoxPlayerStrip
+{
+    explicit MBoxPlayerStrip (const MBoxPlaylistTrack& player)
+        : m_playerId (player.m_id), m_input (player.m_physicalInput), m_diOutput (player.m_DIOutput),
+          m_currentInput (player.m_physicalInput), m_currentDIOutput (player.m_DIOutput)
+    {
+        m_monitor.m_on = player.m_monitored;
+    }
+
+    const int m_playerId;
+    std::atomic<int> m_input;     // 0-based device input
+    std::atomic<int> m_diOutput;  // 0-based device output, -1 for none
+    MBoxLiveInput m_liveInput;
+    MBoxMonitorState m_monitor;
+
+    // Audio thread only: the input and DI output in use, the ones being faded out, and the
+    // frames left of each fade
+    int m_currentInput, m_previousInput { -1 }, m_inputFadeRemaining { 0 };
+    int m_currentDIOutput, m_previousDIOutput { -1 }, m_diFadeRemaining { 0 };
+
+    JUCE_DECLARE_NON_COPYABLE (MBoxPlayerStrip)
+};
+
+//==============================================================================
 // Everything the audio thread needs to play one song, built from a snapshot of the model by
 // buildPlaylistPlayer(). All positions are frames from the start of bar 1 (44100 Hz).
 // Apart from the mix, monitor and metronome states, nothing in it changes once it's handed
@@ -68,13 +101,10 @@ struct MBoxSongPlayer
         std::shared_ptr<const MBoxAudioClip> m_clip;
         std::int64_t m_startFrame { 0 };
 
-        // Physical tracks
-        int m_physicalInput { -1 };
-        int m_diOutput { -1 };
-        MBoxLiveInput* m_liveInput { nullptr };                          // shared by the playlist player
+        // Physical tracks: the player's strip (owned by the playlist player) and this song's
+        // slot automation
+        MBoxPlayerStrip* m_strip { nullptr };
         std::vector<std::pair<std::int64_t, MBoxSlotRef>> m_slotChanges;  // sorted by frame
-        // Shared with the players a single-song rebuild makes, like the mix states
-        std::shared_ptr<MBoxMonitorState> m_monitor;
 
         // Info tracks
         std::vector<MBoxClickEvent> m_infoClicks;
@@ -156,9 +186,9 @@ struct MBoxPlaylistPlayer
 {
     juce::String m_playlistName;
     std::vector<std::shared_ptr<MBoxSongPlayer>> m_songs;
-    // Shared by every song, keyed by (input channel, n-th physical track on that input within
-    // a song), so a chain keeps running across songs
-    std::map<std::pair<int, int>, std::shared_ptr<MBoxLiveInput>> m_liveInputs;
+    // One per player of the playlist, keyed by player id, shared by every song so a chain
+    // keeps running across songs
+    std::map<int, std::shared_ptr<MBoxPlayerStrip>> m_strips;
     std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_masterChains;
     int m_maxSlotLatency { 0 };     // the live inputs' slot chains are padded to this
     int m_maxInsertLatency { 0 };   // the inserts are padded so each path totals m_totalLatency
@@ -193,15 +223,24 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
                                                          const MBoxPlayerBuildContext& context,
                                                          juce::String& error);
 
-// Rebuilds only one song of a playlist snapshot, on top of a copy of the running player
-// (base), after an edit of that song alone (tracks, cues, locators, tempo, inserts...). The
-// other songs, the live inputs and the master chains are shared with the running player. A
-// track keeps its running inserts and mix state when its inserts' plugins are the same (same
-// plugins in the same order, same bypass: the running plugins hold their current state); only
-// new chains are created, prepared and warmed up. The running parts are only read.
-// Returns nullptr with an empty error when it can't (the songs differ, a new chain is longer
-// than the latency the playlist is padded to, or a live input lacks a bank slot): do a full
+// Rebuilds some songs of a playlist snapshot (every song when songNames is empty), on top of a
+// copy of the running player (base), after an edit of those songs alone (tracks, cues,
+// locators, tempo, inserts, players added or removed...). The other songs, the strips and the
+// master chains are shared with the running player. A track keeps its running inserts and mix
+// state when its inserts' plugins are the same (same plugins in the same order, same bypass:
+// the running plugins hold their current state); only new chains are created, prepared and
+// warmed up. A new player gets a new strip; the strips of removed players are dropped. A
+// running strip lacking a bank slot a song now switches to gets that slot's chain, created,
+// prepared and warmed up here, then added to it (MBoxLiveInput::addSlotChain): the only change
+// made to the running parts, which are otherwise only read.
+// Returns nullptr with an empty error when it can't (the songs differ, or a new insert or slot
+// chain is longer than the latency the playlist is padded to: see the rig's budgets): do a full
 // build then. Returns nullptr with an error on failure or cancellation.
+std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& playlist, const juce::StringArray& songNames,
+                                                        MBoxPlaylistPlayer base, const MBoxPlayerBuildContext& context,
+                                                        juce::String& error);
+
+// rebuildSongPlayers for one song
 std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playlist, const juce::String& songName,
                                                        MBoxPlaylistPlayer base, const MBoxPlayerBuildContext& context,
                                                        juce::String& error);

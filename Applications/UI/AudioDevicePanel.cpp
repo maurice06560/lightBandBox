@@ -87,10 +87,12 @@ private:
 AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
 {
     m_list = std::make_unique<DeviceList> (*this);
+    m_listViewport.setViewedComponent (m_list.get(), false);
+    m_listViewport.setScrollBarsShown (true, false);
     addAndMakeVisible (m_panel);
 
     for (auto* c : std::initializer_list<juce::Component*> { &m_outputCaption, &m_output, &m_inputCaption, &m_input, &m_bufferCaption,
-                                                              &m_buffer, &m_budgetCaption, &m_budget, &m_details, &m_listHeading, m_list.get(), &m_rescan,
+                                                              &m_buffer, &m_budgetCaption, &m_budget, &m_slotBudgetCaption, &m_slotBudget, &m_details, &m_listHeading, &m_listViewport, &m_rescan,
                                                               &m_dmxHeading, &m_artNetCaption, &m_artNet, &m_blackout })
         m_panel.addAndMakeVisible (c);
 
@@ -142,6 +144,22 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
         refresh();
     };
 
+    m_slotBudget.setTooltip ("Latency budget of the bankslot chains. Room for a latent plugin means switching a player to a "
+                             "bankslot it doesn't use yet rebuilds only its song, not the whole playlist. "
+                             "Everything (live inputs, WAVs, clicks) is delayed by that much.");
+    m_slotBudget.onChange = [this]
+    {
+        const auto budget = m_slotBudget.getSelectedId() - 1;   // ids are budget + 1
+
+        if (budget < 0 || budget == m_session.getRig().m_slotLatencyBudget)
+            return;
+
+        m_session.editRig ([budget] (MBoxRig& rig) { rig.m_slotLatencyBudget = budget; return juce::Result::ok(); },
+                           budget == 0 ? juce::String ("No bankslot latency budget")
+                                       : "Bankslot latency budget " + juce::String (budget) + " samples");
+        refresh();
+    };
+
     m_rescan.onClick = [this] { refresh(); };
     m_buffer.setTooltip ("Smaller buffers lower the latency of live inputs, and load the CPU more");
     m_buffer.onChange = [this]
@@ -162,7 +180,7 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
         refresh();
     };
     m_session.addListener (this);
-    setSize (580, 660);
+    setSize (580, 694);
     refresh();
 }
 
@@ -179,6 +197,7 @@ void AudioDevicePanel::sessionChanged()
     m_list->setAlpha (unlocked ? 1.0f : 0.45f);   // greyed while playback locks device changes
     m_buffer.setEnabled (unlocked);
     m_budget.setEnabled (unlocked);
+    m_slotBudget.setEnabled (unlocked);
     m_artNet.setEnabled (unlocked);
     m_blackout.setEnabled (unlocked);
     m_listHeading.setText (unlocked ? "Available devices: click one to use it" : "Available devices: stop playback to switch",
@@ -206,21 +225,8 @@ void AudioDevicePanel::refresh()
 
     m_buffer.setSelectedId (current.m_bufferSize, juce::dontSendNotification);
 
-    // The budgets, with what they last; a saved value off the list is shown too
-    const auto budget = m_session.getRig().m_insertLatencyBudget;
-    std::vector<int> budgets { 0, 64, 128, 256, 512 };
-
-    if (std::find (budgets.begin(), budgets.end(), budget) == budgets.end())
-        budgets.insert (std::upper_bound (budgets.begin(), budgets.end(), budget), budget);
-
-    m_budget.clear (juce::dontSendNotification);
-
-    for (auto size : budgets)
-        m_budget.addItem (size == 0 ? juce::String ("No budget (plugins only)")
-                                    : juce::String (size) + " samples  (" + juce::String (1000.0 * size / rate, 1) + " ms)",
-                          size + 1);
-
-    m_budget.setSelectedId (budget + 1, juce::dontSendNotification);
+    fillBudgets (m_budget, m_session.getRig().m_insertLatencyBudget, rate);
+    fillBudgets (m_slotBudget, m_session.getRig().m_slotLatencyBudget, rate);
 
     const auto& dmx = m_session.getRig().m_dmx;
     m_artNet.setText (dmx.m_artNetAddress.isEmpty() ? juce::String ("Off") : dmx.m_artNetAddress, juce::dontSendNotification);
@@ -250,6 +256,7 @@ void AudioDevicePanel::refresh()
     }
 
     m_list->setDevices (std::move (devices), current);
+    resized();   // the list's height changed: the viewport decides whether it needs a scroll bar
 }
 
 void AudioDevicePanel::resized()
@@ -279,6 +286,13 @@ void AudioDevicePanel::resized()
         area.removeFromTop (6);
     }
 
+    {
+        auto row = area.removeFromTop (28);
+        m_slotBudgetCaption.setBounds (row.removeFromLeft (70));
+        m_slotBudget.setBounds (row.removeFromLeft (220));
+        area.removeFromTop (6);
+    }
+
     m_details.setBounds (area.removeFromTop (22));
     area.removeFromTop (12);
 
@@ -297,5 +311,27 @@ void AudioDevicePanel::resized()
     m_rescan.setBounds (heading.removeFromRight (90));
     m_listHeading.setBounds (heading);
     area.removeFromTop (6);
-    m_list->setBounds (area.withHeight (juce::jmin (area.getHeight(), m_list->getHeight())));
+    // The list keeps the height of all its rows; the viewport shows what fits and scrolls the rest
+    m_listViewport.setBounds (area);
+    m_list->setSize (area.getWidth() - (m_list->getHeight() > area.getHeight() ? m_listViewport.getScrollBarThickness() : 0),
+                     m_list->getHeight());
+}
+
+//==============================================================================
+// The budgets, with what they last; a saved value off the list is shown too
+void AudioDevicePanel::fillBudgets (juce::ComboBox& box, int value, double sampleRate)
+{
+    std::vector<int> budgets { 0, 64, 128, 256, 512 };
+
+    if (std::find (budgets.begin(), budgets.end(), value) == budgets.end())
+        budgets.insert (std::upper_bound (budgets.begin(), budgets.end(), value), value);
+
+    box.clear (juce::dontSendNotification);
+
+    for (auto size : budgets)
+        box.addItem (size == 0 ? juce::String ("No budget (plugins only)")
+                               : juce::String (size) + " samples  (" + juce::String (1000.0 * size / sampleRate, 1) + " ms)",
+                     size + 1);
+
+    box.setSelectedId (value + 1, juce::dontSendNotification);
 }

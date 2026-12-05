@@ -60,6 +60,12 @@ namespace
 
     constexpr const char* analysisBlocksChanges = "An analysis is capturing: wait for it to finish, or cancel it";
 
+    // startLoad's changedSong for "every song changed" (a song name can't contain '*')
+    const juce::String allSongsChanged { "*" };
+
+    // The highest device input or output number a player can use
+    constexpr int maxDeviceChannels = 256;
+
     // A fingerprint of a plugin state (FNV-1a, 64 bits), to tell whether two sessions used the
     // same settings without storing the state itself
     juce::String stateHash (const juce::MemoryBlock& state)
@@ -172,6 +178,9 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     void rebuildIfLoaded (const juce::String& playlistName);
     void rebuildSongIfLoaded (const juce::String& playlistName, const juce::String& songName);
     void pushMetronomeStates();
+    void pushPlayerSettings();
+    // The selected song's physical track trackId and its player, or an error
+    MBoxResult findSelectedPlayer (int trackId, MBoxPlaylist*& playlist, MBoxPhysicalTrack*& track);
     void pushTrackMixes();
     void unloadPlaylist();
     void pushBusToRenderer (int bus);
@@ -603,9 +612,10 @@ MBoxSongPlayer* MBoxCoreAudio::Impl::getRuntimeSong (const juce::String& songNam
 // player on the loader thread. A newer load (or the destructor) bumps m_loadGeneration,
 // which cancels an older one and makes its result be discarded.
 //
-// With a changedSong, only that song of the loaded playlist changed: when no other build is
-// pending, the loader rebuilds that song alone on a copy of the running player (sharing the
-// rest), and falls back to a full build if it can't.
+// With a changedSong, only that song of the loaded playlist changed (allSongsChanged: the
+// songs changed, but not the banks, the rig or the song list, as when a player is added or
+// removed): when no other build is pending, the loader rebuilds those songs on a copy of the
+// running player (sharing the rest), and falls back to a full build if it can't.
 //==============================================================================
 void MBoxCoreAudio::Impl::startLoad (const juce::String& playlistName, const juce::String& songName, bool reselect,
                                      const juce::String& changedSong)
@@ -615,6 +625,15 @@ void MBoxCoreAudio::Impl::startLoad (const juce::String& playlistName, const juc
 
     // Settings changed in plugin editors go into the snapshot
     captureTouchedEffectStates();
+
+    // Physical tracks edited without songChanged become players of every song too
+    for (const auto& song : playlist->getSongs())
+    {
+        bool playersChanged = false;
+
+        if (auto result = playlist->applySongEdit (*song, playersChanged, false); result.failed())
+            juce::Logger::writeToLog ("MBoxCoreAudio: " + song->getName() + ": " + result.getErrorMessage());
+    }
 
     auto snapshot = std::make_shared<MBoxPlaylist> (*playlist);
     auto banks = std::make_shared<MBoxBanks> (m_banks);
@@ -649,10 +668,12 @@ void MBoxCoreAudio::Impl::startLoad (const juce::String& playlistName, const juc
 
         if (base != nullptr)
         {
-            player = rebuildSongPlayer (*snapshot, changedSong, std::move (*base), context, error);
+            const auto songNames = changedSong == allSongsChanged ? juce::StringArray() : juce::StringArray (changedSong);
+            player = rebuildSongPlayers (*snapshot, songNames, std::move (*base), context, error);
 
             if (player == nullptr && error.isEmpty())
-                juce::Logger::writeToLog ("MBoxCoreAudio: " + changedSong + " can't be rebuilt alone: rebuilding the playlist");
+                juce::Logger::writeToLog ("MBoxCoreAudio: " + (changedSong == allSongsChanged ? juce::String ("the songs") : changedSong)
+                                          + " can't be rebuilt on the running playlist: rebuilding it all");
         }
 
         if (player == nullptr && error.isEmpty())
@@ -706,6 +727,7 @@ void MBoxCoreAudio::Impl::finishLoad (int generation, std::unique_ptr<MBoxPlayli
     m_clipCache.retainOnly (files);
     m_loadedPlaylist = playlist->getName();
     pushMetronomeStates();  // a change made while it was building (needs m_loadedPlaylist set)
+    pushPlayerSettings();
 
     const auto songIndex = juce::jmax (0, playlist->getSongIndex (m_loadingSong));
 
@@ -742,6 +764,43 @@ void MBoxCoreAudio::Impl::pushMetronomeStates()
     for (auto& runtimeSong : player->m_songs)
         if (auto* song = playlist->getSongInstance (runtimeSong->m_name))
             runtimeSong->m_metronomeState = song->getMetronomeState();
+}
+
+// The players' inputs, DI outputs and monitoring, applied live: no rebuild. Also after a
+// build, for a change made while it ran (the snapshot it was built from had the old values).
+void MBoxCoreAudio::Impl::pushPlayerSettings()
+{
+    auto* player = getRenderer().getPublishedPlayer();
+    auto* playlist = findPlaylist (m_loadedPlaylist);
+
+    if (player == nullptr || playlist == nullptr)
+        return;
+
+    for (auto& [playerId, strip] : player->m_strips)
+    {
+        if (const auto* settings = playlist->getPlayer (playerId))
+        {
+            strip->m_input = settings->m_physicalInput;
+            strip->m_diOutput = settings->m_DIOutput;
+            strip->m_monitor.m_on = settings->m_monitored;
+        }
+    }
+}
+
+MBoxResult MBoxCoreAudio::Impl::findSelectedPlayer (int trackId, MBoxPlaylist*& playlist, MBoxPhysicalTrack*& track)
+{
+    auto* song = getSelectedSong();
+    playlist = findPlaylist (m_loadedPlaylist);
+
+    if (song == nullptr || playlist == nullptr)
+        return MBoxResult::fail ("No song selected");
+
+    track = dynamic_cast<MBoxPhysicalTrack*> (song->getTrack (trackId));
+
+    if (track == nullptr || playlist->getPlayer (track->getPlayerId()) == nullptr)
+        return MBoxResult::fail ("Track " + std::to_string (trackId) + " is not a physical track");
+
+    return MBoxResult::ok();
 }
 
 // After an edit of one song only: rebuild that song alone if its playlist is loaded
@@ -850,9 +909,9 @@ std::vector<MBoxEffectChain*> MBoxCoreAudio::Impl::getRuntimeChains (const MBoxE
     switch (target.m_kind)
     {
         case MBoxEffectTarget::Kind::Slot:
-            // A slot used on several inputs runs one chain per input; all are kept in sync
-            for (auto& [key, liveInput] : player->m_liveInputs)
-                if (auto* chain = liveInput->getSlotChain ({ target.m_bank, target.m_slot }))
+            // A slot used by several players runs one chain per player; all are kept in sync
+            for (auto& [playerId, strip] : player->m_strips)
+                if (auto* chain = strip->m_liveInput.getSlotChain ({ target.m_bank, target.m_slot }))
                     chains.push_back (chain);
             break;
 
@@ -1594,12 +1653,32 @@ MBoxResult MBoxCoreAudio::songChanged (const std::string& playlistName, const st
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
-    if (getSongInstance (playlistName, songName) == nullptr)
+    auto* playlist = m_impl->findPlaylist (playlistName);
+    auto* song = getSongInstance (playlistName, songName);
+
+    if (song == nullptr)
         return MBoxResult::fail ("No song " + songName + " in playlist " + playlistName);
 
+    // An edit of a physical track is an edit of its player, in every song
+    bool playersChanged = false;
+    const auto applied = playlist->applySongEdit (*song, playersChanged);
+
     m_impl->markDirty();
-    m_impl->rebuildSongIfLoaded (playlistName, songName);
-    return MBoxResult::ok();
+
+    if (playersChanged)
+    {
+        if (m_impl->m_loadedPlaylist.isNotEmpty() && m_impl->m_loadedPlaylist.equalsIgnoreCase (playlist->getName()))
+            m_impl->startLoad (m_impl->m_loadedPlaylist, m_impl->m_selectedSong, false, allSongsChanged);
+    }
+    else
+    {
+        m_impl->rebuildSongIfLoaded (playlistName, songName);
+    }
+
+    if (m_impl->m_loadedPlaylist.equalsIgnoreCase (playlist->getName()))
+        m_impl->pushPlayerSettings();
+
+    return applied.wasOk() ? MBoxResult::ok() : MBoxResult::fail (applied.getErrorMessage().toStdString());
 }
 
 MBoxResult MBoxCoreAudio::metronomeChanged (const std::string& playlistName, const std::string& songName)
@@ -1800,26 +1879,63 @@ MBoxResult MBoxCoreAudio::setTrackSolo (int bus, int trackId, bool solo)
 
 MBoxResult MBoxCoreAudio::setTrackMonitor (int trackId, bool on)
 {
-    auto* song = m_impl->getSelectedSong();
+    MBoxPlaylist* playlist = nullptr;
+    MBoxPhysicalTrack* physical = nullptr;
 
-    if (song == nullptr)
-        return MBoxResult::fail ("No song selected");
+    if (auto result = m_impl->findSelectedPlayer (trackId, playlist, physical); ! result.m_ok)
+        return result;
 
-    auto* physical = dynamic_cast<MBoxPhysicalTrack*> (song->getTrack (trackId));
-
-    if (physical == nullptr)
-        return MBoxResult::fail ("Track " + std::to_string (trackId) + " is not a physical track");
-
-    physical->setMonitored (on);
+    playlist->setPlayerMonitored (physical->getPlayerId(), on);
     m_impl->markDirty();
-
-    if (auto* runtimeSong = m_impl->getRuntimeSong (m_impl->m_selectedSong))
-        if (auto* track = runtimeSong->findTrack (trackId); track != nullptr && track->m_monitor != nullptr)
-            track->m_monitor->m_on = on;
+    m_impl->pushPlayerSettings();
 
     auto data = makeObject();
     set (data, "track", trackId);
     set (data, "monitor", on);
+    m_impl->emit (MBoxComAPI::Event::mixChanged, data);
+    return MBoxResult::ok();
+}
+
+MBoxResult MBoxCoreAudio::setTrackInput (int trackId, int input)
+{
+    MBoxPlaylist* playlist = nullptr;
+    MBoxPhysicalTrack* physical = nullptr;
+
+    if (auto result = m_impl->findSelectedPlayer (trackId, playlist, physical); ! result.m_ok)
+        return result;
+
+    if (input < 1 || input > maxDeviceChannels)
+        return MBoxResult::fail ("Invalid input " + std::to_string (input));
+
+    playlist->setPlayerInput (physical->getPlayerId(), input - 1);
+    m_impl->markDirty();
+    m_impl->pushPlayerSettings();
+
+    auto data = makeObject();
+    set (data, "track", trackId);
+    set (data, "input", input);
+    m_impl->emit (MBoxComAPI::Event::mixChanged, data);
+    return MBoxResult::ok();
+}
+
+MBoxResult MBoxCoreAudio::setTrackDIOutput (int trackId, int output)
+{
+    MBoxPlaylist* playlist = nullptr;
+    MBoxPhysicalTrack* physical = nullptr;
+
+    if (auto result = m_impl->findSelectedPlayer (trackId, playlist, physical); ! result.m_ok)
+        return result;
+
+    if (output < 0 || output > maxDeviceChannels)
+        return MBoxResult::fail ("Invalid DI output " + std::to_string (output));
+
+    playlist->setPlayerDIOutput (physical->getPlayerId(), output - 1);
+    m_impl->markDirty();
+    m_impl->pushPlayerSettings();
+
+    auto data = makeObject();
+    set (data, "track", trackId);
+    set (data, "diOutput", output);
     m_impl->emit (MBoxComAPI::Event::mixChanged, data);
     return MBoxResult::ok();
 }
@@ -1839,7 +1955,15 @@ MBoxResult MBoxCoreAudio::setTrackInstrument (int trackId, MBoxInstrumentType in
     if (instrument == MBoxInstrumentType::MixBus)
         return MBoxResult::fail ("mixBus is for masters only");
 
-    track->setInstrumentType (instrument);
+    // A physical track's instrument is its player's, in every song
+    auto* physical = dynamic_cast<MBoxPhysicalTrack*> (track);
+    auto* playlist = m_impl->findPlaylist (m_impl->m_loadedPlaylist);
+
+    if (physical != nullptr && playlist != nullptr && playlist->getPlayer (physical->getPlayerId()) != nullptr)
+        playlist->setPlayerInstrument (physical->getPlayerId(), instrument);
+    else
+        track->setInstrumentType (instrument);
+
     m_impl->markDirty();
 
     auto data = makeObject();
@@ -1923,7 +2047,11 @@ std::string MBoxCoreAudio::getMixJson (int bus) const
             set (entry, "solo", trackMix.m_solo);
 
             if (const auto* physical = dynamic_cast<const MBoxPhysicalTrack*> (track))
+            {
                 set (entry, "monitor", physical->isMonitored());
+                set (entry, "input", physical->getPhysicalInput() + 1);
+                set (entry, "diOutput", physical->getDIOutput() + 1);
+            }
 
             if (track != nullptr && (track->getType() == TrackType::Audio || track->getType() == TrackType::Physical))
                 set (entry, "instrument", juce::String (toString (track->getInstrumentType())));
