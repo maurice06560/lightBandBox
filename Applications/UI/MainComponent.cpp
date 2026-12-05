@@ -35,6 +35,7 @@ MainComponent::MainComponent (Session& session)
 
     setWantsKeyboardFocus (true);
     m_session.addListener (this);
+    updateLatencyText();
 }
 
 MainComponent::~MainComponent()
@@ -56,8 +57,16 @@ void MainComponent::paint (juce::Graphics& g)
     status.reduce (14, 0);
     g.setFont (ui::LookAndFeel::makeFont (12.0f));
     g.setColour (palette.textDim.brighter (0.2f));
-    const auto path = m_session.getDataDirectory().getFullPathName();
     const auto font = ui::LookAndFeel::makeFont (12.0f);
+
+    if (m_latencyText.isNotEmpty())
+    {
+        const auto width = juce::roundToInt (juce::GlyphArrangement::getStringWidth (font, m_latencyText)) + 4;
+        g.drawText (m_latencyText, status.removeFromRight (width), juce::Justification::centredRight, false);
+        status.removeFromRight (16);
+    }
+
+    const auto path = m_session.getDataDirectory().getFullPathName();
     const auto pathWidth = juce::jmin (status.getWidth() / 3, juce::roundToInt (juce::GlyphArrangement::getStringWidth (font, path)) + 4);
     g.drawText (path, status.removeFromRight (pathWidth), juce::Justification::centredRight, true);
 
@@ -207,7 +216,28 @@ bool MainComponent::keyPressed (const juce::KeyPress& key)
 
 void MainComponent::sessionChanged()
 {
+    updateLatencyText();
     repaint (getLocalBounds().removeFromBottom (statusHeight));
+}
+
+// Physical input to output on the selected mix bus: the device's latency (one buffer each
+// way included) plus the loaded playlist's bank slot, insert and master chain padding
+void MainComponent::updateLatencyText()
+{
+    const auto latency = m_session.getCore().getLatency();
+    const auto bus = m_session.getSelectedBus();
+
+    if (latency.m_sampleRate <= 0.0)
+    {
+        m_latencyText = {};
+        return;
+    }
+
+    const auto plugins = latency.getTotalSamples (bus) - latency.m_deviceInput - latency.m_deviceOutput;
+    m_latencyText = "In > Out " + juce::String (latency.getTotalMilliseconds (bus), 1) + " ms ("
+                    + juce::String (latency.getTotalSamples (bus)) + " smp: device "
+                    + juce::String (latency.m_deviceInput) + " + " + juce::String (latency.m_deviceOutput)
+                    + ", plugins " + (latency.m_playlistLoaded ? juce::String (plugins) : juce::String ("-")) + ")";
 }
 
 void MainComponent::showInList (Session::ListTab, const Bar&)

@@ -18,6 +18,9 @@
         [         ][ mixer              ][ submixes ][             ]
         [                       status bar                       ]
 
+    The status bar shows the last message on the left, and the data folder and the input to
+    output latency (on the selected mix bus) on the right.
+
     While a playlist loads, a modal overlay shows its progress and blocks the rest of the app.
 
     The editor spans the full height on the right; the mixer and submixes sit below the arrangement.
@@ -63,6 +66,7 @@ public:
 
 private:
     void sessionChanged() override;
+    void updateLatencyText();
     void showInList (Session::ListTab, const Bar&) override;
     /** Shows the Tuner window while the tuner is on, whoever switched it (this UI or TCP). */
     void sessionTunerChanged() override;
@@ -78,6 +82,8 @@ private:
     MixerPanel m_mixer;
     SubmixPanel m_submixes;
     LoadingOverlay m_loadingOverlay { m_session };   // over everything, while a playlist loads
+
+    juce::String m_latencyText;   // bottom right of the status bar
 
     bool m_browserShown = true;
     bool m_editorShown = false;   // hidden at startup

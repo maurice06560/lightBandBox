@@ -2408,6 +2408,29 @@ MBoxDeviceInfo MBoxCoreAudio::getCurrentDevice() const
     return info;
 }
 
+MBoxLatencyInfo MBoxCoreAudio::getLatency() const
+{
+    const auto& engine = *m_impl->m_audioEngine;
+    MBoxLatencyInfo info;
+    info.m_sampleRate = engine.getSampleRate();
+    info.m_deviceInput = engine.getInputLatency();
+    info.m_deviceOutput = engine.getOutputLatency();
+    info.m_masterChains.assign ((size_t) numberOfMixBus, 0);
+
+    if (auto* player = m_impl->getRenderer().getPublishedPlayer())
+    {
+        info.m_playlistLoaded = true;
+        info.m_slotChains = player->m_maxSlotLatency;
+        info.m_inserts = player->m_maxInsertLatency;
+
+        for (size_t bus = 0; bus < player->m_masterChains.size(); ++bus)
+            if (player->m_masterChains[bus] != nullptr)
+                info.m_masterChains[bus] = player->m_masterChains[bus]->getLatencySamples();
+    }
+
+    return info;
+}
+
 std::vector<int> MBoxCoreAudio::getAvailableBufferSizes() const
 {
     const auto sizes = m_impl->m_audioEngine->getAvailableBufferSizes();
