@@ -4,6 +4,7 @@
 #include "Session.h"
 #include "UIHelpers.h"
 #include "TempoMap.h"
+#include "WavSyncPanel.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
 
@@ -148,6 +149,11 @@ private:
     // Actions
     void addTrack();
     void removeSelectedTrack();
+    /** The sync button: analyses the audible WAVs around the edit cursor and opens the WAV sync
+        card (WavSyncPanel). Only while stopped.
+    */
+    void startWavSync();
+    void updateSyncButton();
     void chooseWavFor (int trackId, const Bar& start);
 
     juce::AudioThumbnail* getThumbnail (const juce::File&);
@@ -212,6 +218,8 @@ private:
     ui::IconButton m_removeTrack { ui::IconButton::Icon::Minus };
     ui::Label m_zoomCaption { "Zoom", ui::Label::Style::Caption };
     ui::Fader m_zoom { ui::Fader::Orientation::Horizontal };
+    ui::IconButton m_syncWavs { ui::IconButton::Icon::Sync };
+    std::unique_ptr<WavSyncPanel> m_syncPanel;   // while the WAV sync card is open
     ui::IconButton m_globalLanesToggle { ui::IconButton::Icon::Expand, ui::Button::Variant::Standard, true };
     bool m_globalLanesShown = false;   // the Tempo and Signature lanes; collapsed at startup
 

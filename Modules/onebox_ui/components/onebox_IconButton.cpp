@@ -85,6 +85,28 @@ juce::Path IconButton::getIconPath (Icon icon)
             break;
         }
 
+        case Icon::Sync:
+        {
+            // A grid line, with an arrow on each side pointing at it
+            p.addRoundedRectangle (0.44f, 0.0f, 0.12f, 1.0f, 0.05f);
+
+            juce::Path arrows;
+            arrows.startNewSubPath (0.0f, 0.3f);
+            arrows.lineTo (0.32f, 0.3f);
+            arrows.startNewSubPath (0.18f, 0.16f);
+            arrows.lineTo (0.32f, 0.3f);
+            arrows.lineTo (0.18f, 0.44f);
+            arrows.startNewSubPath (1.0f, 0.7f);
+            arrows.lineTo (0.68f, 0.7f);
+            arrows.startNewSubPath (0.82f, 0.56f);
+            arrows.lineTo (0.68f, 0.7f);
+            arrows.lineTo (0.82f, 0.84f);
+            juce::Path stroked;
+            juce::PathStrokeType (0.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (stroked, arrows);
+            p.addPath (stroked);
+            break;
+        }
+
         case Icon::Metronome:
         {
             // A pyramid body with a swinging arm.

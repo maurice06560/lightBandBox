@@ -21,7 +21,8 @@ public:
         SidebarRight,   // show/hide a right-hand panel
         Mixer,          // three faders: show/hide the mixer
         Collapse,       // a chevron pointing up: hide a section
-        Expand          // a chevron pointing down: show it again
+        Expand,         // a chevron pointing down: show it again
+        Sync            // two arrows meeting on a line: align to the grid
     };
 
     explicit IconButton (Icon icon, Variant variant = Variant::Standard, bool isToggle = false);

@@ -27,6 +27,8 @@ target_sources(OneBoxBand
         TransportBar.cpp
         BrowserPanel.cpp
         ArrangementView.cpp
+        WavSync.cpp
+        WavSyncPanel.cpp
         ListEditorPanel.cpp
         MixerPanel.cpp
         SubmixPanel.cpp
