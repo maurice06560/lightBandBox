@@ -1883,6 +1883,7 @@ float MBoxCoreAudio::takeTrackPeak (int bus, int trackId)
 
 float MBoxCoreAudio::takeMasterPeak (int bus)     { return m_impl->getRenderer().takeMasterPeak (bus); }
 float MBoxCoreAudio::takeMetronomePeak (int bus)  { return m_impl->getRenderer().takeMetronomePeak (bus); }
+float MBoxCoreAudio::takeInputPeak (int input)    { return m_impl->getRenderer().takeInputPeak (input - 1); }
 
 MBoxResult MBoxCoreAudio::setMetronomeState (const std::string& state)
 {

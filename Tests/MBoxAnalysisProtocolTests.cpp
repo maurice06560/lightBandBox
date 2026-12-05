@@ -139,7 +139,7 @@ private:
                           (int) MBoxComAPI::rejected);
 
             const auto taps = request ("getAnalysisTaps", R"({"playlist":"Set","song":"Song"})");
-            expectEquals (taps["result"]["taps"].size(), 7);
+            expectEquals (taps["result"]["taps"].size(), 5);
 
             const auto wavTap = configuration["result"]["configuration"]["taps"][0]["tapId"].toString();
             expect (request ("setAnalysisTapProfile", "{\"playlist\":\"Set\",\"song\":\"Song\",\"tapId\":" + wavTap

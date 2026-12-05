@@ -44,6 +44,8 @@ public:
     void showAnalysisProfile (std::int64_t profileId) override;
     /** Switches the tuner on (opening its window) or off. */
     void toggleTuner();
+    /** Shows or hides the Input meters window (the Meters button in Submixes). */
+    void setInputMetersShown (bool shouldShow);
     /** The analysis windows' content, once shown (for snapshots). */
     juce::Component* getAnalysisResultsContent() const  { return m_resultsWindow != nullptr ? m_resultsWindow->getContent() : nullptr; }
     juce::Component* getAnalysisProfilesContent() const { return m_profilesWindow != nullptr ? m_profilesWindow->getContent() : nullptr; }
@@ -80,7 +82,7 @@ private:
     bool m_editorShown = false;   // hidden at startup
     bool m_mixerShown = true;   // the mixer and the submixes
 
-    std::unique_ptr<ui::Window> m_audioWindow, m_banksWindow, m_tunerWindow, m_resultsWindow, m_profilesWindow;
+    std::unique_ptr<ui::Window> m_audioWindow, m_banksWindow, m_tunerWindow, m_metersWindow, m_resultsWindow, m_profilesWindow;
     juce::TooltipWindow m_tooltips { this, 600 };
     // Last, so it goes first: its callback uses the members above.
     ControlSpaceMonitor m_controlSpace { *this, [this] { m_session.playFromCursor(); } };

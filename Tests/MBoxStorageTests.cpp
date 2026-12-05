@@ -20,7 +20,7 @@ public:
             expect (MBoxStorage (temp.m_directory).load (playlists, rig, banks).wasOk());
             expect (playlists.empty());
             expectEquals (banks[4].m_bankSlots[4].m_name, juce::String ("Slot 5"));
-            expect (rig.m_mixBuses[2].getOutputs() == std::pair { 4, 5 });
+            expect (rig.m_mixBuses[1].getOutputs() == std::pair { 2, 3 });
         }
 
         beginTest ("Save then load gives the same data");
@@ -158,8 +158,8 @@ private:
 
         rig.m_mixBuses[0].rename ("FOH");
         rig.m_mixBuses[1].setOutputs ({ 7, -1 });
-        rig.m_mixBuses[2].setMasterVolume (-3.0);
-        rig.m_mixBuses[2].setMetronomeVolume (-12.0);
+        rig.m_mixBuses[0].setMasterVolume (-3.0);
+        rig.m_mixBuses[0].setMetronomeVolume (-12.0);
         rig.m_device.m_typeName = "CoreAudio";
         rig.m_device.m_bufferSize = 64;
 

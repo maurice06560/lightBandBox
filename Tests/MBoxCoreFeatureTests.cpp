@@ -36,7 +36,7 @@ public:
                 expect (core.setMetronomeInMix (2, false).wasOk());
                 expect (! core.getRig()->m_mixBuses[1].isMetronomeOn());
                 expect (core.getRig()->m_mixBuses[0].isMetronomeOn());
-                expect (! core.setMetronomeInMix (4, false).wasOk());
+                expect (! core.setMetronomeInMix (3, false).wasOk());
             }
 
             beginTest ("A playlist copy is independent, files included");
@@ -92,6 +92,8 @@ public:
                 expectWithinAbsoluteError (trackPeak, 0.25f, 0.01f);
                 expectEquals (core.takeTrackPeak (1, 999), 0.0f);
                 expectEquals (core.takeTrackPeak (9, trackId), 0.0f);
+                expectEquals (core.takeInputPeak (0), 0.0f);      // inputs are 1-based
+                expectEquals (core.takeInputPeak (1000), 0.0f);
 
                 expect (core.stop().wasOk());
                 expect (MBoxTest::waitUntil ([&] { return core.getTransportInfo().m_state == "stopped"; }));
@@ -185,7 +187,8 @@ public:
                               (int) MBoxComAPI::badParameters);
                 expect (request ("{\"id\":2,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":2,\"on\":true}}").hasProperty ("result"));
                 expect (core.getRig()->m_mixBuses[1].isMetronomeOn());
-                expect (request ("{\"id\":3,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":3,\"on\":false}}").hasProperty ("result"));
+                expect (request ("{\"id\":3,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":1,\"on\":false}}").hasProperty ("result"));
+                expect (request ("{\"id\":6,\"method\":\"setMetronomeInMix\",\"params\":{\"bus\":3,\"on\":false}}")["error"].isObject());
 
                 expectEquals ((int) request ("{\"id\":4,\"method\":\"playFrom\",\"params\":{}}")["error"]["code"], (int) MBoxComAPI::badParameters);
                 expect (request ("{\"id\":5,\"method\":\"playFrom\",\"params\":{\"position\":\"1.3.1.0\"}}").hasProperty ("result"));
@@ -198,7 +201,7 @@ public:
             MBoxCoreAudio core (options);
             expect (core.getInitialisationResult().wasOk(), core.getInitialisationResult().m_message);
             expect (core.getRig()->m_mixBuses[1].isMetronomeOn());
-            expect (! core.getRig()->m_mixBuses[2].isMetronomeOn());
+            expect (! core.getRig()->m_mixBuses[0].isMetronomeOn());
             expectEquals ((int) core.getBanks()[0].m_bankSlots[0].m_effectChain.front().m_state.getSize(), 3);
             expect (core.getPlaylistNames() == std::vector<std::string> { "Set", "Set copy", "Clicks", "Clicks 2" });
         }

@@ -210,7 +210,7 @@ struct MBoxTrackMix                  // one track in one bus, for one song (in s
     std::vector<MBoxEffect> m_inserts;
 };
 
-class MBoxMixBus                     // rack-wide (in rig.json); id 1 to 3
+class MBoxMixBus                     // rack-wide (in rig.json); id 1 to 2 (numberOfMixBus; buses above it in saved files are ignored)
 {
     int                     m_busId { 1 };
     juce::String            m_name;

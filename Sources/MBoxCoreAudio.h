@@ -258,6 +258,10 @@ class MBOX_EXPORT MBoxCoreAudio {
     float takeTrackPeak (int bus, int trackId);
     float takeMasterPeak (int bus);
     float takeMetronomePeak (int bus);
+    // The raw level of a device input (1-based), the DI signal before any treatment (slot
+    // chain, mix, transport), whether playing or not, and even while the tuner takes it.
+    // Same units and reset as above; 0 for an input the device doesn't have.
+    float takeInputPeak (int input);
 
     //==========================================================================
     // Effects. Parameter calls need the playlist to be loaded, since they act on the running

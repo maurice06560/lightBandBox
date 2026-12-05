@@ -340,6 +340,32 @@ public:
             expectEquals (output.getMagnitude (0, 1024, 2 * bar - 1024), 0.0f);   // bus 1: muted track, no click
         }
 
+        beginTest ("Input meters: raw device input peaks, stopped or playing, reset when taken, kept for the tuner's input");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            MBoxRenderer renderer;
+            load (renderer, playlist);
+
+            expectEquals (renderer.takeInputPeak (0), 0.0f);
+
+            // Stopped, nothing processes the inputs, yet they are metered
+            MBoxTest::render (renderer, 512, 8, -0.5f, 3);
+            expectWithinAbsoluteError (renderer.takeInputPeak (0), 0.5f, 1.0e-6f);
+            expectWithinAbsoluteError (renderer.takeInputPeak (2), 0.5f, 1.0e-6f);
+            expectEquals (renderer.takeInputPeak (0), 0.0f);
+            expectWithinAbsoluteError (renderer.takeInputPeak (1), 0.5f, 1.0e-6f);
+            expectEquals (renderer.takeInputPeak (3), 0.0f);    // the device has 3 inputs
+            expectEquals (renderer.takeInputPeak (-1), 0.0f);
+            expectEquals (renderer.takeInputPeak (1000), 0.0f);
+
+            // The tuner hides its input from the tracks, not from the meters
+            renderer.setTunerInput (1);
+            renderer.play();
+            MBoxTest::render (renderer, 512, 8, 0.25f, 3);
+            expectWithinAbsoluteError (renderer.takeInputPeak (1), 0.25f, 1.0e-6f);
+        }
+
         beginTest ("A single-song rebuild shares all but the edited song, and keeps its running parts");
         {
             MBoxPlaylist playlist ("P");
@@ -419,19 +445,18 @@ public:
 
             MBoxRenderer renderer;
             load (renderer, playlist);
+            renderer.setBus (1, { 0, 1 }, -6.0206, 0.0, 0.0);
             renderer.setBus (2, { 2, -1 }, 0.0, 0.0, 0.0);
-            renderer.setBus (3, { 4, 5 }, -6.0206, 0.0, 0.0);
 
             expectEquals (peak (MBoxTest::render (renderer, 1024, 8, 0.5f), 0, 1024), 0.0f);
 
             renderer.play();
             const auto output = MBoxTest::render (renderer, 1024, 8, 0.5f);
             const auto centre = 0.5f * 0.70710678f;
-            expectWithinAbsoluteError (output.getSample (0, 1000), centre, 1.0e-5f);
-            expectWithinAbsoluteError (output.getSample (1, 1000), centre, 1.0e-5f);
+            expectWithinAbsoluteError (output.getSample (0, 1000), centre * 0.5f, 1.0e-4f);   // master volume
+            expectWithinAbsoluteError (output.getSample (1, 1000), centre * 0.5f, 1.0e-4f);
             expectWithinAbsoluteError (output.getSample (2, 1000), 0.5f, 1.0e-5f);   // mono bus
             expectEquals (output.getSample (3, 1000), 0.0f);
-            expectWithinAbsoluteError (output.getSample (4, 1000), centre * 0.5f, 1.0e-4f);
             expectEquals (output.getSample (6, 1000), 0.5f);                          // DI
         }
 

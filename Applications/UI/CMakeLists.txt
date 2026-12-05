@@ -30,6 +30,7 @@ target_sources(OneBoxBand
         ListEditorPanel.cpp
         MixerPanel.cpp
         SubmixPanel.cpp
+        InputMetersPanel.cpp
         AudioDevicePanel.cpp
         TunerPanel.cpp
         AnalysisTab.cpp

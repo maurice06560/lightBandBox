@@ -42,9 +42,9 @@ void MBoxMixBus::setMetronomeVolume (double volumeDb) noexcept  { m_metronome.m_
 // MBoxRig
 //==============================================================================
 MBoxRig::MBoxRig()
-    : m_mixBuses { MBoxMixBus (1), MBoxMixBus (2), MBoxMixBus (3) }
+    : m_mixBuses { MBoxMixBus (1), MBoxMixBus (2) }
 {
-    static_assert (numberOfMixBus == 3, "Update the m_mixBuses initialiser");
+    static_assert (numberOfMixBus == 2, "Update the m_mixBuses initialiser");
 }
 
 float volumeDbToGain (double volumeDb) noexcept

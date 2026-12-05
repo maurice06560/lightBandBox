@@ -36,6 +36,14 @@ SubmixPanel::SubmixPanel (Session& session)
         addAndMakeVisible (button);
     }
 
+    m_meters.setTooltip ("Shows the raw level of each input of the selected song, before any effect");
+    m_meters.onClick = [this]
+    {
+        if (onToggleMeters != nullptr)
+            onToggleMeters (m_meters.getToggleState());
+    };
+    addAndMakeVisible (m_meters);
+
     m_session.addListener (this);
     sessionChanged();
 }
@@ -49,12 +57,19 @@ void SubmixPanel::resized()
 {
     // Stacked from the top, in line with the mixer's first row
     auto area = getContentBounds().reduced (6, 0).withTrimmedTop (2);
+    m_meters.setBounds (area.removeFromBottom (30));
+    area.removeFromBottom (12);
 
     for (auto& button : m_buttons)
     {
         button.setBounds (area.removeFromTop (30));
         area.removeFromTop (12);
     }
+}
+
+void SubmixPanel::setMetersShown (bool shown)
+{
+    m_meters.setToggleState (shown, juce::dontSendNotification);
 }
 
 void SubmixPanel::sessionChanged()

@@ -207,9 +207,9 @@ public:
             session.stop();
             expect (MBoxTest::waitUntil ([&] { return ! session.isEditLocked(); }));
 
-            session.selectBus (3);
+            session.selectBus (2);
             expect (session.setMetronomeInMix (false).wasOk());
-            expect (! session.getRig().m_mixBuses[2].isMetronomeOn());
+            expect (! session.getRig().m_mixBuses[1].isMetronomeOn());
             session.selectBus (1);
 
             expect (! session.canPastePlaylist());
@@ -244,15 +244,15 @@ public:
             auto* source = core.getSongInstance ("Tour", "Opener");
             source->getTrackMix (1, sourceTrack)->m_volume = -3.0;
             source->getTrackMix (2, sourceTrack)->m_volume = -9.0;
-            source->getTrackMix (3, sourceTrack)->m_balance = 0.5;
+            source->getTrackMix (2, sourceTrack)->m_balance = 0.5;
             expect (session.copyMix ("Tour", "Opener").wasOk());
             expect (session.canPasteMix());
 
-            expect (session.pasteMix ("Tour", "Second", { false, true, true }).wasOk());
+            expect (session.pasteMix ("Tour", "Second", { false, true }).wasOk());
             auto* target = core.getSongInstance ("Tour", "Second");
             expectEquals (target->getTrackMix (1, targetTrack)->m_volume, 0.0);     // bus 1 not chosen
             expectEquals (target->getTrackMix (2, targetTrack)->m_volume, -9.0);
-            expectEquals (target->getTrackMix (3, targetTrack)->m_balance, 0.5);
+            expectEquals (target->getTrackMix (2, targetTrack)->m_balance, 0.5);
 
             // The rebuild keeps the running mix states: the paste must reach them too
             expect (MBoxTest::waitUntil ([&] { return session.isSelectionLoaded(); }));
@@ -268,7 +268,7 @@ public:
                 expect (track != nullptr);
                 expectWithinAbsoluteError (track->m_mix[0]->m_gain.load(), 1.0f, 1.0e-4f);
                 expectWithinAbsoluteError (track->m_mix[1]->m_gain.load(), (float) volumeDbToGain (-9.0), 1.0e-4f);
-                expectWithinAbsoluteError (track->m_mix[2]->m_balance.load(), 0.5f, 1.0e-4f);
+                expectWithinAbsoluteError (track->m_mix[1]->m_balance.load(), 0.5f, 1.0e-4f);
             }
         }
 

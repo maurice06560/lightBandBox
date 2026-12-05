@@ -158,6 +158,11 @@ float MBoxRenderer::takeMetronomePeak (int bus) noexcept
     return bus >= 1 && bus <= numberOfMixBus ? m_buses[(size_t) bus - 1].m_metronomePeak.exchange (0.0f) : 0.0f;
 }
 
+float MBoxRenderer::takeInputPeak (int input) noexcept
+{
+    return juce::isPositiveAndBelow (input, maxMeteredInputs) ? m_inputPeaks[(size_t) input].exchange (0.0f) : 0.0f;
+}
+
 MBoxRenderer::Status MBoxRenderer::getStatus() const noexcept
 {
     return { (TransportState) m_reportedState.load(), m_reportedSongIndex.load(), m_reportedPosition.load() };
@@ -515,6 +520,16 @@ void MBoxRenderer::process (const float* const* inputs, int numInputs, float* co
 
     takePublishedPlayer();
     handleCommands();
+
+    // Raw input meters, before the tuner hides its input
+    for (int ch = 0; ch < juce::jmin (numInputs, maxMeteredInputs); ++ch)
+    {
+        if (const auto* input = inputs[ch]; input != nullptr && numFrames > 0)
+        {
+            const auto range = juce::FloatVectorOperations::findMinAndMax (input, numFrames);
+            raisePeak (m_inputPeaks[(size_t) ch], juce::jmax (-range.getStart(), range.getEnd()));
+        }
+    }
 
     // The tuner takes its input for itself: everyone else reads that channel as silence (nullptr)
     if (const auto tuner = m_tunerInput.load(); juce::isPositiveAndBelow (tuner, numInputs) && numInputs <= maxTunerInputs)

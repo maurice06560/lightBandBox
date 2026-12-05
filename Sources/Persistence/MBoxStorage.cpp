@@ -326,8 +326,12 @@ juce::Result MBoxStorage::rigFromJson (const juce::var& json, MBoxRig& rig)
     {
         const int id = get (busJson, "id", 0);
 
-        if (id < 1 || id > numberOfMixBus)
+        if (id < 1)
             return juce::Result::fail ("rig.json: invalid mix bus id " + juce::String (id));
+
+        // Saved with more buses than this build has (the rack once had 3): ignored
+        if (id > numberOfMixBus)
+            continue;
 
         auto& bus = rig.m_mixBuses[(size_t) id - 1];
         bus.rename (get (busJson, "name", bus.getName()).toString());
@@ -474,8 +478,12 @@ juce::Result MBoxStorage::songFromJson (const juce::var& json, MBoxSong& song)
         {
             const int bus = get (mix, "bus", 0);
 
-            if (bus < 1 || bus > numberOfMixBus)
+            if (bus < 1)
                 return juce::Result::fail (context + ": invalid mix bus " + juce::String (bus));
+
+            // Saved with more buses than this build has (the rack once had 3): ignored
+            if (bus > numberOfMixBus)
+                continue;
 
             auto& trackMixes = song.getMix (bus);
             trackMixes.clear();

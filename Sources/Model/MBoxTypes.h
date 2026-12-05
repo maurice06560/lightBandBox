@@ -7,7 +7,7 @@
 //==============================================================================
 // Global limits and musical constants shared by the model and the engine
 //==============================================================================
-constexpr int numberOfMixBus          = 3;
+constexpr int numberOfMixBus          = 2;
 constexpr int numberOfBanks           = 5;
 constexpr int numberOfSlotsPerBanks   = 5;
 constexpr int maxNumberOfTrackPerSong = 16;

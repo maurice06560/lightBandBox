@@ -1,6 +1,7 @@
 #include "MainComponent.h"
 #include "AudioDevicePanel.h"
 #include "BanksEditor.h"
+#include "InputMetersPanel.h"
 #include "TunerPanel.h"
 #include "AnalysisProfilesWindow.h"
 #include "AnalysisResultsWindow.h"
@@ -26,6 +27,7 @@ MainComponent::MainComponent (Session& session)
     m_transport.onShowAudioDevice = [this] { showAudioDevice(); };
     m_transport.onShowBanks = [this] { showBanks(); };
     m_transport.onToggleTuner = [this] { toggleTuner(); };
+    m_submixes.onToggleMeters = [this] (bool shown) { setInputMetersShown (shown); };
     m_transport.onToggleBrowser = [this] { setBrowserShown (! m_browserShown); };
     m_transport.onToggleEditor = [this] { setEditorShown (! m_editorShown); };
     m_transport.onToggleMixer = [this] { setMixerShown (! m_mixerShown); };
@@ -281,6 +283,39 @@ void MainComponent::showAudioDevice()
 void MainComponent::toggleTuner()
 {
     m_session.setTunerOn (! m_session.isTunerOn());
+}
+
+void MainComponent::setInputMetersShown (bool shouldShow)
+{
+    // The panel polls the meters for as long as it lives, so a hidden window is deleted. Later,
+    // not here: this may run inside the window's own close button callback.
+    if (shouldShow)
+    {
+        if (m_metersWindow == nullptr)
+        {
+            auto panel = std::make_unique<InputMetersPanel> (m_session);
+            const auto width = panel->getPreferredWidth();
+            m_metersWindow = std::make_unique<ui::Window> ("Input meters", true, true);
+            m_metersWindow->setContent (std::move (panel), width, 360);
+            m_metersWindow->setResizeLimits (240, 220, 2000, 1200);
+            m_metersWindow->onCloseButtonPressed = [this] { setInputMetersShown (false); };
+        }
+
+        m_metersWindow->setVisible (true);
+        m_metersWindow->toFront (true);
+    }
+    else if (m_metersWindow != nullptr)
+    {
+        m_metersWindow->setVisible (false);
+
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<MainComponent> (this)]
+        {
+            if (safe != nullptr && safe->m_metersWindow != nullptr && ! safe->m_metersWindow->isVisible())
+                safe->m_metersWindow.reset();
+        });
+    }
+
+    m_submixes.setMetersShown (shouldShow);
 }
 
 void MainComponent::sessionTunerChanged()

@@ -121,6 +121,10 @@ public:
     // its master) and of the metronome in it. Any thread. Tracks: MBoxMixState::takePeak().
     float takeMasterPeak (int bus) noexcept;
     float takeMetronomePeak (int bus) noexcept;
+    // The highest raw level (linear) of a device input (0-based) since the last call: the DI
+    // signal before anything (slot chain, mix, transport) touches it, playing or not, and even
+    // while the tuner takes that input. 0 for an input out of range. Any thread.
+    float takeInputPeak (int input) noexcept;
 
     // The tuner: a device input (0-based) whose audio is captured for pitch detection, -1 for
     // none. While set, that input is silent for every track, playing or not. Message thread.
@@ -293,6 +297,10 @@ private:
     juce::AbstractFifo m_tunerFifo { tunerFifoSize };
     std::vector<float> m_tunerSamples = std::vector<float> ((size_t) tunerFifoSize);
     std::array<const float*, maxTunerInputs> m_tunerInputPointers {};  // audio thread
+
+    // Raw input meters, one per device input (inputs beyond maxMeteredInputs aren't metered)
+    static constexpr int maxMeteredInputs = 64;
+    std::array<std::atomic<float>, maxMeteredInputs> m_inputPeaks {};
 
     // MIDI, audio thread -> sender thread
     static constexpr int midiQueueSize = 4096;

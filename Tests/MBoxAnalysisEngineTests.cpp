@@ -380,7 +380,7 @@ private:
             }
 
             expectEquals (core.getAnalysisConfiguration ("Set", "Song").m_configurationId, configuration.m_configurationId);
-            expectEquals ((int) core.getAvailableAnalysisTaps ("Set", "Song").size(), 12);   // and the other buses
+            expectEquals ((int) core.getAvailableAnalysisTaps ("Set", "Song").size(), 9);   // and the other buses
 
             // One masking pair: the two tracks after their inserts in bus 1
             expectEquals ((int) configuration.m_crossTrack.size(), 1);
