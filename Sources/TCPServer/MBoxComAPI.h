@@ -19,6 +19,20 @@
 //   "analysis", the client also receives the analysis events (others never see them).
 // - Clients send "ping" at least every second. A client silent for clientTimeoutMs is
 //   disconnected, so a dropped controller is noticed quickly.
+// - Clients must keep reading. A client that takes nothing for clientTimeoutMs, or falls so far
+//   behind that about 1 MB (or 1000 lines) wait for it, is disconnected. Unsent transport,
+//   tuner and analysisProgress events are replaced by newer ones, so a slow reader may skip
+//   some of those (never the latest), but never responses or other events.
+//
+// Access (both off by default; then the rack listens on every interface and asks no secret):
+// - The environment variable ONE_BOX_DATA_TCP_BIND sets the IPv4 address the rack listens on,
+//   for example 127.0.0.1 (or localhost) for this machine only, or one network interface's
+//   address. The port is ONE_BOX_DATA_TCP_PORT (defaultPort).
+// - The environment variable ONE_BOX_DATA_TCP_SECRET sets a shared secret. hello must then
+//   carry it ("secret": string). Until a hello succeeds, every request, ping included, fails
+//   with ErrorCode::helloRequired; a hello with a wrong or missing secret fails with
+//   ErrorCode::unauthorized and the rack closes the connection. The secret travels in clear
+//   text: it keeps strangers on the network out, not eavesdroppers.
 // - Several clients can be connected at once; events go to all of them.
 // - Numbers are JSON numbers (never strings), so no locale issue. Bus, bank, slot and track
 //   numbers are 1-based. Positions are "bar.beat.division.tick" strings.
@@ -40,7 +54,8 @@ namespace MBoxComAPI
     // Methods. Params and results are listed as name: type.
     namespace Method
     {
-        // params: protocolVersion: int, client: string, features: [string] (optional: "analysis").
+        // params: protocolVersion: int, client: string, features: [string] (optional: "analysis"),
+        // secret: string (only when the rack has one, see Access above).
         // result: protocolVersion: int, server: string, features: [string] (those accepted)
         constexpr const char* hello = "hello";
         // no params, empty result
@@ -205,6 +220,8 @@ namespace MBoxComAPI
         constexpr const char* mixChanged = "mixChanged";
         // the device's type, input, output, bufferSize, sampleRate
         constexpr const char* deviceChanged = "deviceChanged";
+        // message. The device failed or left 44100 Hz: no audio until it's reopened (deviceChanged)
+        constexpr const char* deviceLost = "deviceLost";
         // on: bool, input: int (1-based). The tuner was switched on or off, or its input changed
         constexpr const char* tunerChanged = "tunerChanged";
         // input: int, frequency: Hz (0 when the pitch is lost), and with a pitch: note ("E",
@@ -233,7 +250,8 @@ namespace MBoxComAPI
         helloRequired      = 5,
         unsupportedVersion = 6,
         internalError      = 7,
-        responseTooLarge   = 8   // ask for less: a smaller limit, fewer measurement types
+        responseTooLarge   = 8,  // ask for less: a smaller limit, fewer measurement types
+        unauthorized       = 9   // hello without the rack's secret (the connection is then closed)
     };
 
     // The optional features a client can ask for in hello

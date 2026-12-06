@@ -18,7 +18,8 @@
 // - The new chain's input fades in and the old chain's input fades out over 10 ms.
 // - The old chain's output is not faded: it keeps running on silence until its tail has
 //   rung out (the plugin's reported tail, at least 1 s, at most 10 s), so a reverb or delay
-//   from the previous slot decays naturally instead of being cut.
+//   from the previous slot decays naturally instead of being cut. The tail is the one the
+//   chain cached off the audio thread (MBoxEffectChain::getTailLengthSeconds).
 // The first slot used after prepare() starts at full level, without a fade.
 //
 // Chains are only ever added, up to maxChains (every bank slot, plus the dry chain), in a
@@ -46,13 +47,24 @@ public:
     // Pads every chain to totalLatency and resets the switching state. The chains must already
     // be prepared (their latency is only known after MBoxEffectChain::prepare). Off the audio thread.
     void prepare (double sampleRate, int maxBlockSize, int totalLatency);
-    void warmUp (double seconds);
+    // Warms up every chain (see MBoxEffectChain::warmUp). Off the audio thread. Returns false
+    // when shouldCancel aborted it.
+    bool warmUp (double seconds, const std::function<bool()>& shouldCancel = {});
     // Audio thread: empties every chain's compensation delay (see MBoxEffectChain::clearDelay)
     void clearDelays() noexcept;
 
     // Audio thread. Processes the mono signal in place with the chain of the given slot
     // (the dry chain when the slot is empty or has no chain here).
     void process (float* samples, int numFrames, const std::optional<MBoxSlotRef>& slot) noexcept;
+
+    // Audio thread, while the input isn't heard (the transport stopped, not monitored): runs
+    // the active chain and the chains still ringing out on silence, discarding their output,
+    // so their plugins don't keep stale audio for the next play. The slot in use and the
+    // switching state don't change.
+    void processSilence (int numFrames) noexcept;
+
+    // The longest MBoxEffectChain::getFlushFrames of the chains. Any thread, real-time safe.
+    int getFlushFrames() const noexcept;
 
 private:
     struct Entry

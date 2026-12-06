@@ -85,6 +85,44 @@ struct MBoxPlayerStrip
 };
 
 //==============================================================================
+// The MIDI state a chase restores before playing from a position: per channel, the last
+// program, controllers (0 to 119: the channel mode messages aren't chased) and pitch bend
+// sent before it, -1 for none.
+//==============================================================================
+struct MBoxMidiChaseState
+{
+    static constexpr int numChannels = 16;
+    static constexpr int numControllers = 120;
+
+    std::array<std::int8_t, numChannels> m_programs;
+    std::array<std::int8_t, numChannels * numControllers> m_controllers;
+    std::array<std::int16_t, numChannels> m_bends;
+
+    MBoxMidiChaseState() noexcept  { reset(); }
+
+    void reset() noexcept
+    {
+        m_programs.fill (-1);
+        m_controllers.fill (-1);
+        m_bends.fill (-1);
+    }
+
+    // Takes a short MIDI message into the state (other messages are ignored)
+    void apply (const std::uint8_t* bytes, int size) noexcept
+    {
+        const auto status = bytes[0] & 0xf0;
+        const auto channel = (size_t) (bytes[0] & 0x0f);
+
+        if (status == 0xc0 && size >= 2)
+            m_programs[channel] = (std::int8_t) (bytes[1] & 0x7f);
+        else if (status == 0xb0 && size >= 3 && bytes[1] < numControllers)
+            m_controllers[channel * numControllers + bytes[1]] = (std::int8_t) (bytes[2] & 0x7f);
+        else if (status == 0xe0 && size >= 3)
+            m_bends[channel] = (std::int16_t) ((bytes[1] & 0x7f) | ((bytes[2] & 0x7f) << 7));
+    }
+};
+
+//==============================================================================
 // Everything the audio thread needs to play one song, built from a snapshot of the model by
 // buildPlaylistPlayer(). All positions are frames from the start of bar 1 (44100 Hz).
 // Apart from the mix, monitor and metronome states, nothing in it changes once it's handed
@@ -120,6 +158,13 @@ struct MBoxSongPlayer
 
         int m_midiPort { -1 };
         std::vector<MidiEvent> m_midiEvents;
+
+        // The chase state before every midiCheckpointInterval-th event: m_midiCheckpoints[k]
+        // holds the state after the events [0, k * midiCheckpointInterval). A chase starts
+        // from the checkpoint before its position and replays fewer than that many events, so
+        // the audio thread's work doesn't grow with the song's length.
+        static constexpr int midiCheckpointInterval = 256;
+        std::vector<MBoxMidiChaseState> m_midiCheckpoints;
 
         // DMX tracks: the cues of each channel the track drives, sorted by start
         struct DmxCue
@@ -194,6 +239,13 @@ struct MBoxPlaylistPlayer
     int m_maxInsertLatency { 0 };   // the inserts are padded so each path totals m_totalLatency
     int m_totalLatency { 0 };       // every path (live, WAV, clicks) is delayed to this
     std::uint64_t m_generation { 0 };  // set by the renderer when published
+
+    // Message thread: whether a plugin of any chain of this player (live input slot chains,
+    // track inserts, master chains) reported a latency other than the one its path is padded
+    // with since the last call (see MBoxEffectChain::takeLatencyChange). The padding is only
+    // computed by a build: when this returns true, the playlist needs a full build
+    // (buildPlaylistPlayer) to be aligned again. Each change is reported once.
+    bool takeLatencyChange();
 };
 
 //==============================================================================

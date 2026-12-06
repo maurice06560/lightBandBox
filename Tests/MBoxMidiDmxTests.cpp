@@ -153,6 +153,122 @@ public:
             expect (! sent.empty() && sent.back().m_port == MBoxRenderer::allNotesOff);
         }
 
+        beginTest ("A chase on a dense track replays from checkpoints: the same messages as a full scan");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto midi = std::make_unique<MBoxMidiTrack> (0, "Dense");
+
+            for (int i = 0; i < 3000; ++i)
+            {
+                const auto channel = 1 + i % 16;
+                const Bar position { 1 + i / 400, 1 + (i / 100) % 4, 1, (i % 100) * 2 };
+                juce::MidiMessage message;
+
+                switch (i % 7)
+                {
+                    case 0:  message = juce::MidiMessage::programChange (channel, i % 128); break;
+                    case 5:  message = juce::MidiMessage::pitchWheel (channel, (i * 37) % 16384); break;
+                    case 6:  message = juce::MidiMessage::noteOn (channel, 60, (std::uint8_t) 100); break;
+                    default: message = juce::MidiMessage::controllerEvent (channel, (i * 13) % 128, i % 128); break;
+                }
+
+                expect (midi->addEvent (position, message).wasOk());
+            }
+
+            playlist.getSongInstance ("Song")->addTrack (std::move (midi));
+            MBoxRenderer renderer;
+            load (renderer, playlist);
+            const auto& track = renderer.getPublishedPlayer()->m_songs[0]->m_tracks[0];
+            expectEquals ((int) track.m_midiCheckpoints.size(), 3000 / MBoxSongPlayer::Track::midiCheckpointInterval + 1);
+
+            // What the full scan of every event before the frame sends, then the events on it
+            auto expected = [&] (std::int64_t frame)
+            {
+                std::array<int, 16> programs, bends;
+                std::array<int, 16 * 128> controllers;
+                programs.fill (-1);
+                bends.fill (-1);
+                controllers.fill (-1);
+                std::vector<std::vector<int>> out { { MBoxRenderer::allNotesOff } };
+
+                for (const auto& event : track.m_midiEvents)
+                {
+                    if (event.m_frame >= frame)
+                        break;
+
+                    const auto status = event.m_bytes[0] & 0xf0;
+                    const auto channel = (size_t) (event.m_bytes[0] & 0x0f);
+
+                    if (status == 0xc0)
+                        programs[channel] = event.m_bytes[1];
+                    else if (status == 0xb0 && event.m_bytes[1] < 120)
+                        controllers[channel * 128 + event.m_bytes[1]] = event.m_bytes[2];
+                    else if (status == 0xe0)
+                        bends[channel] = event.m_bytes[1] | (event.m_bytes[2] << 7);
+                }
+
+                for (size_t channel = 0; channel < 16; ++channel)
+                {
+                    if (programs[channel] >= 0)
+                        out.push_back ({ 0, (int) (0xc0 | channel), programs[channel] });
+
+                    for (size_t controller = 0; controller < 128; ++controller)
+                        if (controllers[channel * 128 + controller] >= 0)
+                            out.push_back ({ 0, (int) (0xb0 | channel), (int) controller, controllers[channel * 128 + controller] });
+
+                    if (bends[channel] >= 0)
+                        out.push_back ({ 0, (int) (0xe0 | channel), bends[channel] & 0x7f, bends[channel] >> 7 });
+                }
+
+                for (const auto& event : track.m_midiEvents)
+                {
+                    if (event.m_frame != frame)
+                        continue;
+
+                    std::vector<int> message { 0 };
+
+                    for (int i = 0; i < event.m_size; ++i)
+                        message.push_back (event.m_bytes[(size_t) i]);
+
+                    out.push_back (message);
+                }
+
+                return out;
+            };
+
+            auto asLists = [] (const std::vector<MBoxRenderer::MidiOut>& messages)
+            {
+                std::vector<std::vector<int>> out;
+
+                for (const auto& m : messages)
+                {
+                    std::vector<int> message { m.m_port };
+
+                    for (int i = 0; i < m.m_size; ++i)
+                        message.push_back (m.m_bytes[(size_t) i]);
+
+                    out.push_back (message);
+                }
+
+                return out;
+            };
+
+            for (const auto index : { 0, 1, 255, 256, 257, 700, 1500, 2999 })
+            {
+                const auto frame = track.m_midiEvents[(size_t) index].m_frame + (index % 2);
+                renderer.stop();
+                MBoxTest::render (renderer, 2048);
+                drain (renderer);
+
+                renderer.playFrom (frame);
+                MBoxTest::render (renderer, 1, 8, 0.0f, 2, 1);
+                expect (asLists (drain (renderer)) == expected (frame), "event " + juce::String (index));
+            }
+
+            expectEquals ((int) renderer.getDroppedMidiCount(), 0);
+        }
+
         beginTest ("DMX: curves, the latest cue wins, tracks merge by highest value, evaluated at once after a jump");
         {
             MBoxPlaylist playlist ("P");

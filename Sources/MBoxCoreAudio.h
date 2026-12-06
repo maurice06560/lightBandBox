@@ -36,8 +36,8 @@ struct MBOX_EXPORT MBoxResult
 //==============================================================================
 // Something that happened, for the UI and the TCP clients. m_name is the event name of the
 // protocol (transport, playlistLoading, playlistLoaded, songChanged, mixChanged,
-// deviceChanged, tunerChanged, tuner, analysisState, analysisProgress, analysisCompleted,
-// error) and m_json its data as a JSON object.
+// deviceChanged, deviceLost, tunerChanged, tuner, analysisState, analysisProgress,
+// analysisCompleted, error) and m_json its data as a JSON object.
 //==============================================================================
 struct MBOX_EXPORT MBoxEvent
 {
@@ -174,9 +174,17 @@ struct MBOX_EXPORT MBoxCoreOptions
 // public APIs. A second instance, in this process or another one, fails to initialise.
 //
 // Threads: every method must be called on the thread that created the object, which
-// becomes JUCE's message thread. The headless app calls run() on it; a JUCE app's own
+// becomes JUCE's message thread, except quit() and the takeMasterPeak(),
+// takeMetronomePeak() and takeInputPeak() meters, which any thread may call. A call from
+// another thread asserts (debug builds), is logged, and a method returning MBoxResult fails
+// without doing anything. The headless app calls run() on it; a JUCE app's own
 // message loop already serves it. Methods never block on audio: transport and mix changes
 // are queued to the audio thread, and loading a playlist happens in the background.
+//
+// Audio device: only 44100 Hz is supported, so a device that can't run at that rate is
+// refused. When the device fails or disappears, the library keeps running without audio (the
+// transport still moves), emits deviceLost, retries the saved device every few seconds and
+// emits deviceChanged once it's open again.
 //
 // Names: playlist and song names are folder names, unique (ignoring case) and checked by
 // validateItemName(). Positions in the move methods are 0-based. Bus numbers are 1-based.
@@ -196,6 +204,7 @@ class MBOX_EXPORT MBoxCoreAudio {
 
     // Runs JUCE's message loop until quit() is called. For apps without their own loop.
     void run();
+    // Any thread
     void quit();
 
     //==========================================================================
@@ -298,6 +307,7 @@ class MBOX_EXPORT MBoxCoreAudio {
     // Meters: the highest sample level (linear, 1.0 = full scale) since the previous call, of a
     // track of the selected song in a bus, of a bus's output, and of the metronome in a bus.
     // 0 when silent or unknown. Call regularly (a UI timer): each call resets the peak.
+    // takeMasterPeak, takeMetronomePeak and takeInputPeak may be called from any thread.
     float takeTrackPeak (int bus, int trackId);
     float takeMasterPeak (int bus);
     float takeMetronomePeak (int bus);
@@ -357,8 +367,11 @@ class MBOX_EXPORT MBoxCoreAudio {
     // Cheap (cached values), so a UI can poll it.
     MBoxLatencyInfo getLatency() const;
     std::vector<int> getAvailableBufferSizes() const;
-    // Empty names mean the type's default devices
+    // Empty names mean the type's default devices. Fails for a device that can't be opened or
+    // doesn't support 44100 Hz: the previous device is then opened again (or, when even that
+    // fails, the library runs without audio and emits deviceLost).
     MBoxResult setAudioDevice (const std::string& type, const std::string& inputDevice, const std::string& outputDevice);
+    // On failure the previous buffer size is restored
     MBoxResult setBufferSize (int bufferSize);
 
     //==========================================================================

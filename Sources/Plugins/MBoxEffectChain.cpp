@@ -3,6 +3,8 @@
 namespace
 {
     constexpr double maxTailSeconds = 10.0;
+    constexpr double minFlushSeconds = 1.0;  // plugins often report no tail, yet hold some state
+    constexpr int warmUpBlocksPerCancelCheck = 8;
 }
 
 //==============================================================================
@@ -13,6 +15,9 @@ MBoxEffectChain::MBoxEffectChain (int numChannels)
 
 MBoxEffectChain::~MBoxEffectChain()
 {
+    for (auto& plugin : m_plugins)
+        plugin->m_instance->removeListener (this);
+
     // A plugin deleted on another thread can deadlock: JUCE's AU instance holds its lock while
     // it waits for the message thread to dispose of the AU, and the message thread may be in
     // that AU's parameter callback, waiting for the same lock. So a chain dropped by the loader
@@ -44,6 +49,7 @@ void MBoxEffectChain::addPlugin (std::unique_ptr<juce::AudioPluginInstance> inst
     auto plugin = std::make_unique<Plugin>();
     plugin->m_instance = std::move (instance);
     plugin->m_bypassed = bypassed;
+    plugin->m_instance->addListener (this);
     m_plugins.push_back (std::move (plugin));
 }
 
@@ -96,6 +102,7 @@ void MBoxEffectChain::choosePluginLayout (Plugin& plugin)
 void MBoxEffectChain::prepare (double sampleRate, int maxBlockSize)
 {
     m_maxBlockSize = maxBlockSize;
+    m_sampleRate = sampleRate;
     int maxPluginChannels = m_numChannels;
 
     for (auto& plugin : m_plugins)
@@ -108,6 +115,8 @@ void MBoxEffectChain::prepare (double sampleRate, int maxBlockSize)
 
     m_scratch.setSize (maxPluginChannels, maxBlockSize);
     m_midi.ensureSize (256);
+    m_paddedLatency = getLatencySamples();
+    updateTailLength();
 }
 
 int MBoxEffectChain::getLatencySamples() const noexcept
@@ -120,19 +129,53 @@ int MBoxEffectChain::getLatencySamples() const noexcept
     return latency;
 }
 
-double MBoxEffectChain::getTailLengthSeconds() const noexcept
+void MBoxEffectChain::updateTailLength()
 {
     double tail = 0.0;
 
     for (const auto& plugin : m_plugins)
         tail = juce::jmax (tail, plugin->m_instance->getTailLengthSeconds());
 
-    return juce::jmin (tail, maxTailSeconds);
+    m_tailSeconds.store (juce::jlimit (0.0, maxTailSeconds, tail), std::memory_order_relaxed);
+}
+
+int MBoxEffectChain::getFlushFrames() const noexcept
+{
+    if (m_plugins.empty())
+        return 0;
+
+    const auto tail = juce::jmax (minFlushSeconds, getTailLengthSeconds());
+    return getLatencySamples() + (int) std::ceil (tail * m_sampleRate);
+}
+
+//==============================================================================
+// Latency changes: the callback (any thread) only raises a flag; the message thread compares
+//==============================================================================
+void MBoxEffectChain::audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&)
+{
+    // Any change: a preset or state change can also change the tail
+    m_pluginsChanged.store (true, std::memory_order_release);
+}
+
+bool MBoxEffectChain::takeLatencyChange()
+{
+    if (! m_pluginsChanged.exchange (false, std::memory_order_acquire))
+        return false;
+
+    updateTailLength();
+    const auto latency = getLatencySamples();
+
+    if (latency == m_paddedLatency)
+        return false;
+
+    m_paddedLatency = latency;  // reported once
+    return true;
 }
 
 void MBoxEffectChain::setCompensatedLatency (int totalLatency)
 {
-    m_delayLength = juce::jmax (0, totalLatency - getLatencySamples());
+    m_paddedLatency = getLatencySamples();
+    m_delayLength = juce::jmax (0, totalLatency - m_paddedLatency);
     m_delayPosition = 0;
     m_delay.setSize (m_numChannels, juce::jmax (1, m_delayLength));
     m_delay.clear();
@@ -144,23 +187,35 @@ void MBoxEffectChain::clearDelay() noexcept
     m_delayPosition = 0;
 }
 
-void MBoxEffectChain::warmUp (double seconds)
+bool MBoxEffectChain::warmUp (double seconds, const std::function<bool()>& shouldCancel)
 {
     if (m_plugins.empty() || m_maxBlockSize <= 0)
-        return;
+        return ! (shouldCancel && shouldCancel());
+
+    // Tails decaying on silence would reach denormals, which are slow on x86
+    const juce::ScopedNoDenormals noDenormals;
 
     juce::AudioBuffer<float> silence (m_numChannels, m_maxBlockSize);
     const auto sampleRate = m_plugins.front()->m_instance->getSampleRate();
     const auto numBlocks = (int) std::ceil (seconds * sampleRate / m_maxBlockSize);
+    bool completed = true;
 
     for (int i = 0; i < numBlocks; ++i)
     {
+        if (i % warmUpBlocksPerCancelCheck == 0 && shouldCancel && shouldCancel())
+        {
+            completed = false;
+            break;
+        }
+
         silence.clear();
         process (silence.getArrayOfWritePointers(), m_maxBlockSize);
     }
 
     // Leave the compensation delay empty for the first real block
     m_delay.clear();
+    m_delayPosition = 0;
+    return completed;
 }
 
 //==============================================================================

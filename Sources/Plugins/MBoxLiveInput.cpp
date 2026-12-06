@@ -83,10 +83,23 @@ void MBoxLiveInput::clearDelays() noexcept
         m_entries[(size_t) i].m_chain->clearDelay();
 }
 
-void MBoxLiveInput::warmUp (double seconds)
+bool MBoxLiveInput::warmUp (double seconds, const std::function<bool()>& shouldCancel)
 {
     for (int i = 0, count = numEntries(); i < count; ++i)
-        m_entries[(size_t) i].m_chain->warmUp (seconds);
+        if (! m_entries[(size_t) i].m_chain->warmUp (seconds, shouldCancel))
+            return false;
+
+    return true;
+}
+
+int MBoxLiveInput::getFlushFrames() const noexcept
+{
+    int frames = 0;
+
+    for (int i = 0, count = numEntries(); i < count; ++i)
+        frames = juce::jmax (frames, m_entries[(size_t) i].m_chain->getFlushFrames());
+
+    return frames;
 }
 
 int MBoxLiveInput::findEntry (const std::optional<MBoxSlotRef>& slot) const noexcept
@@ -157,4 +170,23 @@ void MBoxLiveInput::process (float* samples, int numFrames, const std::optional<
     }
 
     juce::FloatVectorOperations::copy (samples, m_output.get(), numFrames);
+}
+
+void MBoxLiveInput::processSilence (int numFrames) noexcept
+{
+    for (int index = 0, count = numEntries(); index < count; ++index)
+    {
+        auto& entry = m_entries[(size_t) index];
+        const bool isActive = index == m_active;
+
+        if (! isActive && entry.m_tailRemaining <= 0)
+            continue;
+
+        juce::FloatVectorOperations::clear (m_input.get(), numFrames);
+        float* channels[] = { m_input.get() };
+        entry.m_chain->process (channels, numFrames);
+
+        if (! isActive)
+            entry.m_tailRemaining -= numFrames;
+    }
 }

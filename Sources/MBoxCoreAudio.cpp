@@ -30,6 +30,33 @@ namespace
 
     constexpr int timerIntervalMs = 50;     // events at most 20 times per second
     constexpr int saveDelayMs = 1000;       // save this long after the last change
+    constexpr int deviceRetryMs = 3000;     // a lost device is reopened this often (it scans the devices)
+    constexpr int loaderShutdownTimeoutMs = 30000;
+
+    // Whether the caller is on the message thread: the thread that created MBoxCoreAudio, which
+    // every method but a few documented ones needs. Asserts, and logs the first time, otherwise.
+    bool isOnApiThread (const char* method)
+    {
+        if (juce::MessageManager::existsAndIsCurrentThread())
+            return true;
+
+        static std::atomic<bool> logged { false };
+
+        if (! logged.exchange (true))
+            juce::Logger::writeToLog (juce::String ("MBoxCoreAudio: ") + method
+                                      + " called from another thread than the one that created MBoxCoreAudio");
+
+        jassertfalse;
+        return false;
+    }
+
+    // One line at the top of each public method: methods returning MBoxResult fail when called
+    // from another thread; the others only assert (see isOnApiThread)
+    #define MBOX_REQUIRE_API_THREAD() \
+        if (! isOnApiThread (__func__)) \
+            return MBoxResult::fail (std::string (__func__) + " must be called on the thread that created MBoxCoreAudio")
+
+    #define MBOX_CHECK_API_THREAD()  isOnApiThread (__func__)
 
     MBoxResult toResult (const juce::Result& result)
     {
@@ -167,6 +194,12 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     void updateTuner();
     void emitTunerChanged();
 
+    // Audio device loss: the engine runs the null device; the saved device is reopened
+    // every deviceRetryMs from the timer
+    void deviceLost (const juce::String& reason);
+    void retryLostDevice();
+    void emitDeviceChanged();
+
     MBoxPlaylist* findPlaylist (const juce::String& name) const;
     MBoxSong* getSelectedSong() const;
     MBoxSongPlayer* getRuntimeSong (const juce::String& songName) const;
@@ -230,6 +263,10 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     std::unique_ptr<MBoxAnalyzer> m_analyzer;    // shut down before the engine stops, freed after
     std::unique_ptr<MBoxServer> m_server;
     juce::ThreadPool m_loader { juce::ThreadPoolOptions {}.withNumberOfThreads (1).withThreadName ("MBox loader") };
+
+    // Audio device loss
+    bool m_retryLostDevice { false };        // once a real device was asked for (not in tests)
+    juce::uint32 m_lastDeviceRetryMs { 0 };
 
     // Selection and loading
     juce::String m_loadedPlaylist, m_selectedSong;
@@ -326,8 +363,14 @@ MBoxCoreAudio::Impl::Impl (MBoxCoreAudio& owner, const MBoxCoreOptions& options)
     m_analyzer = std::make_unique<MBoxAnalyzer> (*m_analysisDatabase, m_audioEngine->getRenderer(),
                                                  [this] (const char* name, const juce::var& data) { emit (name, data); });
 
+    m_audioEngine->setDeviceLostCallback ([this] (const juce::String& reason) { deviceLost (reason); });
+
     if (options.m_openAudioDevice)
     {
+        // Without a device now, the timer keeps trying to open it
+        m_retryLostDevice = true;
+        m_lastDeviceRetryMs = juce::Time::getMillisecondCounter();
+
         if (const auto result = m_audioEngine->initialise (m_rig.m_device); result.failed())
         {
             m_initialisationErrors.add ("Audio device: " + result.getErrorMessage());
@@ -367,10 +410,15 @@ MBoxCoreAudio::Impl::~Impl()
 {
     masterReference.clear();
     stopTimer();
+    m_audioEngine->setDeviceLostCallback (nullptr);
 
-    // Cancel and wait for a playlist load in progress
+    // Cancel and wait for a playlist load in progress. Bumping the generation makes the build
+    // stop between steps, including while it waits for this thread to create plugins.
     ++m_loadGeneration;
-    m_loader.removeAllJobs (true, 30000);
+
+    if (! m_loader.removeAllJobs (true, loaderShutdownTimeoutMs))
+        juce::Logger::writeToLog ("MBoxCoreAudio: the playlist loader didn't stop within "
+                                  + juce::String (loaderShutdownTimeoutMs / 1000) + " s");
 
     if (m_dirty && ! m_readOnly && m_storage != nullptr)
         doSave();
@@ -382,6 +430,9 @@ MBoxCoreAudio::Impl::~Impl()
     if (m_analyzer != nullptr)
         m_analyzer->shutdown();
 
+    // The MIDI and DMX threads read the renderer: they stop before it's freed with the engine
+    m_midiSender.reset();
+    m_dmxSender.reset();
     m_audioEngine.reset();
     m_analyzer.reset();
     m_analysisDatabase.reset();
@@ -399,7 +450,20 @@ MBoxCoreAudio::Impl::~Impl()
 //==============================================================================
 void MBoxCoreAudio::Impl::timerCallback()
 {
+    m_audioEngine->checkDevice();
+    retryLostDevice();
     getRenderer().collectGarbage();
+
+    // A running plugin changed its latency (a parameter, a preset): the paths are padded for the
+    // old one. Only a full build pads them again (a song rebuild keeps the running chains).
+    if (! m_loading && ! audioChangesBlocked())
+    {
+        if (auto* player = getRenderer().getPublishedPlayer(); player != nullptr && player->takeLatencyChange())
+        {
+            juce::Logger::writeToLog ("MBoxCoreAudio: a plugin changed its latency: rebuilding " + m_loadedPlaylist);
+            rebuildIfLoaded (m_loadedPlaylist);
+        }
+    }
 
     if (m_analyzer != nullptr)
         m_analyzer->update();
@@ -501,6 +565,46 @@ void MBoxCoreAudio::Impl::emitTunerChanged()
     set (data, "on", m_tunerOn);
     set (data, "input", m_tunerInput);
     emit (MBoxComAPI::Event::tunerChanged, data);
+}
+
+//==============================================================================
+// Audio device loss and recovery
+//==============================================================================
+void MBoxCoreAudio::Impl::deviceLost (const juce::String& reason)
+{
+    juce::Logger::writeToLog ("MBoxCoreAudio: audio device lost: " + reason);
+    m_lastDeviceRetryMs = juce::Time::getMillisecondCounter();
+
+    auto data = makeObject();
+    set (data, "message", reason);
+    emit (MBoxComAPI::Event::deviceLost, data);
+}
+
+void MBoxCoreAudio::Impl::retryLostDevice()
+{
+    if (! m_retryLostDevice || ! m_audioEngine->isDeviceLost() || audioChangesBlocked()
+        || juce::Time::getMillisecondCounter() - m_lastDeviceRetryMs < (juce::uint32) deviceRetryMs)
+        return;
+
+    m_lastDeviceRetryMs = juce::Time::getMillisecondCounter();
+
+    if (m_audioEngine->reconnect (m_rig.m_device).failed())
+        return;
+
+    juce::Logger::writeToLog ("MBoxCoreAudio: audio device reopened");
+    emitDeviceChanged();
+}
+
+void MBoxCoreAudio::Impl::emitDeviceChanged()
+{
+    const auto info = m_owner.getCurrentDevice();
+    auto data = makeObject();
+    set (data, "type", juce::String (info.m_type));
+    set (data, "input", juce::String (info.m_inputDevice));
+    set (data, "output", juce::String (info.m_outputDevice));
+    set (data, "bufferSize", info.m_bufferSize);
+    set (data, "sampleRate", info.m_sampleRate);
+    emit (MBoxComAPI::Event::deviceChanged, data);
 }
 
 void MBoxCoreAudio::Impl::emit (const char* name, const juce::var& data)
@@ -1289,6 +1393,8 @@ MBoxCoreAudio::~MBoxCoreAudio() = default;
 
 MBoxResult MBoxCoreAudio::getInitialisationResult() const
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->m_initialisationErrors.isEmpty()
                ? MBoxResult::ok()
                : MBoxResult::fail (m_impl->m_initialisationErrors.joinIntoString ("; ").toStdString());
@@ -1296,6 +1402,8 @@ MBoxResult MBoxCoreAudio::getInitialisationResult() const
 
 void MBoxCoreAudio::run()
 {
+    MBOX_CHECK_API_THREAD();
+
    #if JUCE_MAC
     juce::initialiseNSApplication();  // returns the existing one inside a JUCE app
    #endif
@@ -1313,6 +1421,8 @@ void MBoxCoreAudio::quit()
 //==============================================================================
 MBoxResult MBoxCoreAudio::addPlaylist (const std::string& name)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     const juce::String playlistName (name);
 
     if (const auto result = validateItemName (playlistName); result.failed())
@@ -1328,6 +1438,8 @@ MBoxResult MBoxCoreAudio::addPlaylist (const std::string& name)
 
 MBoxResult MBoxCoreAudio::removePlaylist (const std::string& name)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1356,6 +1468,8 @@ MBoxResult MBoxCoreAudio::removePlaylist (const std::string& name)
 
 std::vector<std::string> MBoxCoreAudio::getPlaylistNames() const
 {
+    MBOX_CHECK_API_THREAD();
+
     std::vector<std::string> names;
 
     for (const auto& playlist : m_impl->m_playlists)
@@ -1366,6 +1480,8 @@ std::vector<std::string> MBoxCoreAudio::getPlaylistNames() const
 
 MBoxResult MBoxCoreAudio::movePlaylistPosition (const std::string& name, int to)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto& playlists = m_impl->m_playlists;
     auto it = std::find_if (playlists.begin(), playlists.end(),
                             [&] (const auto& playlist) { return playlist->getName().equalsIgnoreCase (juce::String (name)); });
@@ -1385,6 +1501,8 @@ MBoxResult MBoxCoreAudio::movePlaylistPosition (const std::string& name, int to)
 
 MBoxResult MBoxCoreAudio::renamePlaylist (const std::string& playlistName, const std::string& newName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1427,6 +1545,8 @@ MBoxResult MBoxCoreAudio::renamePlaylist (const std::string& playlistName, const
 //==============================================================================
 MBoxResult MBoxCoreAudio::copyPlaylist (const std::string& playlistName, const std::string& newName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto* playlist = m_impl->findPlaylist (playlistName);
 
     if (playlist == nullptr)
@@ -1473,6 +1593,8 @@ MBoxResult MBoxCoreAudio::copyPlaylist (const std::string& playlistName, const s
 
 MBoxResult MBoxCoreAudio::addSong (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1491,6 +1613,8 @@ MBoxResult MBoxCoreAudio::addSong (const std::string& playlistName, const std::s
 
 MBoxResult MBoxCoreAudio::removeSong (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1508,8 +1632,13 @@ MBoxResult MBoxCoreAudio::removeSong (const std::string& playlistName, const std
 
     if (isLoaded && m_impl->m_selectedSong.equalsIgnoreCase (song->getName()))
     {
+        // The next song is selected, or the previous one for the last song: one that stays
         m_impl->getRenderer().stop();
-        m_impl->m_selectedSong = playlist->getSongs().size() > 1 ? playlist->getSongs().front()->getName() : juce::String();
+        const auto& songs = playlist->getSongs();
+        const auto index = (size_t) playlist->getSongIndex (song->getName());
+        m_impl->m_selectedSong = index + 1 < songs.size() ? songs[index + 1]->getName()
+                               : index > 0                ? songs[index - 1]->getName()
+                                                          : juce::String();
     }
 
     if (const auto result = m_impl->m_storage->trashSongDirectory (playlist->getName(), song->getName()); result.failed())
@@ -1532,6 +1661,8 @@ MBoxResult MBoxCoreAudio::removeSong (const std::string& playlistName, const std
 
 std::vector<std::string> MBoxCoreAudio::getSongNames (const std::string& playlistName) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (auto* playlist = m_impl->findPlaylist (playlistName))
         return toStdStrings (playlist->getSongNames());
 
@@ -1540,6 +1671,8 @@ std::vector<std::string> MBoxCoreAudio::getSongNames (const std::string& playlis
 
 MBoxResult MBoxCoreAudio::moveSong (const std::string& playlistName, const std::string& songName, int to)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1558,6 +1691,8 @@ MBoxResult MBoxCoreAudio::moveSong (const std::string& playlistName, const std::
 
 MBoxResult MBoxCoreAudio::renameSong (const std::string& playlistName, const std::string& songName, const std::string& newName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1600,6 +1735,8 @@ MBoxResult MBoxCoreAudio::renameSong (const std::string& playlistName, const std
 
 MBoxResult MBoxCoreAudio::selectSong (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1637,19 +1774,23 @@ MBoxResult MBoxCoreAudio::selectSong (const std::string& playlistName, const std
 //==============================================================================
 MBoxSong* MBoxCoreAudio::getSongInstance (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_CHECK_API_THREAD();
+
     if (auto* playlist = m_impl->findPlaylist (playlistName))
         return playlist->getSongInstance (songName);
 
     return nullptr;
 }
 
-MBoxRig* MBoxCoreAudio::getRig()                    { return &m_impl->m_rig; }
-MBoxBank* MBoxCoreAudio::getBanks()                 { return m_impl->m_banks.data(); }
-MBoxAudioEngine* MBoxCoreAudio::getAudioEngine()    { return m_impl->m_audioEngine.get(); }
-MBoxPluginHost* MBoxCoreAudio::getPluginHost()      { return m_impl->m_pluginHost.get(); }
+MBoxRig* MBoxCoreAudio::getRig()                    { MBOX_CHECK_API_THREAD(); return &m_impl->m_rig; }
+MBoxBank* MBoxCoreAudio::getBanks()                 { MBOX_CHECK_API_THREAD(); return m_impl->m_banks.data(); }
+MBoxAudioEngine* MBoxCoreAudio::getAudioEngine()    { MBOX_CHECK_API_THREAD(); return m_impl->m_audioEngine.get(); }
+MBoxPluginHost* MBoxCoreAudio::getPluginHost()      { MBOX_CHECK_API_THREAD(); return m_impl->m_pluginHost.get(); }
 
 MBoxResult MBoxCoreAudio::songChanged (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1683,6 +1824,8 @@ MBoxResult MBoxCoreAudio::songChanged (const std::string& playlistName, const st
 
 MBoxResult MBoxCoreAudio::metronomeChanged (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (getSongInstance (playlistName, songName) == nullptr)
         return MBoxResult::fail ("No song " + songName + " in playlist " + playlistName);
 
@@ -1694,6 +1837,8 @@ MBoxResult MBoxCoreAudio::metronomeChanged (const std::string& playlistName, con
 MBoxResult MBoxCoreAudio::importAudioFile (const std::string& playlistName, const std::string& songName, int trackId,
                                            const std::string& filePath)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1746,6 +1891,8 @@ MBoxResult MBoxCoreAudio::importAudioFile (const std::string& playlistName, cons
 
 MBoxResult MBoxCoreAudio::rigChanged()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1760,6 +1907,8 @@ MBoxResult MBoxCoreAudio::rigChanged()
 
 MBoxResult MBoxCoreAudio::banksChanged()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -1770,6 +1919,8 @@ MBoxResult MBoxCoreAudio::banksChanged()
 
 MBoxResult MBoxCoreAudio::save()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return toResult (m_impl->doSave());
 }
 
@@ -1778,6 +1929,8 @@ MBoxResult MBoxCoreAudio::save()
 //==============================================================================
 MBoxResult MBoxCoreAudio::play()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->m_loading)
         return MBoxResult::fail ("A playlist is loading");
 
@@ -1788,24 +1941,27 @@ MBoxResult MBoxCoreAudio::play()
     if (m_impl->isSelectedSongArmed())
         return startAnalysis();
 
-    m_impl->getRenderer().play();
-    return MBoxResult::ok();
+    return m_impl->getRenderer().play() ? MBoxResult::ok() : MBoxResult::fail ("The audio engine isn't taking commands (no audio callback is running)");
 }
 
 MBoxResult MBoxCoreAudio::pause()
 {
-    m_impl->getRenderer().pause();
-    return MBoxResult::ok();
+    MBOX_REQUIRE_API_THREAD();
+
+    return m_impl->getRenderer().pause() ? MBoxResult::ok() : MBoxResult::fail ("The audio engine isn't taking commands (no audio callback is running)");
 }
 
 MBoxResult MBoxCoreAudio::stop()
 {
-    m_impl->getRenderer().stop();
-    return MBoxResult::ok();
+    MBOX_REQUIRE_API_THREAD();
+
+    return m_impl->getRenderer().stop() ? MBoxResult::ok() : MBoxResult::fail ("The audio engine isn't taking commands (no audio callback is running)");
 }
 
 MBoxResult MBoxCoreAudio::playFrom (const std::string& position)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->m_loading)
         return MBoxResult::fail ("A playlist is loading");
 
@@ -1820,12 +1976,13 @@ MBoxResult MBoxCoreAudio::playFrom (const std::string& position)
     if (! Bar::fromString (position, bar) || ! timeline.isValidPosition (bar))
         return MBoxResult::fail ("Invalid position " + position);
 
-    m_impl->getRenderer().playFrom (timeline.barToFrames (bar));
-    return MBoxResult::ok();
+    return m_impl->getRenderer().playFrom (timeline.barToFrames (bar)) ? MBoxResult::ok() : MBoxResult::fail ("The audio engine isn't taking commands (no audio callback is running)");
 }
 
 MBoxTransportInfo MBoxCoreAudio::getTransportInfo() const
 {
+    MBOX_CHECK_API_THREAD();
+
     MBoxTransportInfo info;
     const auto status = m_impl->getRenderer().getStatus();
     info.m_state = toString (status.m_state);
@@ -1859,26 +2016,36 @@ MBoxTransportInfo MBoxCoreAudio::getTransportInfo() const
 //==============================================================================
 MBoxResult MBoxCoreAudio::setTrackVolume (int bus, int trackId, double volumeDb)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeTrackMix (bus, trackId, [&] (MBoxTrackMix& mix) { mix.m_volume = juce::jmin (maxVolumeDb, volumeDb); });
 }
 
 MBoxResult MBoxCoreAudio::setTrackBalance (int bus, int trackId, double balance)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeTrackMix (bus, trackId, [&] (MBoxTrackMix& mix) { mix.m_balance = juce::jlimit (-1.0, 1.0, balance); });
 }
 
 MBoxResult MBoxCoreAudio::setTrackMute (int bus, int trackId, bool mute)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeTrackMix (bus, trackId, [&] (MBoxTrackMix& mix) { mix.m_mute = mute; });
 }
 
 MBoxResult MBoxCoreAudio::setTrackSolo (int bus, int trackId, bool solo)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeTrackMix (bus, trackId, [&] (MBoxTrackMix& mix) { mix.m_solo = solo; });
 }
 
 MBoxResult MBoxCoreAudio::setTrackMonitor (int trackId, bool on)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     MBoxPlaylist* playlist = nullptr;
     MBoxPhysicalTrack* physical = nullptr;
 
@@ -1898,6 +2065,8 @@ MBoxResult MBoxCoreAudio::setTrackMonitor (int trackId, bool on)
 
 MBoxResult MBoxCoreAudio::setTrackInput (int trackId, int input)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     MBoxPlaylist* playlist = nullptr;
     MBoxPhysicalTrack* physical = nullptr;
 
@@ -1920,6 +2089,8 @@ MBoxResult MBoxCoreAudio::setTrackInput (int trackId, int input)
 
 MBoxResult MBoxCoreAudio::setTrackDIOutput (int trackId, int output)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     MBoxPlaylist* playlist = nullptr;
     MBoxPhysicalTrack* physical = nullptr;
 
@@ -1942,6 +2113,8 @@ MBoxResult MBoxCoreAudio::setTrackDIOutput (int trackId, int output)
 
 MBoxResult MBoxCoreAudio::setTrackInstrument (int trackId, MBoxInstrumentType instrument)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto* song = m_impl->getSelectedSong();
 
     if (song == nullptr)
@@ -1975,26 +2148,36 @@ MBoxResult MBoxCoreAudio::setTrackInstrument (int trackId, MBoxInstrumentType in
 
 MBoxResult MBoxCoreAudio::setBusVolume (int bus, double volumeDb)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setMasterVolume (volumeDb); });
 }
 
 MBoxResult MBoxCoreAudio::setBusBalance (int bus, double balance)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setMasterBalance (balance); });
 }
 
 MBoxResult MBoxCoreAudio::setMetronomeVolume (int bus, double volumeDb)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeBus (bus, [&] (MBoxMixBus& settings) { settings.setClickVolume (volumeDb); });
 }
 
 MBoxResult MBoxCoreAudio::setMetronomeInMix (int bus, bool on)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->changeBus (bus, [on] (MBoxMixBus& b) { b.setClickOn (on); });
 }
 
 float MBoxCoreAudio::takeTrackPeak (int bus, int trackId)
 {
+    MBOX_CHECK_API_THREAD();
+
     if (bus < 1 || bus > numberOfMixBus)
         return 0.0f;
 
@@ -2011,6 +2194,8 @@ float MBoxCoreAudio::takeInputPeak (int input)    { return m_impl->getRenderer()
 
 MBoxResult MBoxCoreAudio::setMetronomeState (const std::string& state)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     MetronomeState metronome;
 
     if (! fromString (state, metronome))
@@ -2029,6 +2214,8 @@ MBoxResult MBoxCoreAudio::setMetronomeState (const std::string& state)
 
 std::string MBoxCoreAudio::getMixJson (int bus) const
 {
+    MBOX_CHECK_API_THREAD();
+
     juce::Array<juce::var> tracks;
     auto* song = m_impl->getSelectedSong();
 
@@ -2068,6 +2255,8 @@ std::string MBoxCoreAudio::getMixJson (int bus) const
 //==============================================================================
 std::vector<MBoxEffectInfo> MBoxCoreAudio::getEffects (const MBoxEffectTarget& target) const
 {
+    MBOX_CHECK_API_THREAD();
+
     std::vector<MBoxEffectInfo> result;
 
     if (auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong))
@@ -2092,6 +2281,8 @@ std::vector<MBoxEffectInfo> MBoxCoreAudio::getEffects (const MBoxEffectTarget& t
 
 std::vector<MBoxParameterInfo> MBoxCoreAudio::getEffectParameters (const MBoxEffectTarget& target, int effectIndex) const
 {
+    MBOX_CHECK_API_THREAD();
+
     std::vector<MBoxParameterInfo> result;
     const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
 
@@ -2135,6 +2326,8 @@ std::vector<MBoxParameterInfo> MBoxCoreAudio::getEffectParameters (const MBoxEff
 
 MBoxResult MBoxCoreAudio::setEffectParameter (const MBoxEffectTarget& target, int effectIndex, const std::string& parameterId, float value)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2165,6 +2358,8 @@ MBoxResult MBoxCoreAudio::setEffectParameter (const MBoxEffectTarget& target, in
 
 MBoxResult MBoxCoreAudio::setEffectBypass (const MBoxEffectTarget& target, int effectIndex, bool bypassed)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2185,6 +2380,8 @@ MBoxResult MBoxCoreAudio::setEffectBypass (const MBoxEffectTarget& target, int e
 MBoxResult MBoxCoreAudio::setEffectParameters (const MBoxEffectTarget& target, int effectIndex,
                                                const std::vector<std::pair<std::string, float>>& values)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2221,6 +2418,8 @@ MBoxResult MBoxCoreAudio::setEffectParameters (const MBoxEffectTarget& target, i
 
 int MBoxCoreAudio::findEffect (const MBoxEffectTarget& target, const std::string& instanceId) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong))
         for (size_t i = 0; i < effects->size(); ++i)
             if ((*effects)[i].m_instanceId == juce::String (instanceId))
@@ -2231,6 +2430,8 @@ int MBoxCoreAudio::findEffect (const MBoxEffectTarget& target, const std::string
 
 std::vector<MBoxAvailableEffect> MBoxCoreAudio::getAvailableEffects() const
 {
+    MBOX_CHECK_API_THREAD();
+
     std::vector<MBoxAvailableEffect> result;
 
     for (const auto& description : m_impl->m_pluginHost->getKnownPlugins())
@@ -2256,6 +2457,8 @@ std::vector<MBoxAvailableEffect> MBoxCoreAudio::getAvailableEffects() const
 MBoxResult MBoxCoreAudio::addEffect (const MBoxEffectTarget& target, const MBoxAvailableEffect& plugin, int position,
                                      std::string* instanceId)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     std::optional<juce::PluginDescription> description;
 
     for (const auto& known : m_impl->m_pluginHost->getKnownPlugins())
@@ -2282,6 +2485,8 @@ MBoxResult MBoxCoreAudio::addEffect (const MBoxEffectTarget& target, const MBoxA
 
 MBoxResult MBoxCoreAudio::removeEffect (const MBoxEffectTarget& target, int effectIndex)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->structuralEffectChange (target, [&] (std::vector<MBoxEffect>& effects)
     {
         if (! juce::isPositiveAndBelow (effectIndex, (int) effects.size()))
@@ -2294,6 +2499,8 @@ MBoxResult MBoxCoreAudio::removeEffect (const MBoxEffectTarget& target, int effe
 
 MBoxResult MBoxCoreAudio::moveEffect (const MBoxEffectTarget& target, int effectIndex, int newPosition)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return m_impl->structuralEffectChange (target, [&] (std::vector<MBoxEffect>& effects)
     {
         if (! juce::isPositiveAndBelow (effectIndex, (int) effects.size()) || ! juce::isPositiveAndBelow (newPosition, (int) effects.size()))
@@ -2308,6 +2515,8 @@ MBoxResult MBoxCoreAudio::moveEffect (const MBoxEffectTarget& target, int effect
 
 std::vector<MBoxEffectPreset> MBoxCoreAudio::getEffectPresets (const MBoxEffectTarget& target, int effectIndex) const
 {
+    MBOX_CHECK_API_THREAD();
+
     std::vector<MBoxEffectPreset> presets;
     const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
 
@@ -2321,6 +2530,8 @@ std::vector<MBoxEffectPreset> MBoxCoreAudio::getEffectPresets (const MBoxEffectT
 
 MBoxResult MBoxCoreAudio::loadEffectPreset (const MBoxEffectTarget& target, int effectIndex, int presetIndex)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2343,6 +2554,8 @@ MBoxResult MBoxCoreAudio::loadEffectPreset (const MBoxEffectTarget& target, int 
 
 std::vector<juce::AudioPluginInstance*> MBoxCoreAudio::getRunningPlugins (const MBoxEffectTarget& target, int effectIndex)
 {
+    MBOX_CHECK_API_THREAD();
+
     std::vector<juce::AudioPluginInstance*> plugins;
 
     for (auto* chain : m_impl->getRuntimeChains (target, m_impl->m_selectedSong))
@@ -2354,6 +2567,8 @@ std::vector<juce::AudioPluginInstance*> MBoxCoreAudio::getRunningPlugins (const 
 
 MBoxResult MBoxCoreAudio::effectChanged (const MBoxEffectTarget& target, int effectIndex)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong);
 
     if (effects == nullptr || ! juce::isPositiveAndBelow (effectIndex, (int) effects->size()))
@@ -2376,6 +2591,8 @@ MBoxResult MBoxCoreAudio::effectChanged (const MBoxEffectTarget& target, int eff
 
 MBoxResult MBoxCoreAudio::scanForPlugins()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     return toResult (m_impl->m_pluginHost->scanForPlugins());
 }
 
@@ -2384,16 +2601,22 @@ MBoxResult MBoxCoreAudio::scanForPlugins()
 //==============================================================================
 std::vector<std::string> MBoxCoreAudio::getAvailableDeviceTypes() const
 {
+    MBOX_CHECK_API_THREAD();
+
     return toStdStrings (m_impl->m_audioEngine->getAvailableDeviceTypes());
 }
 
 std::vector<std::string> MBoxCoreAudio::getAvailableDeviceNames (const std::string& type, bool forInput) const
 {
+    MBOX_CHECK_API_THREAD();
+
     return toStdStrings (m_impl->m_audioEngine->getAvailableDeviceNames (type, forInput));
 }
 
 MBoxDeviceInfo MBoxCoreAudio::getCurrentDevice() const
 {
+    MBOX_CHECK_API_THREAD();
+
     const auto settings = m_impl->m_audioEngine->getCurrentDeviceSettings();
     MBoxDeviceInfo info;
     info.m_type = settings.m_typeName.toStdString();
@@ -2410,6 +2633,8 @@ MBoxDeviceInfo MBoxCoreAudio::getCurrentDevice() const
 
 MBoxLatencyInfo MBoxCoreAudio::getLatency() const
 {
+    MBOX_CHECK_API_THREAD();
+
     const auto& engine = *m_impl->m_audioEngine;
     MBoxLatencyInfo info;
     info.m_sampleRate = engine.getSampleRate();
@@ -2433,17 +2658,20 @@ MBoxLatencyInfo MBoxCoreAudio::getLatency() const
 
 std::vector<int> MBoxCoreAudio::getAvailableBufferSizes() const
 {
+    MBOX_CHECK_API_THREAD();
+
     const auto sizes = m_impl->m_audioEngine->getAvailableBufferSizes();
     return { sizes.begin(), sizes.end() };
 }
 
 MBoxResult MBoxCoreAudio::setAudioDevice (const std::string& type, const std::string& inputDevice, const std::string& outputDevice)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
     auto& engine = *m_impl->m_audioEngine;
-    const auto previous = engine.getCurrentDeviceSettings();
 
     MBoxDeviceSettings settings;
     settings.m_typeName = type;
@@ -2451,33 +2679,21 @@ MBoxResult MBoxCoreAudio::setAudioDevice (const std::string& type, const std::st
     settings.m_outputDeviceName = outputDevice;
     settings.m_bufferSize = m_impl->m_rig.m_device.m_bufferSize;
 
-    const auto result = engine.setDevice (settings);
-
-    if (result.failed())
-    {
-        // Back to the previous device, or at least keep the transport running
-        if (previous.isSystemDefault() || engine.setDevice (previous).failed())
-            engine.startWithoutDevice();
-
+    // On failure the engine goes back to the previous device, or else runs the null device
+    if (const auto result = engine.setDevice (settings); result.failed())
         return toResult (result);
-    }
 
     m_impl->m_rig.m_device = engine.getCurrentDeviceSettings();
+    m_impl->m_retryLostDevice = true;
     m_impl->markDirty();
-
-    const auto info = getCurrentDevice();
-    auto data = makeObject();
-    set (data, "type", juce::String (info.m_type));
-    set (data, "input", juce::String (info.m_inputDevice));
-    set (data, "output", juce::String (info.m_outputDevice));
-    set (data, "bufferSize", info.m_bufferSize);
-    set (data, "sampleRate", info.m_sampleRate);
-    m_impl->emit (MBoxComAPI::Event::deviceChanged, data);
+    m_impl->emitDeviceChanged();
     return MBoxResult::ok();
 }
 
 MBoxResult MBoxCoreAudio::setBufferSize (int bufferSize)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2496,11 +2712,15 @@ MBoxResult MBoxCoreAudio::setBufferSize (int bufferSize)
 //==============================================================================
 std::vector<std::string> MBoxCoreAudio::getMidiOutputNames() const
 {
+    MBOX_CHECK_API_THREAD();
+
     return toStdStrings (MBoxMidiSender::getAvailableOutputNames());
 }
 
 std::vector<std::uint8_t> MBoxCoreAudio::getDmxUniverse (int universe) const
 {
+    MBOX_CHECK_API_THREAD();
+
     return m_impl->m_dmxSender->getUniverse (universe);
 }
 
@@ -2509,6 +2729,8 @@ std::vector<std::uint8_t> MBoxCoreAudio::getDmxUniverse (int universe) const
 //==============================================================================
 MBoxResult MBoxCoreAudio::setTunerOn()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2530,6 +2752,8 @@ MBoxResult MBoxCoreAudio::setTunerOn()
 
 MBoxResult MBoxCoreAudio::setTunerOff()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto& impl = *m_impl;
 
     if (! impl.m_tunerOn)
@@ -2544,6 +2768,8 @@ MBoxResult MBoxCoreAudio::setTunerOff()
 
 MBoxResult MBoxCoreAudio::selectTunerInput (int input)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (m_impl->audioChangesBlocked())
         return MBoxResult::fail (analysisBlocksChanges);
 
@@ -2567,14 +2793,16 @@ MBoxResult MBoxCoreAudio::selectTunerInput (int input)
     return MBoxResult::ok();
 }
 
-bool MBoxCoreAudio::isTunerOn() const    { return m_impl->m_tunerOn; }
-int MBoxCoreAudio::getTunerInput() const { return m_impl->m_tunerInput; }
+bool MBoxCoreAudio::isTunerOn() const    { MBOX_CHECK_API_THREAD(); return m_impl->m_tunerOn; }
+int MBoxCoreAudio::getTunerInput() const { MBOX_CHECK_API_THREAD(); return m_impl->m_tunerInput; }
 
 //==============================================================================
 // Analysis
 //==============================================================================
 std::vector<MBoxAnalysisProfile> MBoxCoreAudio::getAnalysisProfiles() const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return {};
 
@@ -2583,6 +2811,8 @@ std::vector<MBoxAnalysisProfile> MBoxCoreAudio::getAnalysisProfiles() const
 
 std::optional<MBoxAnalysisProfile> MBoxCoreAudio::getAnalysisProfile (std::int64_t profileId, int version) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return std::nullopt;
 
@@ -2591,6 +2821,8 @@ std::optional<MBoxAnalysisProfile> MBoxCoreAudio::getAnalysisProfile (std::int64
 
 std::vector<MBoxAnalysisProfile> MBoxCoreAudio::getApplicableAnalysisProfiles (MBoxInstrumentType instrument, MBoxAnalysisPoint point) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return {};
 
@@ -2599,6 +2831,8 @@ std::vector<MBoxAnalysisProfile> MBoxCoreAudio::getApplicableAnalysisProfiles (M
 
 MBoxResult MBoxCoreAudio::createAnalysisProfile (MBoxAnalysisProfile& profile)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return m_impl->analysisUnavailable();
 
@@ -2607,6 +2841,8 @@ MBoxResult MBoxCoreAudio::createAnalysisProfile (MBoxAnalysisProfile& profile)
 
 MBoxResult MBoxCoreAudio::updateAnalysisProfile (MBoxAnalysisProfile& profile)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return m_impl->analysisUnavailable();
 
@@ -2616,11 +2852,15 @@ MBoxResult MBoxCoreAudio::updateAnalysisProfile (MBoxAnalysisProfile& profile)
 
 MBoxAnalysisConfiguration MBoxCoreAudio::getAnalysisConfiguration (const std::string& playlistName, const std::string& songName) const
 {
+    MBOX_CHECK_API_THREAD();
+
     return m_impl->loadAnalysisConfiguration (playlistName, songName, true).value_or (MBoxAnalysisConfiguration {});
 }
 
 MBoxResult MBoxCoreAudio::setAnalysisConfiguration (MBoxAnalysisConfiguration& configuration)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return m_impl->analysisUnavailable();
 
@@ -2636,6 +2876,8 @@ MBoxResult MBoxCoreAudio::setAnalysisConfiguration (MBoxAnalysisConfiguration& c
 MBoxResult MBoxCoreAudio::setAnalysisRange (const std::string& playlistName, const std::string& songName,
                                             const std::string& start, const std::string& end)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto configuration = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
 
     if (! configuration.has_value())
@@ -2649,6 +2891,8 @@ MBoxResult MBoxCoreAudio::setAnalysisRange (const std::string& playlistName, con
 
 MBoxResult MBoxCoreAudio::resetAnalysisConfiguration (const std::string& playlistName, const std::string& songName)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto current = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
 
     if (! current.has_value())
@@ -2684,6 +2928,8 @@ MBoxResult MBoxCoreAudio::resetAnalysisConfiguration (const std::string& playlis
 std::vector<MBoxAnalysisTapConfiguration> MBoxCoreAudio::getAvailableAnalysisTaps (const std::string& playlistName,
                                                                                    const std::string& songName) const
 {
+    MBOX_CHECK_API_THREAD();
+
     auto* song = const_cast<MBoxCoreAudio*> (this)->getSongInstance (playlistName, songName);
 
     if (song == nullptr || ! m_impl->analysisAvailable())
@@ -2695,6 +2941,8 @@ std::vector<MBoxAnalysisTapConfiguration> MBoxCoreAudio::getAvailableAnalysisTap
 MBoxResult MBoxCoreAudio::setAnalysisTapProfile (const std::string& playlistName, const std::string& songName, std::int64_t tapId,
                                                  MBoxInstrumentType instrument, std::int64_t profileId, int profileVersion)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto configuration = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
 
     if (! configuration.has_value())
@@ -2717,6 +2965,8 @@ MBoxResult MBoxCoreAudio::setAnalysisTapProfile (const std::string& playlistName
 
 MBoxResult MBoxCoreAudio::setAnalysisTapEnabled (const std::string& playlistName, const std::string& songName, std::int64_t tapId, bool enabled)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto configuration = m_impl->loadAnalysisConfiguration (playlistName, songName, true);
 
     if (! configuration.has_value())
@@ -2737,6 +2987,8 @@ MBoxResult MBoxCoreAudio::setAnalysisTapEnabled (const std::string& playlistName
 
 MBoxResult MBoxCoreAudio::setAnalysisEnabled (bool enabled)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return m_impl->analysisUnavailable();
 
@@ -2754,11 +3006,15 @@ MBoxResult MBoxCoreAudio::setAnalysisEnabled (bool enabled)
 
 bool MBoxCoreAudio::isAnalysisEnabled() const
 {
+    MBOX_CHECK_API_THREAD();
+
     return m_impl->isSelectedSongArmed();
 }
 
 MBoxResult MBoxCoreAudio::startAnalysis()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     auto& impl = *m_impl;
 
     if (! impl.analysisAvailable())
@@ -2801,6 +3057,8 @@ MBoxResult MBoxCoreAudio::startAnalysis()
 
 MBoxResult MBoxCoreAudio::cancelAnalysis()
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return m_impl->analysisUnavailable();
 
@@ -2816,11 +3074,15 @@ MBoxResult MBoxCoreAudio::cancelAnalysis()
 
 MBoxAnalysisProgress MBoxCoreAudio::getAnalysisProgress() const
 {
+    MBOX_CHECK_API_THREAD();
+
     return m_impl->m_analyzer != nullptr ? m_impl->m_analyzer->getProgress() : MBoxAnalysisProgress {};
 }
 
 std::vector<MBoxAnalysisSessionInfo> MBoxCoreAudio::getAnalysisSessions (const std::string& playlistName, const std::string& songName) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return {};
 
@@ -2829,6 +3091,8 @@ std::vector<MBoxAnalysisSessionInfo> MBoxCoreAudio::getAnalysisSessions (const s
 
 std::optional<MBoxAnalysisSessionInfo> MBoxCoreAudio::getAnalysisSession (std::int64_t sessionId) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return std::nullopt;
 
@@ -2837,6 +3101,8 @@ std::optional<MBoxAnalysisSessionInfo> MBoxCoreAudio::getAnalysisSession (std::i
 
 std::vector<MBoxAnalysisResult> MBoxCoreAudio::getAnalysisResults (std::int64_t sessionId, const MBoxAnalysisResultFilter& filter) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return {};
 
@@ -2845,6 +3111,8 @@ std::vector<MBoxAnalysisResult> MBoxCoreAudio::getAnalysisResults (std::int64_t 
 
 std::optional<MBoxAnalysisResult> MBoxCoreAudio::getAnalysisResult (std::int64_t resultId, const MBoxAnalysisResultFilter& filter) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return std::nullopt;
 
@@ -2853,6 +3121,8 @@ std::optional<MBoxAnalysisResult> MBoxCoreAudio::getAnalysisResult (std::int64_t
 
 std::vector<MBoxAnalysisFrame> MBoxCoreAudio::getAnalysisFrames (std::int64_t resultId, const MBoxAnalysisFrameQuery& query, int* total) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return {};
 
@@ -2867,6 +3137,8 @@ std::vector<MBoxAnalysisFrame> MBoxCoreAudio::getAnalysisFrames (std::int64_t re
 
 std::optional<MBoxSpectrumMeasurement> MBoxCoreAudio::getAnalysisSpectrum (std::int64_t spectrumId) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return std::nullopt;
 
@@ -2875,6 +3147,8 @@ std::optional<MBoxSpectrumMeasurement> MBoxCoreAudio::getAnalysisSpectrum (std::
 
 std::vector<MBoxCrossTrackAnalysisResult> MBoxCoreAudio::getCrossTrackResults (std::int64_t sessionId) const
 {
+    MBOX_CHECK_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return {};
 
@@ -2883,6 +3157,8 @@ std::vector<MBoxCrossTrackAnalysisResult> MBoxCoreAudio::getCrossTrackResults (s
 
 MBoxResult MBoxCoreAudio::deleteAnalysisSession (std::int64_t sessionId)
 {
+    MBOX_REQUIRE_API_THREAD();
+
     if (! m_impl->analysisAvailable())
         return m_impl->analysisUnavailable();
 
@@ -2897,6 +3173,8 @@ MBoxResult MBoxCoreAudio::deleteAnalysisSession (std::int64_t sessionId)
 //==============================================================================
 int MBoxCoreAudio::addEventListener (std::function<void (const MBoxEvent&)> listener)
 {
+    MBOX_CHECK_API_THREAD();
+
     const auto id = m_impl->m_nextListenerId++;
     m_impl->m_listeners[id] = std::move (listener);
     return id;
@@ -2904,5 +3182,7 @@ int MBoxCoreAudio::addEventListener (std::function<void (const MBoxEvent&)> list
 
 void MBoxCoreAudio::removeEventListener (int listenerId)
 {
+    MBOX_CHECK_API_THREAD();
+
     m_impl->m_listeners.erase (listenerId);
 }

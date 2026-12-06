@@ -1,6 +1,7 @@
 #include "MBoxRenderer.h"
 
 #include <cmath>
+#include <thread>
 
 namespace
 {
@@ -161,22 +162,32 @@ void MBoxRenderer::collectGarbage()
                      m_retired.end());
 }
 
-void MBoxRenderer::pushCommand (CommandType type, int value, std::int64_t frame)
+// False when the FIFO is full (63 commands waiting: the audio callback isn't running)
+bool MBoxRenderer::pushCommand (CommandType type, int value, std::int64_t frame)
 {
     const auto scope = m_commandFifo.write (1);
 
     if (scope.blockSize1 > 0)
+    {
         m_commands[(size_t) scope.startIndex1] = { type, value, frame };
-    else
-        jassertfalse;  // more than 64 commands waiting: the audio callback isn't running
+        return true;
+    }
+
+    if (scope.blockSize2 > 0)
+    {
+        m_commands[(size_t) scope.startIndex2] = { type, value, frame };
+        return true;
+    }
+
+    return false;
 }
 
-void MBoxRenderer::play()                       { pushCommand (CommandType::Play); }
-void MBoxRenderer::pause()                      { pushCommand (CommandType::Pause); }
-void MBoxRenderer::stop()                       { pushCommand (CommandType::Stop); }
-void MBoxRenderer::playFrom (std::int64_t frame) { pushCommand (CommandType::PlayFrom, 0, frame); }
-void MBoxRenderer::selectSong (int songIndex)   { pushCommand (CommandType::SelectSong, songIndex); }
-void MBoxRenderer::playAnalysis()               { pushCommand (CommandType::PlayAnalysis); }
+bool MBoxRenderer::play()                       { return pushCommand (CommandType::Play); }
+bool MBoxRenderer::pause()                      { return pushCommand (CommandType::Pause); }
+bool MBoxRenderer::stop()                       { return pushCommand (CommandType::Stop); }
+bool MBoxRenderer::playFrom (std::int64_t frame) { return pushCommand (CommandType::PlayFrom, 0, frame); }
+bool MBoxRenderer::selectSong (int songIndex)   { return pushCommand (CommandType::SelectSong, songIndex); }
+bool MBoxRenderer::playAnalysis()               { return pushCommand (CommandType::PlayAnalysis); }
 
 // A replaced plan is released once a block that started after the replacement has ended: any
 // block that could still use it started before, and the counter moves past it when it ends.
@@ -233,22 +244,139 @@ float MBoxRenderer::takeInputPeak (int input) noexcept
     return juce::isPositiveAndBelow (input, maxMeteredInputs) ? m_inputPeaks[(size_t) input].exchange (0.0f) : 0.0f;
 }
 
+// The reader side of the sequence lock: retries while the audio thread is writing, or wrote
+// in between (a few attempts at most in practice; it yields if the writer was preempted)
 MBoxRenderer::Status MBoxRenderer::getStatus() const noexcept
 {
-    return { (TransportState) m_reportedState.load(), m_reportedSongIndex.load(), m_reportedPosition.load() };
+    for (int attempt = 0;; ++attempt)
+    {
+        const auto before = m_statusSequence.load (std::memory_order_acquire);
+
+        if ((before & 1u) == 0)
+        {
+            const Status status { (TransportState) m_reportedState.load (std::memory_order_relaxed),
+                                  m_reportedSongIndex.load (std::memory_order_relaxed),
+                                  m_reportedPosition.load (std::memory_order_relaxed) };
+            std::atomic_thread_fence (std::memory_order_acquire);
+
+            if (m_statusSequence.load (std::memory_order_relaxed) == before)
+                return status;
+        }
+
+        if (attempt >= 16)
+            std::this_thread::yield();
+    }
+}
+
+// Audio thread: the writer side, wait-free
+void MBoxRenderer::publishStatus() noexcept
+{
+    const auto sequence = m_statusSequence.load (std::memory_order_relaxed);
+    m_statusSequence.store (sequence + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence (std::memory_order_release);
+
+    m_reportedState.store ((int) m_state, std::memory_order_relaxed);
+    m_reportedSongIndex.store (m_songIndex, std::memory_order_relaxed);
+    m_reportedPosition.store (m_position, std::memory_order_relaxed);
+
+    m_statusSequence.store (sequence + 2, std::memory_order_release);
 }
 
 //==============================================================================
 // Audio thread: commands and transport
 //==============================================================================
+// Takes the pending player, if any. One that doesn't share the running parts while audio
+// sounds waits for the swap fade-out to reach silence (it's called again before each chunk).
 void MBoxRenderer::takePublishedPlayer() noexcept
 {
-    auto* player = m_pending.exchange (nullptr);
+    // Only the audio thread empties m_pending, so a player seen here is still there below
+    auto* pending = m_pending.load (std::memory_order_acquire);
 
-    if (player == nullptr)
+    if (pending == nullptr)
         return;
 
+    if (m_swapFadingOut)
+    {
+        if (m_swapGain > 0.0f)
+            return;
+    }
+    else if (m_active != nullptr && isSounding() && ! sharesRunningParts (*pending))
+    {
+        m_swapFadingOut = true;
+        return;
+    }
+
+    // The latest one: a newer publish during the fade replaced the one seen first
+    m_swapFadingOut = false;
+    swapInPlayer (m_pending.exchange (nullptr));
+}
+
+// Whether anything is heard from the active player: the transport playing, or a monitored input
+bool MBoxRenderer::isSounding() const noexcept
+{
+    if (m_state == TransportState::Playing)
+        return true;
+
+    for (const auto& [id, strip] : m_active->m_strips)
+        if (strip->m_monitor.isRunning())
+            return true;
+
+    return false;
+}
+
+// A single-song rebuild shares the strips and master chains with the running player; a full
+// build (or an unload) has new, cold ones
+bool MBoxRenderer::sharesRunningParts (const MBoxPlaylistPlayer& player) const noexcept
+{
+    if (player.m_masterChains != m_active->m_masterChains)
+        return false;
+
+    for (const auto& [id, strip] : m_active->m_strips)
+        if (const auto found = player.m_strips.find (id); found != player.m_strips.end() && found->second != strip)
+            return false;
+
+    return true;
+}
+
+// Multiplies the chunk just rendered by the swap fade, moving it towards silence while a
+// pending player waits, and back to full level otherwise
+void MBoxRenderer::applySwapGain (float* const* outputs, int numOutputs, int offset, int numFrames) noexcept
+{
+    const auto target = m_swapFadingOut ? 0.0f : 1.0f;
+
+    if (juce::exactlyEqual (m_swapGain, 1.0f) && juce::exactlyEqual (target, 1.0f))
+        return;
+
+    const auto step = 1.0f / (float) m_fadeFrames;
+    auto gain = m_swapGain;
+
+    for (int ch = 0; ch < numOutputs; ++ch)
+    {
+        if (outputs[ch] == nullptr)
+            continue;
+
+        auto* samples = outputs[ch] + offset;
+        gain = m_swapGain;
+
+        for (int i = 0; i < numFrames; ++i)
+        {
+            gain = approach (gain, target, step);
+            samples[i] *= gain;
+        }
+    }
+
+    if (numOutputs == 0)
+        for (int i = 0; i < numFrames; ++i)
+            gain = approach (gain, target, step);
+
+    m_swapGain = gain;
+}
+
+void MBoxRenderer::swapInPlayer (MBoxPlaylistPlayer* player) noexcept
+{
     m_active = player;
+    m_flushSong = nullptr;  // the stopped song's chains belong to the old player
+    m_flushRemaining = 0;
     m_acknowledgedGeneration.store (player->m_generation);
     interruptAnalysis (MBoxAnalysisCapturePlan::PlayerChanged);
 
@@ -440,6 +568,80 @@ void MBoxRenderer::clearDelays (const MBoxSongPlayer& song, bool tracks, bool li
     }
 }
 
+// Once stopped, the chains of the song that played run on silence for their latency plus tail
+// (see flushChains), so what their plugins hold isn't heard at the next play
+void MBoxRenderer::startFlush() noexcept
+{
+    m_flushSong = nullptr;
+    m_flushRemaining = 0;
+
+    if (m_active == nullptr || ! juce::isPositiveAndBelow (m_songIndex, (int) m_active->m_songs.size()))
+        return;
+
+    const auto& song = *m_active->m_songs[(size_t) m_songIndex];
+    int frames = 0;
+
+    for (const auto& track : song.m_tracks)
+    {
+        if (track.m_strip != nullptr)
+            frames = juce::jmax (frames, track.m_strip->m_liveInput.getFlushFrames());
+
+        for (const auto& inserts : track.m_inserts)
+            if (inserts != nullptr)
+                frames = juce::jmax (frames, inserts->getFlushFrames());
+    }
+
+    if (frames > 0)
+    {
+        m_flushSong = &song;
+        m_flushRemaining = frames;
+    }
+}
+
+// Stopped: runs the flushed song's chains that aren't heard on silence, discarding their
+// output. A monitored input is left alone: it is heard, through the current song's track.
+// Bounded: at most every chain of one song, for at most 10 s plus latency.
+void MBoxRenderer::flushChains (int numFrames) noexcept
+{
+    if (m_flushSong == nullptr)
+        return;
+
+    if (m_state != TransportState::Stopped || m_flushRemaining <= 0)
+    {
+        m_flushSong = nullptr;
+        m_flushRemaining = 0;
+        return;
+    }
+
+    const bool isCurrentSong = m_flushSong == m_active->m_songs[(size_t) m_songIndex].get();
+
+    for (const auto& track : m_flushSong->m_tracks)
+    {
+        if (track.m_type == TrackType::Midi || track.m_type == TrackType::Dmx)
+            continue;
+
+        const bool monitored = track.m_strip != nullptr && track.m_strip->m_monitor.isRunning();
+
+        if (track.m_strip != nullptr && ! monitored)
+            track.m_strip->m_liveInput.processSilence (numFrames);
+
+        // renderSegment runs a monitored track's inserts in the current song
+        if (monitored && isCurrentSong)
+            continue;
+
+        for (const auto& inserts : track.m_inserts)
+        {
+            if (inserts == nullptr || inserts->getNumPlugins() == 0)
+                continue;
+
+            m_insertBuffer.clear (0, numFrames);
+            inserts->process (m_insertBuffer.getArrayOfWritePointers(), numFrames);
+        }
+    }
+
+    m_flushRemaining -= numFrames;
+}
+
 void MBoxRenderer::startFadeOut (AfterFade action) noexcept
 {
     m_targetGain = 0.0f;
@@ -485,6 +687,10 @@ void MBoxRenderer::finishFadeOut() noexcept
     }
     else
     {
+        // The song that played (or paused) empties its plugins; already stopped, it was done
+        if (m_state != TransportState::Stopped)
+            startFlush();
+
         m_state = TransportState::Stopped;
 
         if (m_pendingSongIndex >= 0)
@@ -581,6 +787,10 @@ void MBoxRenderer::setTunerInput (int input) noexcept
 //==============================================================================
 void MBoxRenderer::process (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs, int numFrames) noexcept
 {
+    // Tails, compensation rings and gain ramps decaying on silence reach denormals, which are
+    // very slow on x86: flush them to zero for the whole block (plugins included)
+    const juce::ScopedNoDenormals noDenormals;
+
     // The capture plan for this block. A different plan (or none) ends a running capture.
     if (auto* plan = m_requestedPlan.load(); plan != m_plan)
     {
@@ -624,14 +834,25 @@ void MBoxRenderer::process (const float* const* inputs, int numInputs, float* co
         if (outputs[ch] != nullptr)
             juce::FloatVectorOperations::clear (outputs[ch], numFrames);
 
-    for (int offset = 0; offset < numFrames; offset += maxChunkSize)
-        processChunk (inputs, numInputs, outputs, numOutputs, offset, juce::jmin (maxChunkSize, numFrames - offset));
+    for (int offset = 0; offset < numFrames;)
+    {
+        // A player waiting for the swap fade-out is taken as soon as it reached silence
+        if (offset > 0)
+            takePublishedPlayer();
+
+        auto length = juce::jmin (maxChunkSize, numFrames - offset);
+
+        // During the swap fade-out, chunks end where it reaches silence
+        if (m_swapFadingOut)
+            length = juce::jmin (length, juce::jmax (1, (int) std::ceil (m_swapGain * (float) m_fadeFrames)));
+
+        processChunk (inputs, numInputs, outputs, numOutputs, offset, length);
+        applySwapGain (outputs, numOutputs, offset, length);
+        offset += length;
+    }
 
     updateDmx (numFrames);
-
-    m_reportedState = (int) m_state;
-    m_reportedSongIndex = m_songIndex;
-    m_reportedPosition = m_position;
+    publishStatus();
 
     if (m_analysisActive)
         m_plan->m_position.store (m_position);
@@ -655,6 +876,7 @@ void MBoxRenderer::processChunk (const float* const* inputs, int numInputs, floa
         if (m_state != TransportState::Playing)
         {
             renderSegment (song, inputs, numInputs, outputs, numOutputs, offset, numFrames);
+            flushChains (numFrames);
             return;
         }
 
@@ -849,11 +1071,15 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         if (capturing)
             captureTo (m_plan->m_masters[(size_t) bus], busChannels, numFrames, offset, 0, 0);
 
-        // Master volume (smoothed) and balance
+        // Master volume and balance, both smoothed (the balance only applies to a stereo output)
         const auto startGain = settings.m_currentMasterGain;
         const auto endGain = approach (startGain, settings.m_masterGain.load (std::memory_order_relaxed), maxStep);
         settings.m_currentMasterGain = endGain;
-        const auto [balanceLeft, balanceRight] = balanceGains (settings.m_masterBalance.load (std::memory_order_relaxed));
+        const auto startBalance = settings.m_currentMasterBalance;
+        const auto endBalance = approach (startBalance, settings.m_masterBalance.load (std::memory_order_relaxed), maxStep);
+        settings.m_currentMasterBalance = endBalance;
+        const auto [startLeft, startRight] = balanceGains (startBalance);
+        const auto [endLeft, endRight] = balanceGains (endBalance);
 
         const auto leftChannel = settings.m_left.load (std::memory_order_relaxed);
         const auto rightChannel = settings.m_right.load (std::memory_order_relaxed);
@@ -868,12 +1094,13 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
 
         for (int i = 0; i < numFrames; ++i)
         {
-            const auto gain = startGain + (endGain - startGain) * (float) i / (float) numFrames;
+            const auto t = (float) i / (float) numFrames;
+            const auto gain = startGain + (endGain - startGain) * t;
 
             if (isStereo)
             {
-                const auto l = left[i] * gain * balanceLeft;
-                const auto r = right[i] * gain * balanceRight;
+                const auto l = left[i] * gain * (startLeft + (endLeft - startLeft) * t);
+                const auto r = right[i] * gain * (startRight + (endRight - startRight) * t);
                 outLeft[i] += l;
                 outRight[i] += r;
                 peak = juce::jmax (peak, std::abs (l), std::abs (r));
@@ -1008,12 +1235,23 @@ void MBoxRenderer::fillMonitorGain (MBoxMonitorState& monitor, const float* tran
 //==============================================================================
 // Audio thread: MIDI
 //==============================================================================
-void MBoxRenderer::queueMidi (int port, const std::uint8_t* bytes, int size) noexcept
+// Queues a message unless the queue has no more than reserve free entries left (a chase keeps
+// some for the events of the block); a message that doesn't fit is dropped and counted
+void MBoxRenderer::queueMidi (int port, const std::uint8_t* bytes, int size, int reserve) noexcept
 {
+    if (m_midiFifo.getFreeSpace() <= reserve)
+    {
+        m_droppedMidi.fetch_add (1, std::memory_order_relaxed);
+        return;
+    }
+
     const auto scope = m_midiFifo.write (1);
 
     if (scope.blockSize1 + scope.blockSize2 == 0)
-        return;  // full: dropped
+    {
+        m_droppedMidi.fetch_add (1, std::memory_order_relaxed);
+        return;
+    }
 
     auto& out = m_midiQueue[(size_t) (scope.blockSize1 > 0 ? scope.startIndex1 : scope.startIndex2)];
     out.m_port = port;
@@ -1036,55 +1274,60 @@ void MBoxRenderer::queueMidiEvents (const MBoxSongPlayer::Track& track, std::int
 }
 
 // Before playing from a frame: the last program, controllers and pitch bend of each channel
-// of each MIDI track before it. Notes aren't replayed.
+// of each MIDI track before it. Notes aren't replayed. Bounded work per track: a binary
+// search, a copy of the checkpoint before the frame, fewer than midiCheckpointInterval events
+// replayed, and at most 16 x 122 messages queued.
 void MBoxRenderer::chaseMidi (const MBoxSongPlayer& song, std::int64_t frame) noexcept
 {
+    constexpr auto interval = (size_t) MBoxSongPlayer::Track::midiCheckpointInterval;
+    constexpr auto numControllers = (size_t) MBoxMidiChaseState::numControllers;
+
     for (const auto& track : song.m_tracks)
     {
         if (track.m_type != TrackType::Midi)
             continue;
 
-        m_chasePrograms.fill (-1);
-        m_chaseControllers.fill (-1);
-        m_chaseBends.fill (-1);
+        // The events before the frame: [0, end)
+        const auto& events = track.m_midiEvents;
+        const auto end = (size_t) (std::lower_bound (events.begin(), events.end(), frame,
+                                                     [] (const auto& event, std::int64_t f) { return event.m_frame < f; })
+                                   - events.begin());
+        auto first = end / interval * interval;
 
-        for (const auto& event : track.m_midiEvents)
+        if (const auto checkpoint = end / interval; checkpoint < track.m_midiCheckpoints.size())
         {
-            if (event.m_frame >= frame)
-                break;
-
-            const auto status = event.m_bytes[0] & 0xf0;
-            const auto channel = (size_t) (event.m_bytes[0] & 0x0f);
-
-            if (status == 0xc0 && event.m_size >= 2)
-                m_chasePrograms[channel] = event.m_bytes[1];
-            else if (status == 0xb0 && event.m_size >= 3 && event.m_bytes[1] < 120)  // not the channel mode messages
-                m_chaseControllers[channel * 128 + event.m_bytes[1]] = event.m_bytes[2];
-            else if (status == 0xe0 && event.m_size >= 3)
-                m_chaseBends[channel] = event.m_bytes[1] | (event.m_bytes[2] << 7);
+            m_chase = track.m_midiCheckpoints[checkpoint];
+        }
+        else
+        {
+            m_chase.reset();   // a track built without checkpoints: replay from the start
+            first = 0;
         }
 
-        for (size_t channel = 0; channel < 16; ++channel)
+        for (auto i = first; i < end; ++i)
+            m_chase.apply (events[i].m_bytes.data(), events[i].m_size);
+
+        for (size_t channel = 0; channel < (size_t) MBoxMidiChaseState::numChannels; ++channel)
         {
-            if (m_chasePrograms[channel] >= 0)
+            if (const auto program = m_chase.m_programs[channel]; program >= 0)
             {
-                const std::uint8_t bytes[] { (std::uint8_t) (0xc0 | channel), (std::uint8_t) m_chasePrograms[channel] };
-                queueMidi (track.m_midiPort, bytes, 2);
+                const std::uint8_t bytes[] { (std::uint8_t) (0xc0 | channel), (std::uint8_t) program };
+                queueMidi (track.m_midiPort, bytes, 2, midiChaseReserve);
             }
 
-            for (size_t controller = 0; controller < 128; ++controller)
+            for (size_t controller = 0; controller < numControllers; ++controller)
             {
-                if (const auto value = m_chaseControllers[channel * 128 + controller]; value >= 0)
+                if (const auto value = m_chase.m_controllers[channel * numControllers + controller]; value >= 0)
                 {
                     const std::uint8_t bytes[] { (std::uint8_t) (0xb0 | channel), (std::uint8_t) controller, (std::uint8_t) value };
-                    queueMidi (track.m_midiPort, bytes, 3);
+                    queueMidi (track.m_midiPort, bytes, 3, midiChaseReserve);
                 }
             }
 
-            if (const auto bend = m_chaseBends[channel]; bend >= 0)
+            if (const auto bend = m_chase.m_bends[channel]; bend >= 0)
             {
                 const std::uint8_t bytes[] { (std::uint8_t) (0xe0 | channel), (std::uint8_t) (bend & 0x7f), (std::uint8_t) (bend >> 7) };
-                queueMidi (track.m_midiPort, bytes, 3);
+                queueMidi (track.m_midiPort, bytes, 3, midiChaseReserve);
             }
         }
     }

@@ -133,7 +133,7 @@ TARGET = {
 }
 
 EVENT_NAMES = ("transport", "playlistLoading", "playlistLoaded", "songChanged", "mixChanged",
-               "deviceChanged", "tunerChanged", "tuner", "error")
+               "deviceChanged", "deviceLost", "tunerChanged", "tuner", "error")
 
 
 #===================================================================================================
@@ -370,7 +370,9 @@ def build_server(client, registry):
 
 
 async def main_async(host, port):
-    client = MBoxTCPClient(host, port, client_name="mbox-mcp")
+    # The rack's shared secret, when it has one (MBoxComAPI.h, "Access")
+    client = MBoxTCPClient(host, port, client_name="mbox-mcp",
+                           secret=os.environ.get("ONE_BOX_DATA_TCP_SECRET") or None)
     server = build_server(client, build_registry())
 
     try:

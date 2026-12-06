@@ -85,7 +85,7 @@ namespace
             return context.m_pluginHost->createChain (effects, numChannels, context.m_sampleRate, context.m_maxBlockSize, error);
 
         return context.m_pluginHost->createChainFromLoaderThread (effects, numChannels, context.m_sampleRate,
-                                                                  context.m_maxBlockSize, error);
+                                                                  context.m_maxBlockSize, error, context.m_shouldCancel);
     }
 
     bool isCancelled (const MBoxPlayerBuildContext& context)
@@ -155,6 +155,21 @@ namespace
 
         std::stable_sort (track.m_midiEvents.begin(), track.m_midiEvents.end(),
                           [] (const auto& a, const auto& b) { return a.m_frame < b.m_frame; });
+
+        // The chase checkpoints: the state before events 0, interval, 2 * interval...
+        constexpr auto interval = (size_t) MBoxSongPlayer::Track::midiCheckpointInterval;
+        const auto& events = track.m_midiEvents;
+        MBoxMidiChaseState state;
+        track.m_midiCheckpoints.reserve (events.size() / interval + 1);
+
+        for (size_t i = 0; i <= events.size(); ++i)
+        {
+            if (i % interval == 0)
+                track.m_midiCheckpoints.push_back (state);
+
+            if (i < events.size())
+                state.apply (events[i].m_bytes.data(), events[i].m_size);
+        }
     }
 
     // DMX cues in frames, grouped by channel, each channel's sorted by start (stable, so a later
@@ -391,6 +406,56 @@ namespace
     {
         return std::find (build.m_newInserts.begin(), build.m_newInserts.end(), chain) != build.m_newInserts.end();
     }
+
+    // Whether a chain's plugins now report a latency other than the one it was padded for
+    // (some plugins only settle their latency once they have processed audio)
+    bool latencyMoved (const MBoxEffectChain& chain)
+    {
+        return chain.getLatencySamples() != chain.getPaddedLatencySamples();
+    }
+
+    bool latencyMoved (const MBoxLiveInput& liveInput)
+    {
+        const auto chains = liveInput.getAllChains();
+        return std::any_of (chains.begin(), chains.end(), [] (const auto* chain) { return latencyMoved (*chain); });
+    }
+
+    // Warms a chain (or live input) up unless the build is cancelled, before or during it.
+    // Returns false, with the error set, when cancelled.
+    template <typename Warmable>
+    bool warmUpUnlessCancelled (Warmable& warmable, const MBoxPlayerBuildContext& context, juce::String& error)
+    {
+        if (! isCancelled (context) && warmable.warmUp (context.m_warmUpSeconds, context.m_shouldCancel))
+            return true;
+
+        error = "Cancelled";
+        return false;
+    }
+}
+
+//==============================================================================
+// MBoxPlaylistPlayer
+//==============================================================================
+bool MBoxPlaylistPlayer::takeLatencyChange()
+{
+    bool changed = false;
+
+    // Every chain is asked, so each change is reported (and consumed) once
+    for (auto& [id, strip] : m_strips)
+        for (auto* chain : strip->m_liveInput.getAllChains())
+            changed = chain->takeLatencyChange() || changed;
+
+    for (auto& song : m_songs)
+        for (auto& track : song->m_tracks)
+            for (auto& inserts : track.m_inserts)
+                if (inserts != nullptr)
+                    changed = inserts->takeLatencyChange() || changed;
+
+    for (auto& master : m_masterChains)
+        if (master != nullptr)
+            changed = master->takeLatencyChange() || changed;
+
+    return changed;
 }
 
 std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& playlist,
@@ -432,59 +497,71 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     // Prepare every chain, then pad them all to one latency: live slot chains to the largest
     // slot latency, and inserts so that every track path totals m_totalLatency. The inserts take
     // at least the rig's budget, so a single-song rebuild has room for a new latent plugin.
-    int maxSlotLatency = juce::jlimit (0, MBoxRig::maxSlotLatencyBudget, context.m_rig.m_slotLatencyBudget);
-    int maxInsertLatency = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, context.m_rig.m_insertLatencyBudget);
-
     for (auto& [id, strip] : playlistPlayer->m_strips)
         for (auto* chain : strip->m_liveInput.getAllChains())
             chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
 
-    for (auto& [id, strip] : playlistPlayer->m_strips)
-        maxSlotLatency = juce::jmax (maxSlotLatency, strip->m_liveInput.getLatencySamples());
-
     for (auto* inserts : build.m_newInserts)
-    {
         inserts->prepare (context.m_sampleRate, context.m_maxBlockSize);
-        maxInsertLatency = juce::jmax (maxInsertLatency, inserts->getLatencySamples());
-    }
-
-    playlistPlayer->m_maxSlotLatency = maxSlotLatency;
-    playlistPlayer->m_maxInsertLatency = maxInsertLatency;
-    playlistPlayer->m_totalLatency = maxSlotLatency + maxInsertLatency;
-
-    for (auto& [id, strip] : playlistPlayer->m_strips)
-        strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize, maxSlotLatency);
-
-    for (auto& player : playlistPlayer->m_songs)
-        for (auto& track : player->m_tracks)
-            for (auto& inserts : track.m_inserts)
-                inserts->setCompensatedLatency (track.m_type == TrackType::Physical ? maxInsertLatency
-                                                                                    : playlistPlayer->m_totalLatency);
 
     for (auto& master : playlistPlayer->m_masterChains)
-    {
         master->prepare (context.m_sampleRate, context.m_maxBlockSize);
-        master->setCompensatedLatency (master->getLatencySamples());
-    }
+
+    auto pad = [&]
+    {
+        int maxSlotLatency = juce::jlimit (0, MBoxRig::maxSlotLatencyBudget, context.m_rig.m_slotLatencyBudget);
+        int maxInsertLatency = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, context.m_rig.m_insertLatencyBudget);
+
+        for (auto& [id, strip] : playlistPlayer->m_strips)
+            maxSlotLatency = juce::jmax (maxSlotLatency, strip->m_liveInput.getLatencySamples());
+
+        for (auto* inserts : build.m_newInserts)
+            maxInsertLatency = juce::jmax (maxInsertLatency, inserts->getLatencySamples());
+
+        playlistPlayer->m_maxSlotLatency = maxSlotLatency;
+        playlistPlayer->m_maxInsertLatency = maxInsertLatency;
+        playlistPlayer->m_totalLatency = maxSlotLatency + maxInsertLatency;
+
+        for (auto& [id, strip] : playlistPlayer->m_strips)
+            strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize, maxSlotLatency);
+
+        for (auto& player : playlistPlayer->m_songs)
+            for (auto& track : player->m_tracks)
+                for (auto& inserts : track.m_inserts)
+                    inserts->setCompensatedLatency (track.m_type == TrackType::Physical ? maxInsertLatency
+                                                                                        : playlistPlayer->m_totalLatency);
+
+        for (auto& master : playlistPlayer->m_masterChains)
+            master->setCompensatedLatency (master->getLatencySamples());
+    };
+
+    pad();
 
     //==========================================================================
-    // Warm up every plugin now, so the first use in the show makes no noise
+    // Warm up every plugin now, so the first use in the show makes no noise. A cancelled load
+    // (a newer load, or the shutdown) stops at the next check, within a warm-up too.
     for (auto& [id, strip] : playlistPlayer->m_strips)
-    {
-        if (isCancelled (context))
-        {
-            error = "Cancelled";
+        if (! warmUpUnlessCancelled (strip->m_liveInput, context, error))
             return nullptr;
-        }
-
-        strip->m_liveInput.warmUp (context.m_warmUpSeconds);
-    }
 
     for (auto* inserts : build.m_newInserts)
-        inserts->warmUp (context.m_warmUpSeconds);
+        if (! warmUpUnlessCancelled (*inserts, context, error))
+            return nullptr;
 
     for (auto& master : playlistPlayer->m_masterChains)
-        master->warmUp (context.m_warmUpSeconds);
+        if (! warmUpUnlessCancelled (*master, context, error))
+            return nullptr;
+
+    // A plugin that settled its latency while warming up: pad again with the latencies now known
+    bool moved = std::any_of (build.m_newInserts.begin(), build.m_newInserts.end(), [] (const auto* c) { return latencyMoved (*c); })
+              || std::any_of (playlistPlayer->m_masterChains.begin(), playlistPlayer->m_masterChains.end(),
+                              [] (const auto& c) { return latencyMoved (*c); });
+
+    for (auto& [id, strip] : playlistPlayer->m_strips)
+        moved = moved || latencyMoved (strip->m_liveInput);
+
+    if (moved)
+        pad();
 
     if (context.m_onProgress)
         context.m_onProgress (1.0f);
@@ -588,27 +665,29 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& play
                                                                                         : playlistPlayer->m_totalLatency);
 
     for (auto* inserts : build.m_newInserts)
-    {
-        if (isCancelled (context))
-        {
-            error = "Cancelled";
+        if (! warmUpUnlessCancelled (*inserts, context, error))
             return nullptr;
-        }
-
-        inserts->warmUp (context.m_warmUpSeconds);
-    }
 
     for (auto* strip : build.m_newStrips)
-        strip->m_liveInput.warmUp (context.m_warmUpSeconds);
+        if (! warmUpUnlessCancelled (strip->m_liveInput, context, error))
+            return nullptr;
 
     for (auto& newChain : build.m_newSlotChains)
-        newChain.m_chain->warmUp (context.m_warmUpSeconds);
+        if (! warmUpUnlessCancelled (*newChain.m_chain, context, error))
+            return nullptr;
 
     if (isCancelled (context))
     {
         error = "Cancelled";
         return nullptr;
     }
+
+    // A new plugin that settled its latency while warming up no longer fits the padding made
+    // for it: only a full build pads every path again
+    if (std::any_of (build.m_newInserts.begin(), build.m_newInserts.end(), [] (const auto* c) { return latencyMoved (*c); })
+        || std::any_of (build.m_newSlotChains.begin(), build.m_newSlotChains.end(), [] (const auto& c) { return latencyMoved (*c.m_chain); })
+        || std::any_of (build.m_newStrips.begin(), build.m_newStrips.end(), [] (const auto* strip) { return latencyMoved (strip->m_liveInput); }))
+        return nullptr;
 
     // Ready: the running strips get their new chains. If this player is never published (a
     // newer load replaces it), they just keep an unused chain.

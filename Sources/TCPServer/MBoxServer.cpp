@@ -1,8 +1,57 @@
 #include "MBoxServer.h"
 #include "../Analysis/MBoxAnalysisJson.h"
 
+#include <deque>
+
+#if JUCE_MAC || JUCE_IOS
+ #include <sys/socket.h>
+#endif
+
 namespace
 {
+    // How often the reader and acceptor threads check whether to stop (also bounds how long
+    // destroying a client takes)
+    constexpr int readerPollMs = 100;
+
+    // How soon the writer thread retries a client whose socket was full
+    constexpr int writerRetryMs = 5;
+
+    // A client's outbound queue (the lines not yet taken by its socket). Overflowing it kills
+    // the client. Frequent state events replace their unsent copy, so a client that keeps
+    // reading never gets near these.
+    constexpr size_t maxQueuedLines = 1000;
+    constexpr size_t maxQueuedBytes = 1 << 20;
+
+    //==========================================================================
+    // Makes a client socket non-blocking, so the writer thread never waits in a write (a read
+    // of 0 bytes only sets the socket's blocking state, which the reader's non-blocking reads
+    // keep). On Apple platforms, a write to a connection the peer reset must not raise
+    // SIGPIPE, which would end the process.
+    void prepareClientSocket (juce::StreamingSocket& socket)
+    {
+       #if JUCE_MAC || JUCE_IOS
+        int on = 1;
+        ::setsockopt (socket.getRawSocketHandle(), SOL_SOCKET, SO_NOSIGPIPE, &on, (socklen_t) sizeof (on));
+       #endif
+
+        char unused = 0;
+        socket.read (&unused, 0, false);
+    }
+
+    // Compares a client's secret with the server's in a time that depends only on the length
+    // of the client's
+    bool secretsMatch (const juce::String& given, const juce::String& secret)
+    {
+        const auto a = given.toStdString();
+        const auto b = secret.toStdString();
+        unsigned int difference = a.size() == b.size() ? 0u : 1u;
+
+        for (size_t i = 0; i < a.size(); ++i)
+            difference |= (unsigned int) ((unsigned char) a[i] ^ (unsigned char) (b.empty() ? 0 : b[i % b.size()]));
+
+        return difference == 0 && ! b.empty();
+    }
+
     juce::String toCompactJson (const juce::var& value)
     {
         return juce::JSON::toString (value, juce::JSON::FormatOptions {}.withSpacing (juce::JSON::Spacing::none));
@@ -116,18 +165,22 @@ namespace
 }
 
 //==============================================================================
-// One connected client: a thread reading lines from its socket
+// One connected client: a reader thread, and the outbound queue the writer thread drains
 //==============================================================================
 class MBoxServer::Client final : private juce::Thread
 {
 public:
-    Client (juce::WeakReference<MBoxServer> server, std::unique_ptr<juce::StreamingSocket> socket, int id)
+    Client (juce::WeakReference<MBoxServer> server, juce::WaitableEvent& writerWake,
+            std::unique_ptr<juce::StreamingSocket> socket, int id)
         : juce::Thread ("MBox TCP client " + juce::String (id)),
-          m_server (std::move (server)), m_socket (std::move (socket)), m_id (id)
+          m_server (std::move (server)), m_writerWake (writerWake), m_socket (std::move (socket)), m_id (id)
     {
+        m_session.m_clientId = id;
+        prepareClientSocket (*m_socket);
         startThread();
     }
 
+    // Writer thread (or stop()). Returns within the reader's poll interval.
     ~Client() override
     {
         signalThreadShouldExit();
@@ -138,20 +191,162 @@ public:
     int getId() const noexcept     { return m_id; }
     bool isDead() const noexcept   { return m_dead; }
 
+    // False once the client is dead or being closed: its requests are ignored
+    bool isAcceptingLines() const noexcept  { return ! m_dead && ! m_closing; }
+
     // Message thread
     MBoxServer::Session m_session;
 
-    // Writes one line. Called from the message thread.
+    //==========================================================================
+    // Any thread. Queues one line (ending with '\n') for the writer thread and never blocks on
+    // the network. With a coalesceKey, an unsent line queued with the same key is dropped, so
+    // only the newest one goes out (after everything queued before it). Returns false if the
+    // client is dead or closing, or if the line overflowed its queue, which kills the client.
+    bool enqueue (std::shared_ptr<const std::string> line, const std::string& coalesceKey = {})
+    {
+        bool overflow = false;
+        size_t numLines = 0, numBytes = 0;
+
+        {
+            const juce::ScopedLock lock (m_queueLock);
+
+            if (m_dead || m_closing)
+                return false;
+
+            if (! coalesceKey.empty())
+            {
+                for (auto it = m_queue.begin(); it != m_queue.end(); ++it)
+                {
+                    if (it->m_coalesceKey == coalesceKey)
+                    {
+                        m_queuedBytes -= it->m_line->size();
+                        m_queue.erase (it);
+                        break;
+                    }
+                }
+            }
+
+            m_queuedBytes += line->size();
+            m_queue.push_back ({ std::move (line), coalesceKey });
+            numLines = m_queue.size();
+            numBytes = m_queuedBytes;
+            overflow = numLines > maxQueuedLines || numBytes > maxQueuedBytes;
+        }
+
+        if (overflow)
+            markDead ("isn't reading (" + juce::String ((juce::int64) numLines) + " lines, "
+                      + juce::String ((juce::int64) numBytes) + " bytes queued): disconnecting");
+
+        m_writerWake.signal();
+        return ! overflow;
+    }
+
+    // Any thread. Queues one line (without its '\n').
     void send (const juce::String& line)
     {
-        const juce::ScopedLock lock (m_writeLock);
-        const auto data = line + "\n";
+        enqueue (std::make_shared<const std::string> ((line + "\n").toStdString()));
+    }
 
-        if (m_socket->write (data.toRawUTF8(), (int) data.getNumBytesAsUTF8()) < 0)
-            m_dead = true;
+    // Any thread. Closes the connection once the lines already queued are sent; nothing more
+    // is queued or handled.
+    void closeAfterFlush()
+    {
+        {
+            const juce::ScopedLock lock (m_queueLock);
+            m_closing = true;
+        }
+
+        m_writerWake.signal();
+    }
+
+    // Any thread. The writer thread disconnects the client soon after.
+    void markDead (const juce::String& reason)
+    {
+        if (m_dead.exchange (true))
+            return;
+
+        if (reason.isNotEmpty())
+            juce::Logger::writeToLog ("MBoxServer: client " + juce::String (m_id) + " " + reason);
+
+        {
+            const juce::ScopedLock lock (m_queueLock);
+            m_queue.clear();
+            m_queuedBytes = 0;
+        }
+
+        m_writerWake.signal();
+    }
+
+    //==========================================================================
+    // Writer thread. Writes queued lines until the queue is empty or the socket can take no
+    // more (the socket is non-blocking, so this never waits). Kills a client whose socket has
+    // taken nothing for clientTimeoutMs. Returns true while lines are left to send.
+    bool flush()
+    {
+        while (! m_dead)
+        {
+            if (m_current == nullptr || m_offset >= m_current->size())
+            {
+                m_current.reset();
+                m_offset = 0;
+                bool closeNow = false;
+
+                {
+                    const juce::ScopedLock lock (m_queueLock);
+
+                    if (m_queue.empty())
+                    {
+                        closeNow = m_closing;
+                    }
+                    else
+                    {
+                        m_current = std::move (m_queue.front().m_line);
+                        m_queuedBytes -= m_current->size();
+                        m_queue.pop_front();
+                    }
+                }
+
+                if (m_current == nullptr)
+                {
+                    if (closeNow)
+                        markDead ("closed by the server");
+
+                    m_blockedSince.reset();
+                    return false;
+                }
+            }
+
+            const auto remaining = juce::jmin (m_current->size() - m_offset, (size_t) MBoxComAPI::maxMessageBytes);
+            const auto written = m_socket->write (m_current->data() + m_offset, (int) remaining);
+
+            if (written > 0)
+            {
+                m_offset += (size_t) written;
+                m_blockedSince.reset();
+                continue;
+            }
+
+            // The socket's buffer is full. (If the connection failed, the reader thread notices.)
+            const auto now = juce::Time::getMillisecondCounter();
+
+            if (! m_blockedSince.has_value())
+                m_blockedSince = now;
+            else if (now - *m_blockedSince > (juce::uint32) MBoxComAPI::clientTimeoutMs)
+                markDead ("hasn't read anything for " + juce::String (MBoxComAPI::clientTimeoutMs) + " ms: disconnecting");
+
+            return ! m_dead;
+        }
+
+        return false;
     }
 
 private:
+    struct QueuedLine
+    {
+        std::shared_ptr<const std::string> m_line;
+        std::string m_coalesceKey;
+    };
+
     // Reads bytes, splits them into lines and passes each line to the message thread.
     // Disconnects a client that sends nothing for clientTimeoutMs or a line that is too long.
     void run() override
@@ -159,10 +354,11 @@ private:
         juce::MemoryOutputStream pending;
         char buffer[4096];
         auto lastActivity = juce::Time::getMillisecondCounter();
+        juce::String reason;
 
         while (! threadShouldExit())
         {
-            const auto ready = m_socket->waitUntilReady (true, 200);
+            const auto ready = m_socket->waitUntilReady (true, readerPollMs);
 
             if (ready < 0)
                 break;
@@ -170,7 +366,10 @@ private:
             if (ready == 0)
             {
                 if (juce::Time::getMillisecondCounter() - lastActivity > (juce::uint32) MBoxComAPI::clientTimeoutMs)
+                {
+                    reason = "sent nothing for " + juce::String (MBoxComAPI::clientTimeoutMs) + " ms: disconnecting";
                     break;
+                }
 
                 continue;
             }
@@ -199,12 +398,14 @@ private:
 
             if ((int) pending.getDataSize() > MBoxComAPI::maxMessageBytes)
             {
+                // Sent by the writer thread, which then closes the connection
                 send ("{\"id\":null,\"error\":{\"code\":1,\"message\":\"Message too long\"}}");
-                break;
+                closeAfterFlush();
+                return;
             }
         }
 
-        m_dead = true;
+        markDead (reason);
     }
 
     void postLine (const juce::String& line)
@@ -216,7 +417,8 @@ private:
             if (s == nullptr)
                 return;
 
-            // Held while handling, since the request can broadcast events, which removes dead clients
+            // Held while handling. If the client dies meanwhile, the writer thread waits for
+            // this reference to go before destroying it, so that never happens here.
             std::shared_ptr<Client> client;
 
             {
@@ -227,16 +429,32 @@ private:
                         client = candidate;
             }
 
-            if (client != nullptr && ! client->isDead())
-                client->send (s->handleRequestLine (line, client->m_session));
+            if (client == nullptr || ! client->isAcceptingLines())
+                return;
+
+            client->send (s->handleRequestLine (line, client->m_session));
+
+            if (client->m_session.m_closeRequested)
+                client->closeAfterFlush();
         });
     }
 
     juce::WeakReference<MBoxServer> m_server;
+    juce::WaitableEvent& m_writerWake;
     std::unique_ptr<juce::StreamingSocket> m_socket;
     const int m_id;
-    juce::CriticalSection m_writeLock;
     std::atomic<bool> m_dead { false };
+
+    // Guards the queue and m_closing (taken briefly, never across a socket call)
+    juce::CriticalSection m_queueLock;
+    std::deque<QueuedLine> m_queue;
+    size_t m_queuedBytes { 0 };
+    bool m_closing { false };
+
+    // Writer thread: the line being written and how much of it is gone
+    std::shared_ptr<const std::string> m_current;
+    size_t m_offset { 0 };
+    std::optional<juce::uint32> m_blockedSince;
 };
 
 //==============================================================================
@@ -254,7 +472,7 @@ public:
     ~Acceptor() override
     {
         signalThreadShouldExit();
-        m_listener->close();  // unblocks waitForNextConnection
+        m_listener->close();
         stopThread (2000);
     }
 
@@ -263,6 +481,16 @@ private:
     {
         while (! threadShouldExit())
         {
+            // Polled rather than blocking in accept(): closing a listener bound to one address
+            // doesn't interrupt accept() on every platform
+            const auto ready = m_listener->waitUntilReady (true, readerPollMs);
+
+            if (ready < 0)
+                break;
+
+            if (ready == 0)
+                continue;
+
             std::unique_ptr<juce::StreamingSocket> socket (m_listener->waitForNextConnection());
 
             if (socket == nullptr)
@@ -273,9 +501,14 @@ private:
                 continue;
             }
 
-            const juce::ScopedLock lock (m_server.m_clientsLock);
-            const auto id = m_server.m_nextClientId++;
-            m_server.m_clients.push_back (std::make_shared<Client> (m_weakServer, std::move (socket), id));
+            int id = 0;
+
+            {
+                const juce::ScopedLock lock (m_server.m_clientsLock);
+                id = m_server.m_nextClientId++;
+                m_server.m_clients.push_back (std::make_shared<Client> (m_weakServer, m_server.m_writerWake, std::move (socket), id));
+            }
+
             juce::Logger::writeToLog ("MBoxServer: client " + juce::String (id) + " connected");
         }
     }
@@ -283,6 +516,54 @@ private:
     MBoxServer& m_server;
     juce::WeakReference<MBoxServer> m_weakServer;
     std::unique_ptr<juce::StreamingSocket> m_listener;
+};
+
+//==============================================================================
+// Sends the queued lines of every client and destroys the dead clients
+//==============================================================================
+class MBoxServer::Writer final : private juce::Thread
+{
+public:
+    explicit Writer (MBoxServer& server)
+        : juce::Thread ("MBox TCP writer"), m_server (server)
+    {
+        startThread();
+    }
+
+    ~Writer() override
+    {
+        signalThreadShouldExit();
+        m_server.m_writerWake.signal();
+        stopThread (4000);
+    }
+
+private:
+    void run() override
+    {
+        std::vector<std::shared_ptr<Client>> clients;
+
+        while (! threadShouldExit())
+        {
+            {
+                const juce::ScopedLock lock (m_server.m_clientsLock);
+                clients = m_server.m_clients;
+            }
+
+            // Writes never block, so a client that stops reading doesn't hold up the others
+            bool busy = false;
+
+            for (auto& client : clients)
+                busy = client->flush() || busy;
+
+            clients.clear();
+            busy = m_server.reapDeadClients() || busy;
+
+            // A full socket is retried soon; otherwise enqueue, a dead client or stop wakes us
+            m_server.m_writerWake.wait (busy ? writerRetryMs : 1000);
+        }
+    }
+
+    MBoxServer& m_server;
 };
 
 //==============================================================================
@@ -303,20 +584,32 @@ juce::Result MBoxServer::start (int port)
 {
     stop();
 
+    m_secret = m_secretOverride.value_or (juce::SystemStats::getEnvironmentVariable ("ONE_BOX_DATA_TCP_SECRET", {}));
+    auto address = m_bindAddressOverride.value_or (juce::SystemStats::getEnvironmentVariable ("ONE_BOX_DATA_TCP_BIND", {})).trim();
+
+    // createListener takes a numeric IPv4 address only
+    if (address.equalsIgnoreCase ("localhost"))
+        address = "127.0.0.1";
+
     auto listener = std::make_unique<juce::StreamingSocket>();
 
-    if (! listener->createListener (port))
-        return juce::Result::fail ("Can't listen on TCP port " + juce::String (port));
+    if (! listener->createListener (port, address))
+        return juce::Result::fail ("Can't listen on TCP port " + juce::String (port)
+                                   + (address.isNotEmpty() ? " of address " + address : juce::String()));
 
     m_port = listener->getBoundPort();
+    m_writer = std::make_unique<Writer> (*this);
     m_acceptor = std::make_unique<Acceptor> (*this, std::move (listener));
-    juce::Logger::writeToLog ("MBoxServer: listening on port " + juce::String (m_port));
+    juce::Logger::writeToLog ("MBoxServer: listening on port " + juce::String (m_port)
+                              + (address.isNotEmpty() ? " of " + address : juce::String (" of every interface"))
+                              + (m_secret.isNotEmpty() ? ", secret required" : ""));
     return juce::Result::ok();
 }
 
 void MBoxServer::stop()
 {
     m_acceptor.reset();
+    m_writer.reset();
 
     // Destroyed outside the lock: a client thread may be waiting for it in postLine's callback
     std::vector<std::shared_ptr<Client>> clients;
@@ -327,6 +620,7 @@ void MBoxServer::stop()
     }
 
     clients.clear();
+    m_deadClients.clear();
 }
 
 int MBoxServer::getNumClients() const
@@ -335,9 +629,9 @@ int MBoxServer::getNumClients() const
     return (int) m_clients.size();
 }
 
-void MBoxServer::removeDeadClients()
+bool MBoxServer::reapDeadClients()
 {
-    std::vector<std::shared_ptr<Client>> dead;
+    juce::Array<int> disconnected;
 
     {
         const juce::ScopedLock lock (m_clientsLock);
@@ -346,8 +640,8 @@ void MBoxServer::removeDeadClients()
         {
             if ((*it)->isDead())
             {
-                juce::Logger::writeToLog ("MBoxServer: client " + juce::String ((*it)->getId()) + " disconnected");
-                dead.push_back (std::move (*it));
+                disconnected.add ((*it)->getId());
+                m_deadClients.push_back (std::move (*it));
                 it = m_clients.erase (it);
             }
             else
@@ -356,27 +650,49 @@ void MBoxServer::removeDeadClients()
             }
         }
     }
+
+    for (auto id : disconnected)
+        juce::Logger::writeToLog ("MBoxServer: client " + juce::String (id) + " disconnected");
+
+    // A client no longer in m_clients can only still be held by the message thread, while it
+    // handles one of its requests: destroying it is left for later then, so that the message
+    // thread never joins a client thread
+    for (auto it = m_deadClients.begin(); it != m_deadClients.end();)
+    {
+        if (it->use_count() == 1)
+            it = m_deadClients.erase (it);
+        else
+            ++it;
+    }
+
+    return ! m_deadClients.empty();
 }
 
 void MBoxServer::broadcast (const MBoxEvent& event)
 {
-    removeDeadClients();
-
     juce::var data;
     juce::JSON::parse (juce::String (event.m_json), data);
 
     auto message = makeObject();
     set (message, "event", juce::String (event.m_name));
     set (message, "data", data);
-    const auto line = toCompactJson (message);
+    const auto line = std::make_shared<const std::string> ((toCompactJson (message) + "\n").toStdString());
+
+    // State events sent many times per second: an unsent one is outdated by the next
+    const auto coalesce = event.m_name == MBoxComAPI::Event::transport
+                       || event.m_name == MBoxComAPI::Event::tuner
+                       || event.m_name == MBoxComAPI::Event::analysisProgress;
+    const auto coalesceKey = coalesce ? event.m_name : std::string();
 
     // Analysis events only go to the clients that asked for them (the ESP32 doesn't)
     const auto analysisEvent = juce::String (event.m_name).startsWith ("analysis");
+
+    // Only queues lines (no network I/O) under the lock
     const juce::ScopedLock lock (m_clientsLock);
 
     for (auto& client : m_clients)
-        if (client->m_session.m_helloDone && (! analysisEvent || client->m_session.m_analysisEvents) && ! client->isDead())
-            client->send (line);
+        if (client->m_session.m_helloDone && (! analysisEvent || client->m_session.m_analysisEvents) && client->isAcceptingLines())
+            client->enqueue (line, coalesceKey);
 }
 
 //==============================================================================
@@ -1259,6 +1575,17 @@ juce::String MBoxServer::handleRequestLine (const juce::String& line, Session& s
 
     if (method == MBoxComAPI::Method::hello)
     {
+        // With a secret, nothing else is answered until the client has shown it. A wrong one
+        // closes the connection, so each guess costs a new connection.
+        if (m_secret.isNotEmpty() && ! (params["secret"].isString() && secretsMatch (params["secret"].toString(), m_secret)))
+        {
+            juce::Logger::writeToLog ("MBoxServer: client " + juce::String (session.m_clientId) + " sent "
+                                      + (params["secret"].isString() ? "a wrong secret" : "no secret") + " in hello: closing");
+            helloDone = false;
+            session.m_closeRequested = true;
+            return sendError (MBoxComAPI::unauthorized, "Wrong or missing secret");
+        }
+
         int version = 0;
 
         if (! getInt (params, "protocolVersion", version))
@@ -1292,7 +1619,8 @@ juce::String MBoxServer::handleRequestLine (const juce::String& line, Session& s
         return toCompactJson (response);
     }
 
-    if (! helloDone && method != MBoxComAPI::Method::ping)
+    // ping is free before hello, unless a secret is needed
+    if (! helloDone && (method != MBoxComAPI::Method::ping || m_secret.isNotEmpty()))
         return sendError (MBoxComAPI::helloRequired, "Send hello first");
 
     const auto outcome = dispatch (m_core, method, params);

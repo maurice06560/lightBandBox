@@ -17,6 +17,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python >=
 .venv/bin/python mbox_mcp_server.py --host 127.0.0.1 --port 5050     # or MBOX_HOST / MBOX_PORT
 ```
 
+If the rack was started with `ONE_BOX_DATA_TCP_SECRET`, set the same variable for the MCP
+server: it then sends the secret in hello.
+
 Register it with Claude Code:
 
 ```sh

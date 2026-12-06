@@ -3,6 +3,112 @@
 
 #include <thread>
 
+namespace
+{
+    // A plugin for the tests: a pure delay of delayFrames held in its own ring (its internal
+    // state, which a stop should empty), reporting a settable latency and tail, and counting
+    // its tail queries
+    class TestDelayPlugin final : public juce::AudioPluginInstance
+    {
+    public:
+        TestDelayPlugin (int delayFrames, double tailSeconds)
+            : AudioPluginInstance (BusesProperties().withInput ("In", juce::AudioChannelSet::stereo())
+                                                    .withOutput ("Out", juce::AudioChannelSet::stereo())),
+              m_delayFrames (delayFrames), m_tailSeconds (tailSeconds)
+        {
+        }
+
+        void changeLatency (int samples)  { setLatencySamples (samples); }
+        void setTail (double seconds)     { m_tailSeconds = seconds; }
+        int getTailQueries() const        { return m_tailQueries.load(); }
+
+        void fillInPluginDescription (juce::PluginDescription& description) const override  { description.name = getName(); }
+        const juce::String getName() const override  { return "TestDelay"; }
+
+        bool isBusesLayoutSupported (const BusesLayout& layouts) const override
+        {
+            const auto in = layouts.getMainInputChannelSet();
+            return in == layouts.getMainOutputChannelSet() && (in == juce::AudioChannelSet::mono() || in == juce::AudioChannelSet::stereo());
+        }
+
+        void prepareToPlay (double, int) override
+        {
+            m_ring.setSize (2, m_delayFrames);
+            m_ring.clear();
+            m_position = 0;
+        }
+
+        void releaseResources() override {}
+
+        void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
+        {
+            const auto numChannels = juce::jmin (2, buffer.getNumChannels());
+            auto position = m_position;
+
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                auto* ring = m_ring.getWritePointer (ch);
+                auto* samples = buffer.getWritePointer (ch);
+                position = m_position;
+
+                for (int i = 0; i < buffer.getNumSamples(); ++i)
+                {
+                    std::swap (ring[position], samples[i]);
+                    position = (position + 1) % m_delayFrames;
+                }
+            }
+
+            m_position = position;
+        }
+
+        double getTailLengthSeconds() const override  { ++m_tailQueries; return m_tailSeconds; }
+        bool acceptsMidi() const override  { return false; }
+        bool producesMidi() const override  { return false; }
+        juce::AudioProcessorEditor* createEditor() override  { return nullptr; }
+        bool hasEditor() const override  { return false; }
+        int getNumPrograms() override  { return 1; }
+        int getCurrentProgram() override  { return 0; }
+        void setCurrentProgram (int) override {}
+        const juce::String getProgramName (int) override  { return {}; }
+        void changeProgramName (int, const juce::String&) override {}
+        void getStateInformation (juce::MemoryBlock&) override {}
+        void setStateInformation (const void*, int) override {}
+
+    private:
+        const int m_delayFrames;
+        double m_tailSeconds;
+        mutable std::atomic<int> m_tailQueries { 0 };
+        juce::AudioBuffer<float> m_ring;
+        int m_position { 0 };
+    };
+
+    // A prepared chain holding one TestDelayPlugin, padded to totalLatency
+    std::shared_ptr<MBoxEffectChain> makeDelayChain (int numChannels, int delayFrames, double tailSeconds, int totalLatency,
+                                                     TestDelayPlugin** plugin = nullptr)
+    {
+        auto chain = std::make_shared<MBoxEffectChain> (numChannels);
+        auto instance = std::make_unique<TestDelayPlugin> (delayFrames, tailSeconds);
+
+        if (plugin != nullptr)
+            *plugin = instance.get();
+
+        chain->addPlugin (std::move (instance), false);
+        chain->prepare (44100.0, MBoxRenderer::maxChunkSize);
+        chain->setCompensatedLatency (totalLatency);
+        return chain;
+    }
+
+    float largestStep (const juce::AudioBuffer<float>& buffer, int channel)
+    {
+        float step = 0.0f;
+
+        for (int i = 1; i < buffer.getNumSamples(); ++i)
+            step = juce::jmax (step, std::abs (buffer.getSample (channel, i) - buffer.getSample (channel, i - 1)));
+
+        return step;
+    }
+}
+
 //==============================================================================
 // The audio path, rendered offline: clicks, WAVs, locators, fades, song changes, mixing,
 // live inputs, routing, latency padding and slot switching. Frames are checked exactly.
@@ -713,12 +819,269 @@ public:
             renderer.play();
             expectEquals (MBoxTest::render (renderer, 1024).getSample (0, 1000), 0.5f);
 
+            // Faded out over 10 ms (no click), then the empty player is taken: silent, stopped
             renderer.publish (nullptr);
             const auto output = MBoxTest::render (renderer, 1024);
-            expectEquals (peak (output, 0, 1024), 0.0f);
+            expectLessThan (largestStep (output, 0), 0.01f);
+            expectEquals (peak (output, fade + 1, 1024 - fade - 1), 0.0f);
             expect (renderer.getStatus().m_state == TransportState::Stopped);
             renderer.collectGarbage();
             expect (renderer.getPublishedPlayer() != nullptr && renderer.getPublishedPlayer()->m_songs.empty());
+        }
+
+        beginTest ("A full rebuild swapped in while playing fades out and back in; a single-song rebuild doesn't");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            addAudioTrack (*playlist.getSongInstance ("Song"), wav, { 1, 1, 1, 0 });
+            MBoxRenderer renderer;
+            auto* running = load (renderer, playlist);
+
+            renderer.play();
+            MBoxTest::render (renderer, 4096);
+            const auto before = renderer.getStatus().m_position;
+
+            renderer.publish (buildPlayer (playlist));
+            auto output = MBoxTest::render (renderer, 2048);
+            expectLessThan (output.findMinMax (0, 0, 2048).getStart(), 0.01f, "a dip to silence");
+            expectLessThan (largestStep (output, 0), 0.01f, "no click");
+            expectEquals (output.getSample (0, 2047), 0.5f);
+            expect (renderer.getStatus().m_state == TransportState::Playing);
+            expectEquals (renderer.getStatus().m_position, before + 2048);
+            renderer.collectGarbage();
+            running = renderer.getPublishedPlayer();
+
+            // Sharing the strips and master chains: swapped at once, no dip
+            const auto context = makeContext();
+            juce::String error;
+            auto rebuilt = rebuildSongPlayer (playlist, "Song", *running, context, error);
+            expect (rebuilt != nullptr, error);
+            renderer.publish (std::move (rebuilt));
+            output = MBoxTest::render (renderer, 2048);
+            expectEquals (output.findMinMax (0, 0, 2048).getStart(), 0.5f);
+
+            // Stopped, nothing sounds: a full build is swapped in at once
+            renderer.stop();
+            MBoxTest::render (renderer, 1024);
+            renderer.publish (buildPlayer (playlist));
+            MBoxTest::render (renderer, 1);
+            renderer.collectGarbage();
+            expect (renderer.getStatus().m_state == TransportState::Stopped);
+        }
+
+        beginTest ("A monitored input dips too when a full build is swapped in");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto& song = *playlist.getSongInstance ("Song");
+            auto physical = std::make_unique<MBoxPhysicalTrack> (0, "Guitar");
+            physical->setPhysicalInput (1);
+            physical->setDIOutput (6);
+            physical->setMonitored (true);
+            song.addTrack (std::move (physical));
+            applyEdit (playlist, song);
+
+            MBoxRenderer renderer;
+            load (renderer, playlist);
+            MBoxTest::render (renderer, 1024, 8, 0.5f);
+
+            renderer.publish (buildPlayer (playlist));
+            const auto output = MBoxTest::render (renderer, 2048, 8, 0.5f);
+            expectLessThan (output.findMinMax (0, 0, 2048).getStart(), 0.01f);
+            expectLessThan (output.findMinMax (6, 0, 2048).getStart(), 0.01f, "the DI too");
+            expectLessThan (largestStep (output, 6), 0.01f);
+            expectWithinAbsoluteError (output.getSample (6, 2047), 0.5f, 1.0e-5f);
+        }
+
+        beginTest ("After a stop, the inserts run on silence so a plugin's state isn't heard at the next play; a pause keeps it");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            addAudioTrack (*playlist.getSongInstance ("Song"), wav, { 1, 1, 1, 0 });
+            constexpr int delay = 2000;
+
+            auto player = buildPlayer (playlist);
+            auto& track = player->m_songs[0]->m_tracks[0];
+            track.m_inserts[0] = makeDelayChain (2, delay, 0.01, player->m_totalLatency);
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+
+            renderer.play();
+            auto output = MBoxTest::render (renderer, 10000);
+            expectEquals (peak (output, 0, delay - 1), 0.0f);
+            expectEquals (output.getSample (0, 9000), 0.5f);
+
+            // Pause, then play: resumes with what the plugin held
+            renderer.pause();
+            MBoxTest::render (renderer, 2048);
+            renderer.play();
+            output = MBoxTest::render (renderer, delay);
+            expectEquals (output.getSample (0, delay / 2), 0.5f);
+
+            // Stop: silent while the plugin is flushed (1 s at least), then the next play
+            // starts from an empty plugin
+            renderer.stop();
+            output = MBoxTest::render (renderer, 44100 + 2048);
+            expectEquals (peak (output, fade + 1, output.getNumSamples() - fade - 1), 0.0f);
+            renderer.play();
+            output = MBoxTest::render (renderer, delay + 1000);
+            expectEquals (peak (output, 0, delay - 1), 0.0f, "no stale plugin audio");
+            expectGreaterThan (output.getSample (0, delay + 500), 0.4f);
+
+            // A play during the flush ends it (the plugin keeps part of its state then)
+            renderer.stop();
+            MBoxTest::render (renderer, 1024);
+            renderer.play();
+            output = MBoxTest::render (renderer, 1024);
+            expect (renderer.getStatus().m_state == TransportState::Playing);
+        }
+
+        beginTest ("Plugin latency changes are noticed once; tails are cached off the audio thread");
+        {
+            TestDelayPlugin* plugin = nullptr;
+            auto chain = makeDelayChain (1, 100, 0.5, 0, &plugin);
+            expect (! chain->takeLatencyChange());
+
+            plugin->changeLatency (64);
+            expect (chain->takeLatencyChange());
+            expect (! chain->takeLatencyChange(), "reported once");
+            plugin->changeLatency (64);
+            expect (! chain->takeLatencyChange(), "the same latency isn't a change");
+
+            // Padded again (as a build does): no change pending
+            plugin->changeLatency (32);
+            chain->setCompensatedLatency (128);
+            expect (! chain->takeLatencyChange());
+
+            // The tail: cached by prepare(), read without asking the plugin
+            const auto queries = plugin->getTailQueries();
+            expectEquals (chain->getTailLengthSeconds(), 0.5);
+            expectEquals (plugin->getTailQueries(), queries);
+            plugin->setTail (2.0);
+            chain->updateTailLength();
+            expectEquals (chain->getTailLengthSeconds(), 2.0);
+
+            // A slot switch reads the cached tail
+            MBoxLiveInput input;
+            TestDelayPlugin* slotPlugin = nullptr;
+            auto slotChain = std::make_unique<MBoxEffectChain> (1);
+            auto instance = std::make_unique<TestDelayPlugin> (100, 1.5);
+            slotPlugin = instance.get();
+            slotChain->addPlugin (std::move (instance), false);
+            slotChain->prepare (44100.0, 256);
+            input.addSlotChain ({ 1, 1 }, std::move (slotChain));
+            input.addSlotChain ({ 1, 2 }, std::make_unique<MBoxEffectChain> (1));
+            input.prepare (44100.0, 256, 0);
+            const auto slotQueries = slotPlugin->getTailQueries();
+            std::vector<float> samples (256, 0.0f);
+            input.process (samples.data(), 256, MBoxSlotRef { 1, 1 });
+            input.process (samples.data(), 256, MBoxSlotRef { 1, 2 });
+            expectEquals (slotPlugin->getTailQueries(), slotQueries);
+
+            // A player reports any of its chains, once
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto player = buildPlayer (playlist);
+            TestDelayPlugin* masterPlugin = nullptr;
+            player->m_masterChains[1] = makeDelayChain (2, 100, 0.0, 0, &masterPlugin);
+            expect (! player->takeLatencyChange());
+            masterPlugin->changeLatency (10);
+            expect (player->takeLatencyChange());
+            expect (! player->takeLatencyChange());
+        }
+
+        beginTest ("A warm-up stops when cancelled");
+        {
+            auto chain = makeDelayChain (2, 100, 0.0, 0);
+            expect (chain->warmUp (0.1));
+
+            int checks = 0;
+            const auto started = juce::Time::getMillisecondCounterHiRes();
+            expect (! chain->warmUp (3600.0, [&] { return ++checks >= 3; }));
+            expectEquals (checks, 3);
+            expectLessThan (juce::Time::getMillisecondCounterHiRes() - started, 2000.0);
+
+            MBoxLiveInput input;
+            input.addSlotChain ({ 1, 1 }, std::make_unique<MBoxEffectChain> (1));
+            input.prepare (44100.0, 256, 0);
+            expect (! input.warmUp (1.0, [] { return true; }));
+        }
+
+        beginTest ("Transport commands report a full queue");
+        {
+            MBoxRenderer renderer;
+            int queued = 0;
+
+            for (int i = 0; i < 100; ++i)
+                queued += renderer.play() ? 1 : 0;
+
+            expectEquals (queued, 63);
+            expect (! renderer.stop());
+            MBoxTest::render (renderer, 1);
+            expect (renderer.stop());
+        }
+
+        beginTest ("The master balance is smoothed");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            addAudioTrack (*playlist.getSongInstance ("Song"), wav, { 1, 1, 1, 0 });
+            MBoxRenderer renderer;
+            load (renderer, playlist);
+            renderer.play();
+            MBoxTest::render (renderer, 4096);
+
+            renderer.setBus (1, { 0, 1 }, 0.0, 1.0, 0.0);
+            const auto output = MBoxTest::render (renderer, 2048);
+            expectGreaterThan (output.getSample (0, 0), 0.45f);
+            expectLessThan (largestStep (output, 0), 0.01f);
+            expectEquals (output.getSample (0, 1000), 0.0f);
+            expectEquals (output.getSample (1, 1000), -0.25f);
+        }
+
+        beginTest ("The status is never torn between a song index and a position");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("A");
+            playlist.addSong ("B");
+            auto& a = *playlist.getSongInstance ("A");
+            expect (a.setRightLocator ({ 2, 1, 1, 0 }).wasOk());
+            a.setEndSongAction (EndSongAction::Continue);
+            a.setEndSongDelay (0);
+            auto& b = *playlist.getSongInstance ("B");
+            expect (b.setRightLocator ({ 30, 1, 1, 0 }).wasOk());
+            expect (b.setLeftLocator ({ 20, 1, 1, 0 }).wasOk());
+            MBoxRenderer renderer;
+            load (renderer, playlist);
+
+            std::atomic<bool> done { false };
+            std::thread audio ([&]
+            {
+                for (int cycle = 0; cycle < 20; ++cycle)
+                {
+                    renderer.play();
+                    MBoxTest::render (renderer, bar + 4096, 2, 0.0f, 2, 64);
+                    renderer.selectSong (0);
+                    MBoxTest::render (renderer, 2048, 2, 0.0f, 2, 64);
+                }
+
+                done = true;
+            });
+
+            int torn = 0, reads = 0;
+
+            while (! done)
+            {
+                const auto status = renderer.getStatus();
+                ++reads;
+
+                if ((status.m_songIndex == 0) != (status.m_position < 10 * bar))
+                    ++torn;
+            }
+
+            audio.join();
+            expectGreaterThan (reads, 0);
+            expectEquals (torn, 0);
         }
 
         beginTest ("Effect chains pad themselves to a common latency");
@@ -851,6 +1214,20 @@ public:
     }
 
 private:
+    MBoxPlayerBuildContext makeContext()
+    {
+        return { m_clips, nullptr, m_banks, m_rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
+    }
+
+    // Builds a playlist player (no plugins)
+    std::unique_ptr<MBoxPlaylistPlayer> buildPlayer (const MBoxPlaylist& playlist)
+    {
+        juce::String error;
+        auto player = buildPlaylistPlayer (playlist, makeContext(), error);
+        expect (player != nullptr, error);
+        return player;
+    }
+
     // Builds a playlist player (no plugins) and hands it to the renderer
     MBoxPlaylistPlayer* load (MBoxRenderer& renderer, const MBoxPlaylist& playlist)
     {
@@ -889,6 +1266,8 @@ private:
     }
 
     MBoxAudioClipCache m_clips;
+    const MBoxBanks m_banks = createDefaultBanks();
+    const MBoxRig m_rig;
 };
 
 static MBoxRendererTests rendererTests;

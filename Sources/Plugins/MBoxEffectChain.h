@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -16,6 +17,8 @@
 //   playlist has the same total latency, which keeps live inputs, WAVs and clicks aligned.
 // - A bypassed plugin calls processBlockBypassed, which keeps its latency, so bypassing
 //   never shifts timing.
+// - It listens to its plugins: a plugin reporting a new latency (a look-ahead or oversampling
+//   setting, a preset) is noticed by takeLatencyChange(), so the owner can rebuild the padding.
 //
 // Life cycle: create and add plugins on the message thread, then prepare(),
 // setCompensatedLatency() and warmUp() off the audio thread, then process() on the audio
@@ -23,11 +26,11 @@
 // destroyed on any thread but the audio thread: off the message thread, its plugins are
 // deleted later on the message thread.
 //==============================================================================
-class MBoxEffectChain
+class MBoxEffectChain : private juce::AudioProcessorListener
 {
 public:
     explicit MBoxEffectChain (int numChannels);
-    ~MBoxEffectChain();
+    ~MBoxEffectChain() override;
 
     int getNumChannels() const noexcept  { return m_numChannels; }
 
@@ -39,22 +42,45 @@ public:
     void setBypassed (int index, bool bypassed) noexcept;
 
     // Chooses each plugin's channel layout, then calls prepareToPlay. maxBlockSize is the
-    // largest block process() will ever be given.
+    // largest block process() will ever be given. Also caches the tail length.
     void prepare (double sampleRate, int maxBlockSize);
 
-    // The plugins' total latency in samples, and the longest tail (capped at 10 s)
+    // The plugins' total latency in samples, as they report it now. Any thread (a plain read
+    // of each plugin's value, real-time safe).
     int getLatencySamples() const noexcept;
-    double getTailLengthSeconds() const noexcept;
+
+    // The longest tail of the plugins in seconds (capped at 10 s), as cached by prepare() or
+    // updateTailLength(). Any thread, real-time safe: it doesn't call into the plugins.
+    double getTailLengthSeconds() const noexcept  { return m_tailSeconds.load (std::memory_order_relaxed); }
+    // Asks the plugins for their tail length again and caches it. Off the audio thread: AU and
+    // VST3 tail queries aren't guaranteed real-time safe.
+    void updateTailLength();
+
+    // How long the chain must run on silence to empty its plugins' state: its latency plus its
+    // tail (at least 1 s when it has plugins: many report no tail but hold some). 0 for an
+    // empty chain. Any thread, real-time safe.
+    int getFlushFrames() const noexcept;
 
     // Adds a delay so the chain's total latency is totalLatency. Call after prepare().
     void setCompensatedLatency (int totalLatency);
     // Audio thread: empties the compensation delay, whose audio is stale after the playhead
-    // jumped (a start, a new song). The plugins' own latency buffers are left as they are.
+    // jumped (a start, a new song). The plugins' own state is left as it is (the renderer
+    // flushes it by running the chain on silence after a stop).
     void clearDelay() noexcept;
+
+    // Message thread: whether a plugin has reported a latency other than the one the chain was
+    // padded with (at prepare() or setCompensatedLatency()) since the last call. Each change
+    // is reported once. Also refreshes the cached tail length when a plugin reported a change.
+    // Cheap when nothing changed (an atomic flag set by the plugins' change callbacks).
+    bool takeLatencyChange();
+    // The plugins' latency the padding was last made for (at prepare() or setCompensatedLatency())
+    int getPaddedLatencySamples() const noexcept  { return m_paddedLatency; }
 
     // Processes a few seconds of silence, so plugins that initialise lazily (loading impulse
     // responses or models, allocating on first use) do it now rather than on first use live.
-    void warmUp (double seconds);
+    // Off the audio thread. shouldCancel (when set) is checked every few blocks: returns false
+    // when it aborted the warm-up, true otherwise.
+    bool warmUp (double seconds, const std::function<bool()>& shouldCancel = {});
 
     // Audio thread only. numFrames must not exceed the prepared maxBlockSize.
     void process (float* const* channels, int numFrames) noexcept;
@@ -70,11 +96,20 @@ private:
 
     void choosePluginLayout (Plugin& plugin);
 
+    // AudioProcessorListener: called on any thread, possibly the audio thread. Only sets a flag.
+    void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override  {}
+    void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& details) override;
+
     const int m_numChannels;
     std::vector<std::unique_ptr<Plugin>> m_plugins;
     juce::AudioBuffer<float> m_scratch;
     juce::MidiBuffer m_midi;
     int m_maxBlockSize { 0 };
+    double m_sampleRate { 44100.0 };
+
+    std::atomic<double> m_tailSeconds { 0.0 };
+    std::atomic<bool> m_pluginsChanged { false };   // set by the plugins' change callbacks
+    int m_paddedLatency { 0 };                      // the plugins' latency the padding was made for
 
     // Compensation delay: a ring buffer per channel holding exactly m_delayLength samples
     juce::AudioBuffer<float> m_delay;

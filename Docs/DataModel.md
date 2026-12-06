@@ -472,6 +472,17 @@ struct MBoxPlayerStrip           // a player's runtime part, shared by every son
   the transport fade, so play, pause and stop don't interrupt them; switching monitoring fades
   over 10 ms. The transport fade is applied to each source after its inserts (and to the DI
   and clicks), and the master chains keep running while stopped, so their tails ring out.
+- After a stop, the stopped song's chains that aren't heard (slot chains, inserts; not a
+  monitored input's) run on silence for their latency plus tail (at least 1 s), unheard, so no
+  reverb, delay or look-ahead audio is left in a plugin for the next play. A pause, or a jump
+  while playing, doesn't do that.
+- A new player built in full (other strips or master chains than the running one) is swapped
+  in with a 10 ms fade-out and fade-in of the whole output (monitored inputs and DI included)
+  while anything sounds; a single-song rebuild, or a swap while nothing sounds, is immediate.
+  The transport carries on through the swap.
+- Plugins can change their latency while running. The chains listen to them, and
+  `MBoxPlaylistPlayer::takeLatencyChange()` tells the message thread when a full build is
+  needed to pad every path again.
 - MIDI follows the transport (see Tracks). The lights are evaluated at the position while
   playing or paused; when stopped they hold, or black out (`MBoxDmxSettings`).
 - While the tuner is on (`setTunerOn()`, not saved), its device input is captured for pitch

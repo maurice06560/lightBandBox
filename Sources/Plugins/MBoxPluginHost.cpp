@@ -65,6 +65,10 @@ MBoxPluginHost::MBoxPluginHost (const juce::File& pluginListFile)
     auto scanner = std::make_unique<MBoxOutOfProcessScanner>();
     m_scanner = scanner.get();
     m_knownPlugins.setCustomScanner (std::move (scanner));
+
+    // Creates the weak reference's shared pointer now: other threads (the loader in
+    // createChainFromLoaderThread, the scan thread) only read it then, which is thread-safe
+    const juce::WeakReference<MBoxPluginHost> initialiseWeakReference (this);
 }
 
 MBoxPluginHost::~MBoxPluginHost()
@@ -230,7 +234,8 @@ std::unique_ptr<MBoxEffectChain> MBoxPluginHost::createChain (const std::vector<
 }
 
 std::unique_ptr<MBoxEffectChain> MBoxPluginHost::createChainFromLoaderThread (const std::vector<MBoxEffect>& effects, int numChannels,
-                                                                              double sampleRate, int blockSize, juce::String& error)
+                                                                              double sampleRate, int blockSize, juce::String& error,
+                                                                              const std::function<bool()>& shouldCancel)
 {
     jassert (! juce::MessageManager::getInstance()->isThisTheMessageThread());
 
@@ -238,26 +243,51 @@ std::unique_ptr<MBoxEffectChain> MBoxPluginHost::createChainFromLoaderThread (co
     if (effects.empty())
         return std::make_unique<MBoxEffectChain> (numChannels);
 
-    // Shared with the message-thread job, which may still run after a timeout here
+    // Shared with the message-thread job, which may still run after this thread gave up
     struct Job
     {
         std::unique_ptr<MBoxEffectChain> m_chain;
         juce::String m_error;
         juce::WaitableEvent m_done;
+        std::atomic<bool> m_abandoned { false };   // the caller no longer waits: create nothing
     };
 
     auto job = std::make_shared<Job>();
+    const juce::WeakReference<MBoxPluginHost> host (this);
 
-    juce::MessageManager::callAsync ([this, job, effects, numChannels, sampleRate, blockSize]
+    const auto posted = juce::MessageManager::callAsync ([host, job, effects, numChannels, sampleRate, blockSize]
     {
-        job->m_chain = createChain (effects, numChannels, sampleRate, blockSize, job->m_error);
+        if (host == nullptr)
+            job->m_error = "The plugin host was deleted";
+        else if (! job->m_abandoned)
+            job->m_chain = host->createChain (effects, numChannels, sampleRate, blockSize, job->m_error);
+
         job->m_done.signal();
     });
 
-    if (! job->m_done.wait (60000))
+    if (! posted)
     {
-        error = "Timed out waiting for the message thread to create plugins";
+        error = "The message thread isn't running: can't create plugins";
         return nullptr;
+    }
+
+    const auto giveUp = [&job, &error] (const juce::String& message) -> std::unique_ptr<MBoxEffectChain>
+    {
+        job->m_abandoned = true;
+        error = message;
+        return nullptr;
+    };
+
+    constexpr int sliceMs = 20, timeoutMs = 60000;
+    const auto start = juce::Time::getMillisecondCounter();
+
+    while (! job->m_done.wait (sliceMs))
+    {
+        if (shouldCancel != nullptr && shouldCancel())
+            return giveUp ("Cancelled");
+
+        if (juce::Time::getMillisecondCounter() - start >= (juce::uint32) timeoutMs)
+            return giveUp ("Timed out waiting for the message thread to create plugins");
     }
 
     error = job->m_error;

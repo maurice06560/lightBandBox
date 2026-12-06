@@ -18,7 +18,12 @@
 //
 // Publishing: a new player replaces the current one at the start of the next block. The old
 // one is freed later on the message thread (collectGarbage()), once the audio thread has
-// confirmed it moved on, using a generation number stored in each player.
+// confirmed it moved on, using a generation number stored in each player. When the new player
+// doesn't share its running parts with the current one (other strips or master chains: a full
+// build, an unload) while audio sounds (playing, or a monitored input running), the whole
+// output (monitored inputs and DI outputs included) fades out over 10 ms, the players swap at
+// silence, and it fades back in over 10 ms; otherwise (a single-song rebuild, or nothing
+// sounding) they swap at once. The transport carries on through the swap either way.
 //
 // Transport (all on the audio thread):
 // - Stopped: silent, the position is the song's left locator.
@@ -33,13 +38,22 @@
 //   silent except for the count-in clicks. What is heard lags the position by the playlist
 //   latency, so this happens once the right locator has been heard, latency included.
 // - A start or a song change empties the compensation delays, so no stale audio sounds.
+//   Once the transport has stopped, the stopped song's chains that aren't heard (the live
+//   inputs' slot chains and every track's inserts, except a monitored input's) keep running on
+//   silence, unheard, for their latency plus tail (at least 1 s, at most 10 s plus latency), so
+//   their plugins hold no reverb, delay or look-ahead audio for the next play; a play ends that
+//   flush. A pause doesn't flush (the play resumes where it paused), nor does a jump while
+//   playing (playFrom while playing, Continue to the next song): there the plugins' state is
+//   still what the 10 ms fade-in starts from.
 // - Live inputs sound while playing. A monitored one (MBoxMonitorState) also sounds while
 //   stopped or paused, through the slot at the (held) position; it ignores the transport
 //   fade, so it isn't interrupted by play, pause or stop. Switching monitoring fades 10 ms.
 // - MIDI and DMX follow the same clock, as heard (latency included). MIDI events are queued
 //   (drainMidi()) as their frame is heard while playing. A stop, pause, jump or song change
 //   queues a release of the held notes; a start or jump first queues the last program,
-//   controllers and pitch bend of each channel before the position. The DMX state of the
+//   controllers and pitch bend of each channel before the position (from the checkpoint the
+//   build made before it, so the work is bounded whatever the song's length; while the queue
+//   is nearly full, the chase gives way to the events of the block). The DMX state of the
 //   current song is evaluated dmxRefreshRate times per second while playing or paused, and
 //   at once after a jump (takeDmxFrame()); when stopped it holds, or blacks out.
 // - The tuner's input (setTunerInput()) is copied to a FIFO for the message thread and is
@@ -49,7 +63,7 @@
 //   track source (WAV / live input through its slot chain / info clicks)
 //     -> for each bus: inserts -> volume (smoothed), mute/solo -> pan or balance -> bus sum
 //   metronome clicks -> each bus at its metronome volume
-//   bus -> master chain -> master volume and balance -> bus outputs
+//   bus -> master chain -> master volume and balance (both smoothed) -> bus outputs
 //   live input after its slot chain -> DI output
 //   each track (after its inserts), DI and the clicks x the transport fade gain, except a
 //   monitored live input, which takes the larger of that and its monitor gain
@@ -94,23 +108,26 @@ public:
     // Frees players the audio thread no longer uses. Call regularly (a timer).
     void collectGarbage();
 
-    void play();
-    void pause();
-    void stop();
+    // Transport commands, queued for the audio thread (it handles them at its next block). Each
+    // returns false when the command couldn't be queued: the queue (63 commands) is full, which
+    // means the audio callback isn't running. The command is then lost.
+    bool play();
+    bool pause();
+    bool stop();
     // Plays the current song from a frame (from the start of bar 1): from "left locator -
     // count-in" when the frame is the left locator, otherwise from the frame itself.
-    void playFrom (std::int64_t frame);
+    bool playFrom (std::int64_t frame);
     // Selects a song (0-based) and puts the transport at its left locator, stopped. When
     // playing, fades out first.
-    void selectSong (int songIndex);
+    bool selectSong (int songIndex);
 
     // Analysis. setCapturePlan() hands a plan (or nullptr) to the audio thread, which picks it
     // up at its next block; the plan must stay alive until isCapturePlanReleased() returns true
     // after it was replaced. playAnalysis() then starts the plan's playback (fading out first
-    // when playing). Message thread.
+    // when playing; false when it couldn't be queued, like the other commands). Message thread.
     void setCapturePlan (MBoxAnalysisCapturePlan* plan) noexcept;
     bool isCapturePlanReleased (const MBoxAnalysisCapturePlan* plan) const noexcept;
-    void playAnalysis();
+    bool playAnalysis();
 
     // Bus values: 1-based bus, output channels (second -1 for mono), volumes in dB; the
     // metronome is silent in a bus where metronomeOn is false
@@ -159,7 +176,8 @@ public:
     static constexpr int allNotesOff = -1;
 
     // Hands the queued MIDI messages to consume (const MidiOut&), oldest first. A single
-    // consumer thread. What didn't fit in the queue between two calls was dropped.
+    // consumer thread. What didn't fit in the queue between two calls was dropped, and counted
+    // (getDroppedMidiCount()).
     template <typename Consumer>
     void drainMidi (Consumer&& consume)
     {
@@ -168,6 +186,10 @@ public:
         for (int i = 0; i < scope.blockSize1; ++i)  consume (m_midiQueue[(size_t) (scope.startIndex1 + i)]);
         for (int i = 0; i < scope.blockSize2; ++i)  consume (m_midiQueue[(size_t) (scope.startIndex2 + i)]);
     }
+
+    // The number of MIDI messages dropped since the renderer was created because the queue was
+    // full (the sender thread not draining it), chased state included. Any thread.
+    std::uint64_t getDroppedMidiCount() const noexcept  { return m_droppedMidi.load (std::memory_order_relaxed); }
 
     // The lighting state: universe u (1-based) channel c is m_values[(u - 1) * 512 + c - 1]
     struct DmxFrame
@@ -190,7 +212,8 @@ public:
         std::int64_t m_position { 0 };  // frames from the start of bar 1 of the current song
     };
 
-    // Readable from any thread
+    // Readable from any thread. The three values always come from the same block (a sequence
+    // lock: the audio thread never waits; a reader retries while a block's values are written).
     Status getStatus() const noexcept;
 
     //==========================================================================
@@ -214,12 +237,20 @@ private:
         std::atomic<int> m_left { -1 }, m_right { -1 };
         std::atomic<float> m_masterGain { 1.0f }, m_masterBalance { 0.0f }, m_metronomeGain { 1.0f };
         std::atomic<float> m_masterPeak { 0.0f }, m_metronomePeak { 0.0f };
-        float m_currentMasterGain { 1.0f };  // audio thread only
+        float m_currentMasterGain { 1.0f };     // audio thread only
+        float m_currentMasterBalance { 0.0f };  // audio thread only
     };
 
-    void pushCommand (CommandType type, int value = 0, std::int64_t frame = 0);
+    bool pushCommand (CommandType type, int value = 0, std::int64_t frame = 0);
     void startPlayingFrom (std::int64_t frame) noexcept;
     void takePublishedPlayer() noexcept;
+    void swapInPlayer (MBoxPlaylistPlayer* player) noexcept;
+    bool isSounding() const noexcept;
+    bool sharesRunningParts (const MBoxPlaylistPlayer& player) const noexcept;
+    void applySwapGain (float* const* outputs, int numOutputs, int offset, int numFrames) noexcept;
+    void startFlush() noexcept;
+    void flushChains (int numFrames) noexcept;
+    void publishStatus() noexcept;
     void handleCommands() noexcept;
     void startFadeOut (AfterFade action) noexcept;
     void finishFadeOut() noexcept;
@@ -238,7 +269,7 @@ private:
     void fillTransportGain (float* gains, int numFrames) noexcept;
     void fillMonitorGain (MBoxMonitorState& monitor, const float* transportGain, float* gains, int numFrames) noexcept;
 
-    void queueMidi (int port, const std::uint8_t* bytes, int size) noexcept;
+    void queueMidi (int port, const std::uint8_t* bytes, int size, int reserve = 0) noexcept;
     void queueMidiEvents (const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames) noexcept;
     void chaseMidi (const MBoxSongPlayer& song, std::int64_t frame) noexcept;
     void transportJumped() noexcept;
@@ -261,6 +292,16 @@ private:
     std::atomic<std::uint64_t> m_acknowledgedGeneration { 0 };
     MBoxPlaylistPlayer* m_active { nullptr };                      // audio thread
 
+    // The swap fade (audio thread): fading the output out before taking a pending player that
+    // doesn't share its running parts, then back in
+    bool m_swapFadingOut { false };
+    float m_swapGain { 1.0f };
+
+    // The flush after a stop (audio thread): the song whose unheard chains run on silence, and
+    // the frames left
+    const MBoxSongPlayer* m_flushSong { nullptr };
+    int m_flushRemaining { 0 };
+
     // Transport, audio thread only
     TransportState m_state { TransportState::Stopped };
     int m_songIndex { 0 };
@@ -282,7 +323,9 @@ private:
     std::uint64_t m_absoluteFrame { 0 };            // audio thread: frames processed since start
     std::uint32_t m_transportGeneration { 0 };      // audio thread: bumped by every jump
 
-    // Status, written by the audio thread
+    // Status, written by the audio thread under a sequence lock: m_statusSequence is odd while
+    // the values are being written
+    std::atomic<std::uint32_t> m_statusSequence { 0 };
     std::atomic<int> m_reportedState { (int) TransportState::Stopped };
     std::atomic<int> m_reportedSongIndex { 0 };
     std::atomic<std::int64_t> m_reportedPosition { 0 };
@@ -302,14 +345,17 @@ private:
     static constexpr int maxMeteredInputs = 64;
     std::array<std::atomic<float>, maxMeteredInputs> m_inputPeaks {};
 
-    // MIDI, audio thread -> sender thread
-    static constexpr int midiQueueSize = 4096;
+    // MIDI, audio thread -> sender thread. A chase sends at most 16 x (1 program + 120
+    // controllers + 1 bend) = 1952 messages per MIDI track; the queue holds the chase of 8 such
+    // tracks at once, and a chase stops short of the last midiChaseReserve free entries, which
+    // are kept for the events of the block. What doesn't fit is dropped and counted.
+    static constexpr int midiQueueSize = 16384;
+    static constexpr int midiChaseReserve = 1024;
     juce::AbstractFifo m_midiFifo { midiQueueSize };
-    std::array<MidiOut, midiQueueSize> m_midiQueue {};
+    std::vector<MidiOut> m_midiQueue = std::vector<MidiOut> ((size_t) midiQueueSize);
+    std::atomic<std::uint64_t> m_droppedMidi { 0 };
     bool m_midiChasePending { false };                       // audio thread
-    std::array<std::int16_t, 16> m_chasePrograms {};         // audio thread scratch, -1: none
-    std::array<std::int16_t, 16 * 128> m_chaseControllers {};
-    std::array<std::int32_t, 16> m_chaseBends {};
+    MBoxMidiChaseState m_chase;                              // audio thread scratch
 
     // DMX, audio thread -> sender thread, through a triple buffer: the audio thread fills
     // m_dmxFrames[m_dmxWriteIndex] and swaps it with the middle one; the reader swaps its own

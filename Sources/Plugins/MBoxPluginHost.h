@@ -61,9 +61,14 @@ public:
                                                   double sampleRate, int blockSize, juce::String& error);
 
     // Any thread except the message thread: runs createChain on the message thread and waits
-    // for it. Returns nullptr with an error if the message thread doesn't answer in time.
+    // for it, checking shouldCancel (when given) about every 20 ms. Returns nullptr with an
+    // error if the message thread doesn't answer in time, or with the error "Cancelled" as
+    // soon as shouldCancel returns true: the message thread may be the one waiting for this
+    // thread (MBoxCoreAudio's destructor waits for the loader). An abandoned job creates
+    // nothing, and is skipped safely if this host is deleted before the message thread runs it.
     std::unique_ptr<MBoxEffectChain> createChainFromLoaderThread (const std::vector<MBoxEffect>& effects, int numChannels,
-                                                                  double sampleRate, int blockSize, juce::String& error);
+                                                                  double sampleRate, int blockSize, juce::String& error,
+                                                                  const std::function<bool()>& shouldCancel = {});
 
 private:
     class ScanThread;

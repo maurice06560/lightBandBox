@@ -33,6 +33,8 @@ ERROR_NAMES = {
     5: "helloRequired",
     6: "unsupportedVersion",
     7: "internalError",
+    8: "responseTooLarge",
+    9: "unauthorized",
 }
 
 log = logging.getLogger("MBoxTCPClient")
@@ -61,10 +63,11 @@ class MBoxTCPClient:
     All methods must be called from the same asyncio event loop.
     """
 
-    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, client_name="mbox-python"):
+    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, client_name="mbox-python", secret=None):
         self.host = host
         self.port = port
         self.client_name = client_name
+        self.secret = secret           # sent in hello when set (the rack's ONE_BOX_DATA_TCP_SECRET)
         self.server_info = {}          # hello's result
         self.transport = {}            # the latest transport event's data
         self.tuner = {}                # the latest tunerChanged event's data
@@ -103,9 +106,13 @@ class MBoxTCPClient:
             self._connected = True
             self._tasks = [asyncio.create_task(self._read_loop())]
 
+            hello = {"protocolVersion": PROTOCOL_VERSION, "client": self.client_name}
+
+            if self.secret:
+                hello["secret"] = self.secret
+
             try:
-                self.server_info = await self._request_now(
-                    "hello", {"protocolVersion": PROTOCOL_VERSION, "client": self.client_name})
+                self.server_info = await self._request_now("hello", hello)
             except MBoxError:
                 await self._disconnect("hello failed")
                 raise

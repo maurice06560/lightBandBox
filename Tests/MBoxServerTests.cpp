@@ -31,6 +31,11 @@ public:
             testProtocol (core);
             testPlayback (core, temp.m_directory);
             testSocket (core);
+            testStalledClient (core);
+            testOrdering (core);
+            testCoalescing (core);
+            testTooLong (core);
+            testAccess (core);
         }
 
         beginTest ("Data is saved on destruction and loaded by the next instance");
@@ -177,7 +182,10 @@ private:
     {
         beginTest ("Protocol over a real TCP socket");
 
+        // The defaults (whatever the environment says): every interface, no secret
         MBoxServer server (core);
+        server.setBindAddress ({});
+        server.setSecret ({});
         expect (server.start (0).wasOk());
 
         juce::StreamingSocket client;
@@ -220,6 +228,327 @@ private:
 
         expect (MBoxTest::waitUntil ([&] { return server.getNumClients() == 1; }));
         client.close();
+    }
+
+    //==========================================================================
+    // A client over a real socket, reading without blocking the message thread
+    struct TestClient
+    {
+        juce::StreamingSocket m_socket;
+        std::string m_received;
+        bool m_closed { false };
+
+        bool connect (int port)  { return m_socket.connect ("127.0.0.1", port, 2000); }
+
+        void sendLine (const juce::String& line)
+        {
+            const auto data = line + "\n";
+            m_socket.write (data.toRawUTF8(), (int) data.getNumBytesAsUTF8());
+        }
+
+        // Takes what has arrived, without waiting
+        void poll()
+        {
+            char buffer[65536];
+
+            while (! m_closed && m_socket.waitUntilReady (true, 0) == 1)
+            {
+                const auto numRead = m_socket.read (buffer, (int) sizeof (buffer), false);
+
+                if (numRead <= 0)
+                    m_closed = true;
+                else
+                    m_received.append (buffer, (size_t) numRead);
+            }
+        }
+
+        // The next line, or void after timeoutMs or once closed
+        juce::var readLine (int timeoutMs = 5000)
+        {
+            MBoxTest::waitUntil ([&] { poll(); return m_closed || m_received.find ('\n') != std::string::npos; }, timeoutMs);
+            const auto end = m_received.find ('\n');
+
+            if (end == std::string::npos)
+                return {};
+
+            const auto line = juce::String::fromUTF8 (m_received.data(), (int) end);
+            m_received.erase (0, end + 1);
+            return juce::JSON::parse (line);
+        }
+
+        // The next event, skipping responses (to the pings)
+        juce::var readEvent (int timeoutMs = 5000)
+        {
+            for (;;)
+            {
+                auto line = readLine (timeoutMs);
+
+                if (! line.isObject() || line.hasProperty ("event"))
+                    return line;
+            }
+        }
+
+        // Keeps the server from dropping the client for silence (clientTimeoutMs)
+        void ping()  { sendLine ("{\"id\":0,\"method\":\"ping\"}"); }
+
+        bool waitUntilClosed (int timeoutMs = 5000)
+        {
+            return MBoxTest::waitUntil ([&] { poll(); m_received.clear(); return m_closed; }, timeoutMs);
+        }
+
+        bool hello (const juce::String& extraParams = {})
+        {
+            sendLine ("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocolVersion\":1" + extraParams + "}}");
+            return readLine().hasProperty ("result");
+        }
+    };
+
+    // A server on 127.0.0.1 without a secret, whatever the environment says
+    void startLocal (MBoxServer& server)
+    {
+        server.setBindAddress ("127.0.0.1");
+        server.setSecret ({});
+        expect (server.start (0).wasOk());
+    }
+
+    static std::string padding (int size)  { return std::string ((size_t) size, 'x'); }
+
+    //==========================================================================
+    void testStalledClient (MBoxCoreAudio& core)
+    {
+        beginTest ("A client that stops reading doesn't block broadcast and is disconnected");
+
+        MBoxServer server (core);
+        startLocal (server);
+
+        TestClient stalled, healthy;
+        expect (stalled.connect (server.getPort()) && healthy.connect (server.getPort()));
+        expect (stalled.hello());
+        expect (healthy.hello());
+        expect (MBoxTest::waitUntil ([&] { return server.getNumClients() == 2; }));
+
+        // 200 events of 60 kB (12 MB, much more than the socket buffers and the queue take).
+        // The healthy client reads each one before the next goes out. Both keep pinging, so
+        // only the stalled one's queue can get it disconnected.
+        const auto pad = padding (60000);
+        double longestMs = 0.0, totalMs = 0.0;
+        int healthyReceived = 0;
+
+        for (int i = 0; i < 200; ++i)
+        {
+            if (i % 10 == 0)
+            {
+                // (Not once dropped: writing to a closed socket would raise SIGPIPE here)
+                if (server.getNumClients() == 2)
+                    stalled.ping();
+
+                healthy.ping();
+            }
+
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            server.broadcast ({ MBoxComAPI::Event::error, "{\"seq\":" + std::to_string (i) + ",\"message\":\"" + pad + "\"}" });
+            const auto elapsed = juce::Time::getMillisecondCounterHiRes() - start;
+            longestMs = juce::jmax (longestMs, elapsed);
+            totalMs += elapsed;
+
+            if ((int) healthy.readEvent()["data"]["seq"] == i)
+                ++healthyReceived;
+        }
+
+        logMessage ("broadcast: longest " + juce::String (longestMs, 1) + " ms, total " + juce::String (totalMs, 1) + " ms");
+        expect (longestMs < 250.0, "a broadcast took " + juce::String (longestMs) + " ms");
+        expectEquals (healthyReceived, 200);
+
+        // The stalled client is dropped (its queue overflowed), the healthy one isn't
+        expect (MBoxTest::waitUntil ([&] { return server.getNumClients() == 1; }));
+        expect (stalled.waitUntilClosed());
+
+        server.broadcast ({ "test", "{\"value\":4}" });
+        expectEquals ((int) healthy.readEvent()["data"]["value"], 4);
+
+        // Stopping disconnects everyone and leaves no client behind
+        server.stop();
+        expectEquals (server.getNumClients(), 0);
+        expect (healthy.waitUntilClosed());
+    }
+
+    //==========================================================================
+    void testOrdering (MBoxCoreAudio& core)
+    {
+        beginTest ("Responses and events reach a client in the order they were sent");
+
+        MBoxServer server (core);
+        startLocal (server);
+
+        TestClient client;
+        expect (client.connect (server.getPort()));
+        expect (client.hello());
+
+        for (int i = 0; i < 20; ++i)
+            server.broadcast ({ "test", "{\"seq\":" + std::to_string (i) + "}" });
+
+        // Answered once the message loop runs (in readLine), so after the 20 events
+        client.sendLine ("{\"id\":7,\"method\":\"ping\"}");
+
+        for (int i = 0; i < 20; ++i)
+            expectEquals ((int) client.readLine()["data"]["seq"], i);
+
+        const auto response = client.readLine();
+        expectEquals ((int) response["id"], 7);
+        expect (response.hasProperty ("result"));
+
+        for (int i = 20; i < 40; ++i)
+            server.broadcast ({ "test", "{\"seq\":" + std::to_string (i) + "}" });
+
+        for (int i = 20; i < 40; ++i)
+            expectEquals ((int) client.readLine()["data"]["seq"], i);
+    }
+
+    //==========================================================================
+    void testCoalescing (MBoxCoreAudio& core)
+    {
+        beginTest ("Unsent transport events are replaced by the newest");
+
+        MBoxServer server (core);
+        startLocal (server);
+
+        TestClient client;
+        expect (client.connect (server.getPort()));
+        expect (client.hello());
+
+        // 12 MB of transport events while the client doesn't read: only the newest waits in
+        // the queue, so the client is not disconnected
+        const auto pad = padding (60000);
+
+        for (int i = 0; i < 200; ++i)
+        {
+            if (i % 10 == 0)
+                client.ping();
+
+            server.broadcast ({ MBoxComAPI::Event::transport, "{\"seq\":" + std::to_string (i) + ",\"pad\":\"" + pad + "\"}" });
+        }
+
+        MBoxTest::waitUntil ([] { return false; }, 200);
+        expectEquals (server.getNumClients(), 1);
+
+        int received = 0, last = -1;
+        bool increasing = true;
+
+        while (last < 199)
+        {
+            const auto event = client.readEvent();
+
+            if (! event.isObject())
+                break;
+
+            const auto seq = (int) event["data"]["seq"];
+            increasing = increasing && seq > last;
+            last = seq;
+            ++received;
+        }
+
+        logMessage ("received " + juce::String (received) + " of 200 transport events");
+        expectEquals (last, 199);
+        expect (increasing);
+        expect (received < 200);
+    }
+
+    //==========================================================================
+    void testTooLong (MBoxCoreAudio& core)
+    {
+        beginTest ("A line that is too long gets an error, then the connection closes");
+
+        MBoxServer server (core);
+        startLocal (server);
+
+        TestClient client;
+        expect (client.connect (server.getPort()));
+        const auto junk = padding (MBoxComAPI::maxMessageBytes + 10000);
+        client.m_socket.write (junk.data(), (int) junk.size());
+
+        expectEquals ((int) client.readLine()["error"]["code"], (int) MBoxComAPI::parseError);
+        expect (client.waitUntilClosed());
+        expect (MBoxTest::waitUntil ([&] { return server.getNumClients() == 0; }));
+    }
+
+    //==========================================================================
+    void testAccess (MBoxCoreAudio& core)
+    {
+        beginTest ("Bind address");
+        {
+            MBoxServer server (core);
+            server.setSecret ({});
+            server.setBindAddress ("not an address");
+            expect (server.start (0).failed());
+
+            server.setBindAddress ("localhost");
+            expect (server.start (0).wasOk());
+
+            TestClient client;
+            expect (client.connect (server.getPort()));
+            expect (client.hello());
+        }
+
+        beginTest ("Without a secret, hello needs none and ping works before it");
+        {
+            MBoxServer server (core);
+            server.setSecret ({});
+            MBoxServer::Session session;
+            expect (juce::JSON::parse (server.handleRequestLine ("{\"id\":1,\"method\":\"ping\"}", session)).hasProperty ("result"));
+            expect (juce::JSON::parse (server.handleRequestLine ("{\"id\":2,\"method\":\"hello\",\"params\":{\"protocolVersion\":1,\"secret\":\"anything\"}}", session)).hasProperty ("result"));
+            expect (session.m_helloDone && ! session.m_closeRequested);
+        }
+
+        beginTest ("With a secret, only a hello carrying it opens the session");
+        {
+            MBoxServer server (core);
+            server.setBindAddress ("127.0.0.1");
+            server.setSecret ("open sesame");
+            expect (server.start (0).wasOk());
+
+            auto errorCode = [] (const juce::var& response) { return (int) response["error"]["code"]; };
+
+            // Before hello, nothing is answered, not even ping. No secret: refused and closed.
+            {
+                TestClient client;
+                expect (client.connect (server.getPort()));
+                client.sendLine ("{\"id\":1,\"method\":\"ping\"}");
+                expectEquals (errorCode (client.readLine()), (int) MBoxComAPI::helloRequired);
+                client.sendLine ("{\"id\":2,\"method\":\"getPlaylists\"}");
+                expectEquals (errorCode (client.readLine()), (int) MBoxComAPI::helloRequired);
+                client.sendLine ("{\"id\":3,\"method\":\"hello\",\"params\":{\"protocolVersion\":1}}");
+                expectEquals (errorCode (client.readLine()), (int) MBoxComAPI::unauthorized);
+                expect (client.waitUntilClosed());
+            }
+
+            // A wrong secret (same length, last character different): refused and closed
+            {
+                TestClient client;
+                expect (client.connect (server.getPort()));
+                expect (! client.hello (",\"secret\":\"open sesamf\""));
+                expect (client.waitUntilClosed());
+            }
+
+            // The right secret
+            {
+                TestClient client;
+                expect (client.connect (server.getPort()));
+                expect (client.hello (",\"secret\":\"open sesame\""));
+                client.sendLine ("{\"id\":2,\"method\":\"getPlaylists\"}");
+                expect (client.readLine()["result"]["playlists"].isArray());
+
+                server.broadcast ({ "test", "{\"value\":5}" });
+                expectEquals ((int) client.readLine()["data"]["value"], 5);
+            }
+
+            expect (MBoxTest::waitUntil ([&] { return server.getNumClients() == 0; }));
+
+            // Without sockets
+            MBoxServer::Session session;
+            expectEquals ((int) juce::JSON::parse (server.handleRequestLine ("{\"id\":1,\"method\":\"hello\",\"params\":{\"protocolVersion\":1,\"secret\":\"open\"}}", session))["error"]["code"],
+                          (int) MBoxComAPI::unauthorized);
+            expect (! session.m_helloDone && session.m_closeRequested);
+        }
     }
 };
 
