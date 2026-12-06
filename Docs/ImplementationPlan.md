@@ -140,7 +140,7 @@ UI app already runs it.
 | `setTrackVolume` / `setTrackBalance` / `setTrackMute` / `setTrackSolo` | `bus`, `track`, value | |
 | `setTrackInput` / `setTrackDIOutput` | `track`, `input` / `output` (1-based, output 0 for none) | the track's player, in every song; live, no rebuild |
 | `setBusVolume` / `setBusBalance` | `bus`, value | |
-| `getEffects` | `target` | effect names and bypass states |
+| `getEffects` | `target` | effect names and bypass states, each plugin's and the chain's latency |
 | `getEffectParameters` | `target`, `effect` | IDs, names, values |
 | `setEffectParameter` | `target`, `effect`, `parameterId`, `value` | |
 | `setEffectBypass` | `target`, `effect`, `bypassed` | |
@@ -150,7 +150,10 @@ UI app already runs it.
 ### Draft events
 
 `transport`, `playlistLoading` (progress), `playlistLoaded` (result), `songChanged`,
-`slotChanged`, `mixChanged`, `deviceChanged`, `error`.
+`slotChanged`, `mixChanged`, `deviceChanged`, `deviceLost`, `performance` (callback timing,
+xruns, dropped MIDI), `loopbackResult` (the loopback latency measurement), `latency` (the
+input-to-output figures and the live latency warnings, when they change), `error`. The
+implemented list is in `Sources/TCPServer/MBoxComAPI.h`.
 
 ### Errors
 

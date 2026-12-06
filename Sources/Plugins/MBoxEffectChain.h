@@ -13,16 +13,20 @@
 // - Each plugin is given the chain's channel count when it supports it. Otherwise a mono
 //   signal is duplicated into a stereo plugin and its output averaged back to mono (and a
 //   stereo signal is averaged into a mono plugin and copied to both sides).
-// - The chain can be padded with a delay (setCompensatedLatency) so that every chain in a
-//   playlist has the same total latency, which keeps live inputs, WAVs and clicks aligned.
+// - The chain can be padded with a delay (setCompensatedLatency): the playlist pads every
+//   recorded track's inserts to its read-ahead, so recorded material read early lands on the
+//   transport position (a live input's chains aren't padded, except within an alignment group).
+//   A chain without plugins padded this way is a plain delay (the renderer's master alignment
+//   delays).
 // - A bypassed plugin calls processBlockBypassed, which keeps its latency, so bypassing
 //   never shifts timing.
 // - It listens to its plugins: a plugin reporting a new latency (a look-ahead or oversampling
 //   setting, a preset) is noticed by takeLatencyChange(), so the owner can rebuild the padding.
 //
 // Life cycle: create and add plugins on the message thread, then prepare(),
-// setCompensatedLatency() and warmUp() off the audio thread, then process() on the audio
-// thread only. An empty chain is valid (it only applies the compensation delay). It may be
+// setCompensatedLatency() and warmUp() off the audio thread, then process() on one rendering
+// thread only: the audio thread, or (a recorded track's inserts while pre-rendering) the
+// pre-render worker that owns the track. An empty chain is valid (it only applies the compensation delay). It may be
 // destroyed on any thread but the audio thread: off the message thread, its plugins are
 // deleted later on the message thread.
 //==============================================================================
@@ -61,11 +65,18 @@ public:
     // empty chain. Any thread, real-time safe.
     int getFlushFrames() const noexcept;
 
-    // Adds a delay so the chain's total latency is totalLatency. Call after prepare().
+    // The chain's whole delay in samples: its plugins' latency as they report it now plus the
+    // compensation delay (setCompensatedLatency). Any thread, real-time safe; the delay only
+    // changes off the audio thread, before the chain is handed to it.
+    int getTotalLatencySamples() const noexcept  { return getLatencySamples() + m_delayLength; }
+
+    // Adds a delay so the chain's total latency is totalLatency (none when its plugins already
+    // reach it: 0 takes any padding off). Call after prepare(), off the audio thread.
     void setCompensatedLatency (int totalLatency);
     // Audio thread: empties the compensation delay, whose audio is stale after the playhead
     // jumped (a start, a new song). The plugins' own state is left as it is (the renderer
-    // flushes it by running the chain on silence after a stop).
+    // flushes it by running the chain on silence after a stop, and discards a recorded chain's
+    // output while it primes it after a jump).
     void clearDelay() noexcept;
 
     // Message thread: whether a plugin has reported a latency other than the one the chain was
@@ -85,6 +96,11 @@ public:
     // Audio thread only. numFrames must not exceed the prepared maxBlockSize.
     void process (float* const* channels, int numFrames) noexcept;
 
+    // Whether process() leaves the audio untouched: no plugin and no compensation delay. A caller
+    // may then skip it (and any copy made for it). Any thread; it only changes off the audio
+    // thread, before the chain is handed to it (addPlugin, setCompensatedLatency).
+    bool isPassThrough() const noexcept  { return m_plugins.empty() && m_delayLength == 0; }
+
 private:
     struct Plugin
     {
@@ -95,6 +111,8 @@ private:
     };
 
     void choosePluginLayout (Plugin& plugin);
+    void processPlugin (Plugin& plugin, float* const* channels, int numFrames) noexcept;
+    void applyDelay (float* const* channels, int numFrames) noexcept;
 
     // AudioProcessorListener: called on any thread, possibly the audio thread. Only sets a flag.
     void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override  {}
@@ -111,8 +129,10 @@ private:
     std::atomic<bool> m_pluginsChanged { false };   // set by the plugins' change callbacks
     int m_paddedLatency { 0 };                      // the plugins' latency the padding was made for
 
-    // Compensation delay: a ring buffer per channel holding exactly m_delayLength samples
+    // Compensation delay: a ring buffer per channel holding exactly m_delayLength samples, and
+    // room for m_delayLength samples (a block longer than the delay keeps its end there)
     juce::AudioBuffer<float> m_delay;
+    juce::HeapBlock<float> m_delayTail;
     int m_delayLength { 0 };
     int m_delayPosition { 0 };
 

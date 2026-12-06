@@ -13,6 +13,13 @@
 #include <juce_events/juce_events.h>
 
 #include <map>
+#include <set>
+
+#if JUCE_LINUX
+ #include <cerrno>
+ #include <cstring>
+ #include <sys/mman.h>
+#endif
 
 #if JUCE_MAC
 namespace juce
@@ -32,6 +39,8 @@ namespace
     constexpr int saveDelayMs = 1000;       // save this long after the last change
     constexpr int deviceRetryMs = 3000;     // a lost device is reopened this often (it scans the devices)
     constexpr int loaderShutdownTimeoutMs = 30000;
+    constexpr int performanceIntervalMs = 1000;   // performance events, unless overruns or xruns grow
+    constexpr int latencyIntervalMs = 250;        // latency events at most this often
 
     // Whether the caller is on the message thread: the thread that created MBoxCoreAudio, which
     // every method but a few documented ones needs. Asserts, and logs the first time, otherwise.
@@ -194,6 +203,17 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     void updateTuner();
     void emitTunerChanged();
 
+    // A performance event every performanceIntervalMs, and at once when overruns or xruns grow
+    void reportPerformance();
+    // Ends the loopback measurement when the transport starts, and reports its outcome
+    void updateLoopback();
+    // A latency event when a figure of getLatency() changed (at most every latencyIntervalMs),
+    // and a log line for each live latency offender that appeared
+    void reportLatency();
+    // The live latency offenders of a running player (see MBoxLatencyInfo::Warning), none when
+    // the rig's threshold is 0
+    std::vector<MBoxLatencyInfo::Warning> findLatencyWarnings (const MBoxPlaylistPlayer& player) const;
+
     // Audio device loss: the engine runs the null device; the saved device is reopened
     // every deviceRetryMs from the timer
     void deviceLost (const juce::String& reason);
@@ -287,6 +307,21 @@ struct MBoxCoreAudio::Impl final : private juce::Timer
     bool m_tunerOn { false };
     int m_tunerInput { 1 };
 
+    // Performance events and the loopback measurement
+    juce::uint32 m_lastPerformanceMs { 0 };
+    std::int64_t m_lastOverruns { 0 };
+    int m_lastDriverXruns { 0 }, m_lastJuceXruns { 0 };
+    std::function<void (const MBoxLoopbackResult&)> m_onLoopbackResult;
+    std::uint64_t m_droppedMidiBase { 0 };      // the renderer's count at the last resetPerformance()
+    std::int64_t m_lastDroppedMidi { 0 };
+    std::uint64_t m_stemUnderrunBase { 0 };     // the renderer's count at the last resetPerformance()
+    std::int64_t m_lastStemUnderruns { 0 };
+
+    // Latency events and offender logging
+    std::string m_lastLatencyJson;
+    juce::uint32 m_lastLatencyMs { 0 };
+    std::set<juce::String> m_loggedOffenders;
+
     // Events
     std::map<int, std::function<void (const MBoxEvent&)>> m_listeners;
     int m_nextListenerId { 1 };
@@ -309,6 +344,29 @@ MBoxCoreAudio::Impl::Impl (MBoxCoreAudio& owner, const MBoxCoreOptions& options)
     m_storage = std::make_unique<MBoxStorage> (dataDirectory);
     m_pluginHost = std::make_unique<MBoxPluginHost> (dataDirectory.getChildFile ("plugins.xml"));
     m_audioEngine = std::make_unique<MBoxAudioEngine>();
+
+    // Before the device (or the null device) starts and before any player is published
+    if (options.m_preRender)
+    {
+        MBoxRenderer::PreRenderOptions preRender;
+        preRender.m_mode = MBoxRenderer::PreRenderMode::Threads;
+        preRender.m_workers = juce::jlimit (1, MBoxPreRenderer::maxWorkers, options.m_preRenderWorkers);
+        preRender.m_aheadSeconds = juce::jlimit (10.0, 500.0, options.m_preRenderAheadMs) / 1000.0;
+        m_audioEngine->getRenderer().setPreRender (preRender);
+
+        // Only the workers read the samples then: mapped pages are never touched by the audio thread
+        m_clipCache.setMapFiles (options.m_mapAudioFiles);
+    }
+    else
+    {
+        m_audioEngine->getRenderer().setPreRender ({});
+    }
+
+    // The live strips' threads: the pool starts with the device (or the null device)
+    MBoxRenderer::LiveThreadOptions liveThreads;
+    liveThreads.m_threads = juce::jlimit (0, MBoxLivePool::maxThreads, options.m_liveThreads);
+    m_audioEngine->getRenderer().setLiveThreads (liveThreads);
+
     m_midiSender = std::make_unique<MBoxMidiSender> (m_audioEngine->getRenderer());
     m_dmxSender = std::make_unique<MBoxDmxSender> (m_audioEngine->getRenderer());
     m_banks = createDefaultBanks();
@@ -336,6 +394,20 @@ MBoxCoreAudio::Impl::Impl (MBoxCoreAudio& owner, const MBoxCoreOptions& options)
         m_instanceLock.reset();
         failStartup ("Another application is already running MBoxCoreAudio");
         return;
+    }
+
+    if (options.m_lockMemory)
+    {
+       #if JUCE_LINUX
+        // Keeps every page in RAM (now and later), so the audio thread never waits for a page fault
+        if (mlockall (MCL_CURRENT | MCL_FUTURE) == 0)
+            juce::Logger::writeToLog ("MBoxCoreAudio: memory locked (mlockall)");
+        else
+            juce::Logger::writeToLog ("MBoxCoreAudio: mlockall failed (" + juce::String (std::strerror (errno))
+                                      + "): raise the memlock limit (ulimit -l). Running with unlocked memory");
+       #else
+        juce::Logger::writeToLog ("MBoxCoreAudio: m_lockMemory is only supported on Linux: ignored");
+       #endif
     }
 
     dataDirectory.createDirectory();
@@ -454,14 +526,23 @@ void MBoxCoreAudio::Impl::timerCallback()
     retryLostDevice();
     getRenderer().collectGarbage();
 
-    // A running plugin changed its latency (a parameter, a preset): the paths are padded for the
-    // old one. Only a full build pads them again (a song rebuild keeps the running chains).
+    // A running plugin changed its latency (a parameter, a preset). On a recorded track's
+    // inserts or a master, the read-ahead padding was made for the old one: only a full build
+    // pads them again (a song rebuild keeps the running chains). On a live input's chains
+    // nothing is padded: getLatency() reports the new figure, nothing to rebuild.
     if (! m_loading && ! audioChangesBlocked())
     {
-        if (auto* player = getRenderer().getPublishedPlayer(); player != nullptr && player->takeLatencyChange())
+        bool liveChanged = false;
+
+        if (auto* player = getRenderer().getPublishedPlayer(); player != nullptr && player->takeLatencyChange (&liveChanged))
         {
             juce::Logger::writeToLog ("MBoxCoreAudio: a plugin changed its latency: rebuilding " + m_loadedPlaylist);
             rebuildIfLoaded (m_loadedPlaylist);
+        }
+        else if (liveChanged)
+        {
+            // reportLatency() sends the new figures in a latency event
+            juce::Logger::writeToLog ("MBoxCoreAudio: a live input's plugin changed its latency (no rebuild needed)");
         }
     }
 
@@ -470,6 +551,9 @@ void MBoxCoreAudio::Impl::timerCallback()
 
     reportStatus();
     updateTuner();
+    reportPerformance();
+    updateLoopback();
+    reportLatency();
 
     if (m_dirty && ! m_readOnly && juce::Time::getMillisecondCounter() - m_lastChangeMs >= (juce::uint32) saveDelayMs)
         doSave();
@@ -565,6 +649,220 @@ void MBoxCoreAudio::Impl::emitTunerChanged()
     set (data, "on", m_tunerOn);
     set (data, "input", m_tunerInput);
     emit (MBoxComAPI::Event::tunerChanged, data);
+}
+
+//==============================================================================
+// Performance events and the loopback measurement
+//==============================================================================
+void MBoxCoreAudio::Impl::reportPerformance()
+{
+    const auto info = m_owner.getPerformance();
+    const auto driverXruns = info.m_driverXruns.value_or (0);
+    const auto grew = info.m_overruns > m_lastOverruns || driverXruns > m_lastDriverXruns || info.m_juceXruns > m_lastJuceXruns
+                   || info.m_droppedMidi > m_lastDroppedMidi || info.m_stemUnderruns > m_lastStemUnderruns;
+
+    // Always follow the counts, so a reset (which lowers them) isn't missed
+    m_lastOverruns = info.m_overruns;
+    m_lastDriverXruns = driverXruns;
+    m_lastJuceXruns = info.m_juceXruns;
+    m_lastDroppedMidi = info.m_droppedMidi;
+    m_lastStemUnderruns = info.m_stemUnderruns;
+
+    const auto now = juce::Time::getMillisecondCounter();
+
+    if (! grew && now - m_lastPerformanceMs < (juce::uint32) performanceIntervalMs)
+        return;
+
+    m_lastPerformanceMs = now;
+    emit (MBoxComAPI::Event::performance, MBoxServer::toJson (info));
+}
+
+void MBoxCoreAudio::Impl::reportLatency()
+{
+    const auto info = m_owner.getLatency();
+
+    // Each offender is logged once when it appears (again if it goes and comes back)
+    std::set<juce::String> offenders;
+
+    for (const auto& warning : info.m_warnings)
+    {
+        juce::String key, where;
+
+        switch (warning.m_kind)
+        {
+            case MBoxLatencyInfo::Warning::Kind::SlotChain:
+                key << "slot " << warning.m_bank << "." << warning.m_slot << " player " << warning.m_playerId;
+                where << "bank " << warning.m_bank << " slot " << warning.m_slot << " (" << warning.m_name << ")";
+                break;
+            case MBoxLatencyInfo::Warning::Kind::Insert:
+                key << "insert " << warning.m_song << " " << warning.m_trackId << " bus " << warning.m_bus;
+                where << "the inserts of " << warning.m_name << " in " << warning.m_song << ", mix bus " << warning.m_bus;
+                break;
+            case MBoxLatencyInfo::Warning::Kind::Master:
+                key << "master " << warning.m_bus;
+                where << "the master of mix bus " << warning.m_bus << " (" << warning.m_name << ")";
+                break;
+        }
+
+        key << " " << warning.m_latency;
+        offenders.insert (key);
+
+        if (m_loggedOffenders.count (key) == 0)
+            juce::Logger::writeToLog ("MBoxCoreAudio: live latency warning: " + where + " has " + juce::String (warning.m_latency)
+                                      + " samples of latency (threshold " + juce::String (info.m_warningThreshold) + ")");
+    }
+
+    m_loggedOffenders = std::move (offenders);
+
+    const auto now = juce::Time::getMillisecondCounter();
+
+    if (now - m_lastLatencyMs < (juce::uint32) latencyIntervalMs)
+        return;
+
+    const auto json = MBoxServer::toJson (info);
+    auto text = toCompactJson (json);
+
+    if (text == m_lastLatencyJson)
+        return;
+
+    m_lastLatencyJson = std::move (text);
+    m_lastLatencyMs = now;
+    emit (MBoxComAPI::Event::latency, json);
+}
+
+std::vector<MBoxLatencyInfo::Warning> MBoxCoreAudio::Impl::findLatencyWarnings (const MBoxPlaylistPlayer& player) const
+{
+    std::vector<MBoxLatencyInfo::Warning> warnings;
+    const auto threshold = m_rig.m_liveLatencyWarningSamples;
+
+    if (threshold <= 0)
+        return warnings;
+
+    using Kind = MBoxLatencyInfo::Warning::Kind;
+    const auto* playlist = findPlaylist (m_loadedPlaylist);
+
+    // The bank slot chains each live input uses
+    for (const auto& [playerId, strip] : player.m_strips)
+    {
+        for (const auto& [slot, chain] : strip->m_liveInput.getSlotChains())
+        {
+            if (const auto latency = chain->getLatencySamples(); latency > threshold && slot.isValid())
+            {
+                MBoxLatencyInfo::Warning warning;
+                warning.m_kind = Kind::SlotChain;
+                warning.m_playerId = playerId;
+                warning.m_bank = slot.m_bank;
+                warning.m_slot = slot.m_slot;
+                warning.m_name = getBankSlot (m_banks, slot).m_name.toStdString();
+                warning.m_latency = latency;
+                warnings.push_back (std::move (warning));
+            }
+        }
+    }
+
+    // The physical tracks' inserts, in every song
+    for (const auto& song : player.m_songs)
+    {
+        for (const auto& track : song->m_tracks)
+        {
+            if (track.m_strip == nullptr)
+                continue;
+
+            for (size_t bus = 0; bus < track.m_inserts.size(); ++bus)
+            {
+                if (track.m_inserts[bus] == nullptr)
+                    continue;
+
+                if (const auto latency = track.m_inserts[bus]->getLatencySamples(); latency > threshold)
+                {
+                    MBoxLatencyInfo::Warning warning;
+                    warning.m_kind = Kind::Insert;
+                    warning.m_playerId = track.m_strip->m_playerId;
+                    warning.m_trackId = track.m_trackId;
+                    warning.m_song = song->m_name.toStdString();
+                    warning.m_bus = (int) bus + 1;
+
+                    if (const auto* settings = playlist != nullptr ? playlist->getPlayer (track.m_strip->m_playerId) : nullptr)
+                        warning.m_name = settings->m_name.toStdString();
+
+                    warning.m_latency = latency;
+                    warnings.push_back (std::move (warning));
+                }
+            }
+        }
+    }
+
+    // The masters the live inputs go through
+    if (! player.m_strips.empty())
+    {
+        for (size_t bus = 0; bus < player.m_masterChains.size(); ++bus)
+        {
+            const auto& settings = m_rig.m_mixBuses[bus];
+
+            if (player.m_masterChains[bus] == nullptr || settings.doesLiveBypassMaster())
+                continue;
+
+            if (const auto latency = player.m_masterChains[bus]->getLatencySamples(); latency > threshold)
+            {
+                MBoxLatencyInfo::Warning warning;
+                warning.m_kind = Kind::Master;
+                warning.m_bus = (int) bus + 1;
+                warning.m_name = settings.getName().toStdString();
+                warning.m_latency = latency;
+                warnings.push_back (std::move (warning));
+            }
+        }
+    }
+
+    return warnings;
+}
+
+void MBoxCoreAudio::Impl::updateLoopback()
+{
+    auto& engine = *m_audioEngine;
+
+    if (! engine.isMeasuringLoopback())
+        return;
+
+    if (getRenderer().getStatus().m_state != TransportState::Stopped)
+        engine.cancelLoopbackMeasurement ("The transport started during the measurement");
+    else if (audioChangesBlocked())
+        engine.cancelLoopbackMeasurement ("An analysis started during the measurement");
+
+    const auto outcome = engine.takeLoopbackResult();
+
+    if (! outcome.has_value())
+        return;
+
+    const auto toMs = [rate = outcome->m_sampleRate] (int samples) { return rate > 0.0 ? 1000.0 * samples / rate : 0.0; };
+    const auto& detection = outcome->m_detection;
+
+    MBoxLoopbackResult result;
+    result.m_ok = outcome->m_ok;
+    result.m_message = outcome->m_message.toStdString();
+    result.m_outputChannel = outcome->m_outputChannel + 1;
+    result.m_inputChannel = outcome->m_inputChannel + 1;
+    result.m_sampleRate = outcome->m_sampleRate;
+    result.m_bufferSize = outcome->m_bufferSize;
+    result.m_reportedSamples = outcome->m_reportedSamples;
+    result.m_reportedMs = toMs (outcome->m_reportedSamples);
+    result.m_peakToNoiseDb = detection.m_peakToNoiseDb;
+    result.m_repetitionsAgreeing = detection.m_repetitionsAgreeing;
+    result.m_repetitions = detection.m_repetitions;
+
+    if (result.m_ok)
+    {
+        result.m_measuredSamples = detection.m_delaySamples;
+        result.m_measuredMs = toMs (detection.m_delaySamples);
+        result.m_differenceSamples = result.m_measuredSamples - result.m_reportedSamples;
+        result.m_differenceMs = toMs (result.m_differenceSamples);
+    }
+
+    emit (MBoxComAPI::Event::loopbackResult, MBoxServer::toJson (result));
+
+    // Taken first: the callback may start another measurement
+    if (auto callback = std::exchange (m_onLoopbackResult, nullptr))
+        callback (result);
 }
 
 //==============================================================================
@@ -958,6 +1256,7 @@ void MBoxCoreAudio::Impl::pushBusToRenderer (int bus)
     const auto& settings = m_rig.m_mixBuses[(size_t) bus - 1];
     getRenderer().setBus (bus, settings.getOutputs(), settings.getMasterVolume(), settings.getMasterBalance(),
                           settings.getClickVolume(), settings.isClickOn());
+    getRenderer().setLiveBypassesMaster (bus, settings.doesLiveBypassMaster());
 }
 
 void MBoxCoreAudio::Impl::pushDmxSettings()
@@ -1023,7 +1322,8 @@ std::vector<MBoxEffectChain*> MBoxCoreAudio::Impl::getRuntimeChains (const MBoxE
             if (auto* songPlayer = getRuntimeSong (song))
                 if (auto* track = songPlayer->findTrack (target.m_track))
                     if (target.m_bus >= 1 && target.m_bus <= numberOfMixBus)
-                        chains.push_back (track->m_inserts[(size_t) target.m_bus - 1].get());
+                        if (auto* inserts = track->m_inserts[(size_t) target.m_bus - 1].get())   // none on MIDI and DMX tracks
+                            chains.push_back (inserts);
             break;
 
         case MBoxEffectTarget::Kind::Master:
@@ -1084,6 +1384,7 @@ MBoxResult MBoxCoreAudio::Impl::changeBus (int bus, const std::function<void (MB
     set (data, "masterBalance", settings.getMasterBalance());
     set (data, "metronomeVolume", settings.getClickVolume());
     set (data, "metronomeOn", settings.isClickOn());
+    set (data, "liveBypassesMaster", settings.doesLiveBypassMaster());
     emit (MBoxComAPI::Event::mixChanged, data);
     return MBoxResult::ok();
 }
@@ -1280,8 +1581,15 @@ juce::String MBoxCoreAudio::Impl::makeProcessingSnapshot (const MBoxSong& song) 
     if (auto* player = getRenderer().getPublishedPlayer())
     {
         set (json, "playerGeneration", (juce::int64) player->m_generation);
-        set (json, "totalLatency", player->m_totalLatency);
-        set (json, "maxSlotLatency", player->m_maxSlotLatency);
+        set (json, "recordedReadAhead", player->m_recordedReadAhead);
+        set (json, "maxMasterLatency", player->m_maxMasterLatency);
+
+        int maxSlotLatency = 0;
+
+        for (const auto& [id, strip] : player->m_strips)
+            maxSlotLatency = juce::jmax (maxSlotLatency, strip->m_liveInput.getLatencySamples());
+
+        set (json, "maxSlotLatency", maxSlotLatency);
     }
 
     juce::Array<juce::var> buses;
@@ -2111,6 +2419,39 @@ MBoxResult MBoxCoreAudio::setTrackDIOutput (int trackId, int output)
     return MBoxResult::ok();
 }
 
+MBoxResult MBoxCoreAudio::setTrackAlignmentGroup (int trackId, int group)
+{
+    MBOX_REQUIRE_API_THREAD();
+
+    MBoxPlaylist* playlist = nullptr;
+    MBoxPhysicalTrack* physical = nullptr;
+
+    if (auto result = m_impl->findSelectedPlayer (trackId, playlist, physical); ! result.m_ok)
+        return result;
+
+    if (group < 0 || group > maxAlignmentGroups)
+        return MBoxResult::fail ("Invalid alignment group " + std::to_string (group) + " (0 for none, up to "
+                                 + std::to_string (maxAlignmentGroups) + ")");
+
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
+    if (physical->getAlignmentGroup() == group)
+        return MBoxResult::ok();
+
+    playlist->setPlayerAlignmentGroup (physical->getPlayerId(), group);
+    m_impl->markDirty();
+
+    // The group's padding is made by a full build
+    m_impl->rebuildIfLoaded (m_impl->m_loadedPlaylist);
+
+    auto data = makeObject();
+    set (data, "track", trackId);
+    set (data, "alignmentGroup", group);
+    m_impl->emit (MBoxComAPI::Event::mixChanged, data);
+    return MBoxResult::ok();
+}
+
 MBoxResult MBoxCoreAudio::setTrackInstrument (int trackId, MBoxInstrumentType instrument)
 {
     MBOX_REQUIRE_API_THREAD();
@@ -2172,6 +2513,23 @@ MBoxResult MBoxCoreAudio::setMetronomeInMix (int bus, bool on)
     MBOX_REQUIRE_API_THREAD();
 
     return m_impl->changeBus (bus, [on] (MBoxMixBus& b) { b.setClickOn (on); });
+}
+
+MBoxResult MBoxCoreAudio::setLiveBypassesMaster (int bus, bool bypass)
+{
+    MBOX_REQUIRE_API_THREAD();
+
+    if (m_impl->audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
+    return m_impl->changeBus (bus, [bypass] (MBoxMixBus& b) { b.setLiveBypassesMaster (bypass); });
+}
+
+bool MBoxCoreAudio::getLiveBypassesMaster (int bus) const
+{
+    MBOX_CHECK_API_THREAD();
+
+    return bus >= 1 && bus <= numberOfMixBus && m_impl->m_rig.m_mixBuses[(size_t) bus - 1].doesLiveBypassMaster();
 }
 
 float MBoxCoreAudio::takeTrackPeak (int bus, int trackId)
@@ -2238,6 +2596,7 @@ std::string MBoxCoreAudio::getMixJson (int bus) const
                 set (entry, "monitor", physical->isMonitored());
                 set (entry, "input", physical->getPhysicalInput() + 1);
                 set (entry, "diOutput", physical->getDIOutput() + 1);
+                set (entry, "alignmentGroup", physical->getAlignmentGroup());
             }
 
             if (track != nullptr && (track->getType() == TrackType::Audio || track->getType() == TrackType::Physical))
@@ -2258,6 +2617,7 @@ std::vector<MBoxEffectInfo> MBoxCoreAudio::getEffects (const MBoxEffectTarget& t
     MBOX_CHECK_API_THREAD();
 
     std::vector<MBoxEffectInfo> result;
+    const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
 
     if (auto* effects = m_impl->getModelEffects (target, m_impl->m_loadedPlaylist, m_impl->m_selectedSong))
     {
@@ -2272,6 +2632,13 @@ std::vector<MBoxEffectInfo> MBoxCoreAudio::getEffects (const MBoxEffectTarget& t
             info.m_format = effect.m_format.toStdString();
             info.m_category = m_impl->m_pluginHost->findDescription (effect).category.toStdString();
             info.m_position = (int) i;
+
+            // The running instances (one per input for a bank slot)
+            for (const auto* chain : chains)
+                if (chain != nullptr)
+                    if (const auto* plugin = chain->getPlugin ((int) i))
+                        info.m_latencySamples = juce::jmax (info.m_latencySamples, plugin->getLatencySamples());
+
             result.push_back (info);
         }
     }
@@ -2414,6 +2781,53 @@ MBoxResult MBoxCoreAudio::setEffectParameters (const MBoxEffectTarget& target, i
     m_impl->m_touchedEffects.push_back ({ target, effectIndex, m_impl->m_loadedPlaylist, m_impl->m_selectedSong });
     m_impl->markDirty();
     return MBoxResult::ok();
+}
+
+MBoxEffectChainLatency MBoxCoreAudio::getEffectChainLatency (const MBoxEffectTarget& target) const
+{
+    MBOX_CHECK_API_THREAD();
+
+    MBoxEffectChainLatency latency;
+    const auto chains = m_impl->getRuntimeChains (target, m_impl->m_selectedSong);
+    auto* player = m_impl->getRenderer().getPublishedPlayer();
+
+    for (const auto* chain : chains)
+    {
+        if (chain == nullptr)
+            continue;
+
+        latency.m_running = true;
+        latency.m_latencySamples = juce::jmax (latency.m_latencySamples, chain->getLatencySamples());
+        latency.m_padding = juce::jmax (latency.m_padding, chain->getTotalLatencySamples() - chain->getLatencySamples());
+    }
+
+    if (! latency.m_running || player == nullptr)
+        return latency;
+
+    // An offender: the same rules as MBoxLatencyInfo::m_warnings
+    const auto threshold = m_impl->m_rig.m_liveLatencyWarningSamples;
+
+    if (threshold <= 0 || latency.m_latencySamples <= threshold)
+        return latency;
+
+    switch (target.m_kind)
+    {
+        case MBoxEffectTarget::Kind::Slot:
+            latency.m_warning = true;  // running: a live input uses it
+            break;
+
+        case MBoxEffectTarget::Kind::Insert:
+            if (auto* song = m_impl->getRuntimeSong (m_impl->m_selectedSong))
+                if (auto* track = song->findTrack (target.m_track))
+                    latency.m_warning = track->m_strip != nullptr;
+            break;
+
+        case MBoxEffectTarget::Kind::Master:
+            latency.m_warning = ! player->m_strips.empty() && ! getLiveBypassesMaster (target.m_bus);
+            break;
+    }
+
+    return latency;
 }
 
 int MBoxCoreAudio::findEffect (const MBoxEffectTarget& target, const std::string& instanceId) const
@@ -2641,19 +3055,104 @@ MBoxLatencyInfo MBoxCoreAudio::getLatency() const
     info.m_deviceInput = engine.getInputLatency();
     info.m_deviceOutput = engine.getOutputLatency();
     info.m_masterChains.assign ((size_t) numberOfMixBus, 0);
+    info.m_warningThreshold = m_impl->m_rig.m_liveLatencyWarningSamples;
 
-    if (auto* player = m_impl->getRenderer().getPublishedPlayer())
+    for (int bus = 1; bus <= numberOfMixBus; ++bus)
+        info.m_liveBypassesMaster.push_back (getLiveBypassesMaster (bus));
+
+    auto* player = m_impl->getRenderer().getPublishedPlayer();
+
+    if (player == nullptr)
+        return info;
+
+    info.m_playlistLoaded = true;
+    info.m_recordedReadAhead = player->m_recordedReadAhead;
+    info.m_masterAlignment = player->m_maxMasterLatency;
+
+    for (size_t bus = 0; bus < player->m_masterChains.size(); ++bus)
+        if (player->m_masterChains[bus] != nullptr)
+            info.m_masterChains[bus] = player->m_masterChains[bus]->getLatencySamples();
+
+    // Each live input in the song the transport is in, with the slot at its position
+    const auto status = m_impl->getRenderer().getStatus();
+    const auto* song = juce::isPositiveAndBelow (status.m_songIndex, (int) player->m_songs.size())
+                           ? player->m_songs[(size_t) status.m_songIndex].get() : nullptr;
+    const auto* playlist = m_impl->findPlaylist (m_impl->m_loadedPlaylist);
+
+    for (const auto& [playerId, strip] : player->m_strips)
     {
-        info.m_playlistLoaded = true;
-        info.m_slotChains = player->m_maxSlotLatency;
-        info.m_inserts = player->m_maxInsertLatency;
+        MBoxLatencyInfo::LiveInput live;
+        live.m_playerId = playerId;
+        live.m_input = strip->m_input.load();
+        live.m_alignmentGroup = strip->m_alignmentGroup;
+        live.m_inserts.assign ((size_t) numberOfMixBus, 0);
+        live.m_alignmentPadding.assign ((size_t) numberOfMixBus, 0);
 
-        for (size_t bus = 0; bus < player->m_masterChains.size(); ++bus)
-            if (player->m_masterChains[bus] != nullptr)
-                info.m_masterChains[bus] = player->m_masterChains[bus]->getLatencySamples();
+        if (const auto* settings = playlist != nullptr ? playlist->getPlayer (playerId) : nullptr)
+            live.m_name = settings->m_name.toStdString();
+
+        std::optional<MBoxSlotRef> slot;
+
+        if (song != nullptr)
+        {
+            for (const auto& track : song->m_tracks)
+            {
+                if (track.m_strip != strip.get())
+                    continue;
+
+                live.m_trackId = track.m_trackId;
+                slot = track.getSlotAt (status.m_position);
+
+                for (size_t bus = 0; bus < track.m_inserts.size(); ++bus)
+                {
+                    if (track.m_inserts[bus] != nullptr)
+                    {
+                        live.m_inserts[bus] = track.m_inserts[bus]->getLatencySamples();
+                        live.m_alignmentPadding[bus] = track.m_inserts[bus]->getTotalLatencySamples() - live.m_inserts[bus];
+                    }
+                }
+
+                break;
+            }
+        }
+
+        // The slot chain's own latency, and its padding (an alignment group's) apart
+        const auto slotTotal = strip->m_liveInput.getLatencySamples (slot);
+        const auto* slotChain = slot.has_value() ? strip->m_liveInput.getSlotChain (*slot) : nullptr;
+        live.m_slotChain = slotChain != nullptr ? slotChain->getLatencySamples() : 0;
+
+        for (auto& padding : live.m_alignmentPadding)
+            padding += slotTotal - live.m_slotChain;
+
+        info.m_liveInputs.push_back (std::move (live));
     }
 
+    info.m_warnings = m_impl->findLatencyWarnings (*player);
     return info;
+}
+
+MBoxResult MBoxCoreAudio::setLiveLatencyWarning (int samples)
+{
+    MBOX_REQUIRE_API_THREAD();
+
+    if (samples < 0 || samples > MBoxRig::maxLiveLatencyWarning)
+        return MBoxResult::fail ("Invalid live latency warning threshold " + std::to_string (samples) + " (0 to "
+                                 + std::to_string (MBoxRig::maxLiveLatencyWarning) + " samples)");
+
+    if (m_impl->m_rig.m_liveLatencyWarningSamples != samples)
+    {
+        m_impl->m_rig.m_liveLatencyWarningSamples = samples;
+        m_impl->markDirty();
+    }
+
+    return MBoxResult::ok();
+}
+
+int MBoxCoreAudio::getLiveLatencyWarning() const
+{
+    MBOX_CHECK_API_THREAD();
+
+    return m_impl->m_rig.m_liveLatencyWarningSamples;
 }
 
 std::vector<int> MBoxCoreAudio::getAvailableBufferSizes() const
@@ -2705,6 +3204,96 @@ MBoxResult MBoxCoreAudio::setBufferSize (int bufferSize)
     m_impl->m_rig.m_device = m_impl->m_audioEngine->getCurrentDeviceSettings();
     m_impl->markDirty();
     return MBoxResult::ok();
+}
+
+//==============================================================================
+// Performance and latency measurement
+//==============================================================================
+MBoxPerformanceInfo MBoxCoreAudio::getPerformance() const
+{
+    MBOX_CHECK_API_THREAD();
+
+    const auto performance = m_impl->m_audioEngine->getPerformance();
+    const auto toMs = [rate = performance.m_sampleRate] (int samples) { return rate > 0.0 ? 1000.0 * samples / rate : 0.0; };
+
+    MBoxPerformanceInfo info;
+    info.m_device = performance.m_device;
+    info.m_sampleRate = performance.m_sampleRate;
+    info.m_bufferSize = performance.m_bufferSize;
+    info.m_requestedBufferSize = performance.m_requestedBufferSize;
+    info.m_inputLatencySamples = performance.m_inputLatency;
+    info.m_outputLatencySamples = performance.m_outputLatency;
+    info.m_inputLatencyMs = toMs (performance.m_inputLatency);
+    info.m_outputLatencyMs = toMs (performance.m_outputLatency);
+    info.m_windowValid = performance.m_windowValid;
+    info.m_callbackMeanUs = performance.m_callbackMeanUs;
+    info.m_callbackMaxUs = performance.m_callbackMaxUs;
+    info.m_load = performance.m_load;
+    info.m_peakLoad = performance.m_peakLoad;
+    info.m_allTimeMaxUs = performance.m_allTimeMaxUs;
+    info.m_overruns = performance.m_overruns;
+    info.m_blocks = performance.m_blocks;
+
+    if (performance.m_driverXruns >= 0)
+        info.m_driverXruns = performance.m_driverXruns;
+
+    info.m_juceXruns = performance.m_juceXruns;
+    info.m_cpuUsage = performance.m_cpuUsage;
+    info.m_droppedMidi = (std::int64_t) (m_impl->getRenderer().getDroppedMidiCount() - m_impl->m_droppedMidiBase);
+    info.m_stemUnderruns = (std::int64_t) (m_impl->getRenderer().getStemUnderruns() - m_impl->m_stemUnderrunBase);
+    info.m_liveThreads = performance.m_liveThreads;
+    info.m_liveWorkgroupThreads = performance.m_liveWorkgroupThreads;
+    info.m_liveParallelShare = performance.m_liveParallelShare;
+    info.m_liveWorkerShare = performance.m_liveWorkerShare;
+    info.m_liveParallel = performance.m_liveParallelShare >= 0.5;
+    return info;
+}
+
+MBoxResult MBoxCoreAudio::resetPerformance()
+{
+    MBOX_REQUIRE_API_THREAD();
+
+    m_impl->m_audioEngine->resetPerformance();
+    m_impl->m_droppedMidiBase = m_impl->getRenderer().getDroppedMidiCount();
+    m_impl->m_stemUnderrunBase = m_impl->getRenderer().getStemUnderruns();
+    return MBoxResult::ok();
+}
+
+MBoxResult MBoxCoreAudio::measureLoopbackLatency (int outputChannel, int inputChannel,
+                                                  std::function<void (const MBoxLoopbackResult&)> onResult)
+{
+    MBOX_REQUIRE_API_THREAD();
+
+    auto& impl = *m_impl;
+    auto& engine = *impl.m_audioEngine;
+
+    if (engine.isMeasuringLoopback())
+        return MBoxResult::fail ("A loopback measurement is already running");
+
+    if (engine.isRunningWithoutDevice())
+        return MBoxResult::fail ("No audio device is open: the loopback measurement needs one, with an output patched to an input");
+
+    if (impl.audioChangesBlocked())
+        return MBoxResult::fail (analysisBlocksChanges);
+
+    if (impl.getRenderer().getStatus().m_state != TransportState::Stopped)
+        return MBoxResult::fail ("Stop the transport first: the loopback measurement only runs while it's stopped");
+
+    if (outputChannel < 1 || inputChannel < 1)
+        return MBoxResult::fail ("Channels are 1-based: output " + std::to_string (outputChannel) + ", input " + std::to_string (inputChannel));
+
+    if (const auto result = engine.startLoopbackMeasurement (outputChannel - 1, inputChannel - 1); result.failed())
+        return toResult (result);
+
+    impl.m_onLoopbackResult = std::move (onResult);
+    return MBoxResult::ok();
+}
+
+bool MBoxCoreAudio::isMeasuringLoopbackLatency() const
+{
+    MBOX_CHECK_API_THREAD();
+
+    return m_impl->m_audioEngine->isMeasuringLoopback();
 }
 
 //==============================================================================

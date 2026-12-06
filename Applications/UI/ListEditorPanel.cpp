@@ -1567,7 +1567,7 @@ public:
 };
 
 //==============================================================================
-/** The selected track: name, type, input and DI output (physical), WAV (audio), its cues (info),
+/** The selected track: name, type, input, DI output and alignment group (physical), WAV (audio), its cues (info),
     its output and events (MIDI), its cues (DMX), and its volume and mute / solo in the selected
     mix bus (not for MIDI and DMX, which have nothing to mix).
 */
@@ -1597,6 +1597,24 @@ public:
             {
                 if (safe != nullptr)
                     safe->m_session.setTrackDIOutput (safe->m_session.getSelectedTrackId(), output);
+            });
+        };
+
+        m_alignment.setTooltip ("Alignment group: live inputs in one group stay sample-aligned with each other on every mix "
+                                "(two microphones on one source, a DI and a microphone). Each member is delayed to the "
+                                "group's slowest bankslot + inserts, so it costs the faster ones latency. Rebuilds the playlist.");
+        m_alignment.onChange = [this]
+        {
+            const auto id = m_alignment.getSelectedId();
+
+            if (id == 0)
+                return;
+
+            // Deferred: the edit refreshes this page, which refills the box
+            juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<TrackPage> (this), group = id - 1]
+            {
+                if (safe != nullptr)
+                    safe->m_session.setTrackAlignmentGroup (safe->m_session.getSelectedTrackId(), group);
             });
         };
 
@@ -1718,6 +1736,7 @@ public:
         m_rows.push_back ({ caption ("Instrument"), &m_instrumentRow, 28 });
         m_rows.push_back ({ caption ("Input"), &m_input, 28 });
         m_rows.push_back ({ caption ("DI output"), &m_diOutput, 28 });
+        m_rows.push_back ({ caption ("Align group"), &m_alignment, 28 });
         m_rows.push_back ({ caption ("MIDI output"), &m_midiOutput, 28 });
         m_rows.push_back ({ caption ("WAV"), &m_file, 30 });
         m_rows.push_back ({ nullptr, &m_wavButtons, 32 });
@@ -1811,6 +1830,16 @@ public:
         m_diOutput.setSelectedId (di < 0 ? noneId : di + 2, juce::dontSendNotification);
         m_diOutput.setEnabled (physical != nullptr && unlocked);
 
+        // Alignment group: none, or 1 to maxAlignmentGroups (ids are group + 1)
+        m_alignment.clear (juce::dontSendNotification);
+        m_alignment.addItem ("None", 1);
+
+        for (int group = 1; group <= maxAlignmentGroups; ++group)
+            m_alignment.addItem ("Group " + juce::String (group), group + 1);
+
+        m_alignment.setSelectedId (physical != nullptr ? physical->getAlignmentGroup() + 1 : 0, juce::dontSendNotification);
+        m_alignment.setEnabled (physical != nullptr && unlocked);
+
         // MIDI output: the first available, the connected devices, and the saved one if it isn't connected
         m_midiOutput.clear (juce::dontSendNotification);
         m_midiOutput.addItem ("First available output", firstOutputId);
@@ -1849,7 +1878,7 @@ public:
         m_solo.setToggleState (trackMix != nullptr && trackMix->m_solo, juce::dontSendNotification);
 
         // Only the rows of this kind of track
-        for (auto* control : std::initializer_list<juce::Component*> { &m_input, &m_diOutput })
+        for (auto* control : std::initializer_list<juce::Component*> { &m_input, &m_diOutput, &m_alignment })
             showRow (m_rows, *control, physical != nullptr);
 
         showRow (m_rows, m_instrumentRow, physical != nullptr || audio != nullptr);
@@ -2048,6 +2077,7 @@ private:
     juce::String m_instrumentTooltipKey;               // what the tooltip was made for
     juce::ComboBox m_input;
     juce::ComboBox m_diOutput;
+    juce::ComboBox m_alignment;
     juce::ComboBox m_midiOutput;
     ui::Label m_mix { {}, ui::Label::Style::Body };
     ui::Label m_file { {}, ui::Label::Style::Body };

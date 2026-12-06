@@ -12,6 +12,10 @@
 
     Faders, balance, mute / solo and the click's on / off work during playback (the library ramps
     to the new values), and so do plugin windows. Inserts are added and removed while stopped.
+
+    Running plugins with latency show it next to their name, outlined in the warning colour when
+    their chain is a live latency offender. The master strip's L (live direct) button makes the bus's live
+    inputs bypass its master plugins (MBoxCoreAudio::setLiveBypassesMaster), live.
 */
 class MixerPanel final : public ui::Panel,
                          private juce::ScrollBar::Listener,
@@ -39,6 +43,7 @@ private:
 
     void sessionChanged() override;
     void sessionMixChanged() override  { sessionChanged(); }
+    void sessionLatencyChanged() override;
     void timerCallback() override;
     void rebuildStrips();
     void layoutStrips();

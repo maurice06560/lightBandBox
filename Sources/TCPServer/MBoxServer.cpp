@@ -681,7 +681,9 @@ void MBoxServer::broadcast (const MBoxEvent& event)
     // State events sent many times per second: an unsent one is outdated by the next
     const auto coalesce = event.m_name == MBoxComAPI::Event::transport
                        || event.m_name == MBoxComAPI::Event::tuner
-                       || event.m_name == MBoxComAPI::Event::analysisProgress;
+                       || event.m_name == MBoxComAPI::Event::analysisProgress
+                       || event.m_name == MBoxComAPI::Event::performance
+                       || event.m_name == MBoxComAPI::Event::latency;
     const auto coalesceKey = coalesce ? event.m_name : std::string();
 
     // Analysis events only go to the clients that asked for them (the ESP32 doesn't)
@@ -693,6 +695,172 @@ void MBoxServer::broadcast (const MBoxEvent& event)
     for (auto& client : m_clients)
         if (client->m_session.m_helloDone && (! analysisEvent || client->m_session.m_analysisEvents) && client->isAcceptingLines())
             client->enqueue (line, coalesceKey);
+}
+
+//==============================================================================
+// Performance and loopback JSON
+//==============================================================================
+namespace
+{
+    // Fewer digits than a double prints: enough for timings and loads, shorter lines
+    double rounded (double value, double step)
+    {
+        return std::isfinite (value) ? std::round (value / step) * step : 0.0;
+    }
+}
+
+juce::var MBoxServer::toJson (const MBoxPerformanceInfo& info)
+{
+    auto json = makeObject();
+    set (json, "device", info.m_device);
+    set (json, "sampleRate", info.m_sampleRate);
+    set (json, "bufferSize", info.m_bufferSize);
+    set (json, "requestedBufferSize", info.m_requestedBufferSize);
+    set (json, "inputLatency", info.m_inputLatencySamples);
+    set (json, "outputLatency", info.m_outputLatencySamples);
+    set (json, "inputLatencyMs", rounded (info.m_inputLatencyMs, 0.01));
+    set (json, "outputLatencyMs", rounded (info.m_outputLatencyMs, 0.01));
+    set (json, "windowValid", info.m_windowValid);
+    set (json, "callbackMeanUs", rounded (info.m_callbackMeanUs, 0.1));
+    set (json, "callbackMaxUs", rounded (info.m_callbackMaxUs, 0.1));
+    set (json, "load", rounded (info.m_load, 0.0001));
+    set (json, "peakLoad", rounded (info.m_peakLoad, 0.0001));
+    set (json, "allTimeMaxUs", rounded (info.m_allTimeMaxUs, 0.1));
+    set (json, "overruns", (juce::int64) info.m_overruns);
+    set (json, "blocks", (juce::int64) info.m_blocks);
+    set (json, "driverXruns", info.m_driverXruns.has_value() ? juce::var (*info.m_driverXruns) : juce::var());
+    set (json, "juceXruns", info.m_juceXruns);
+    set (json, "cpuUsage", rounded (info.m_cpuUsage, 0.0001));
+    set (json, "droppedMidi", (juce::int64) info.m_droppedMidi);
+    set (json, "stemUnderruns", (juce::int64) info.m_stemUnderruns);
+    set (json, "liveThreads", info.m_liveThreads);
+    set (json, "liveWorkgroupThreads", info.m_liveWorkgroupThreads);
+    set (json, "liveParallel", info.m_liveParallel);
+    set (json, "liveParallelShare", rounded (info.m_liveParallelShare, 0.001));
+    set (json, "liveWorkerShare", rounded (info.m_liveWorkerShare, 0.001));
+    return json;
+}
+
+juce::var MBoxServer::toJson (const MBoxLatencyInfo& info)
+{
+    const auto toMs = [&info] (int samples) { return rounded (info.m_sampleRate > 0.0 ? 1000.0 * samples / info.m_sampleRate : 0.0, 0.01); };
+    const auto ints = [] (const std::vector<int>& values)
+    {
+        juce::Array<juce::var> list;
+
+        for (const auto value : values)
+            list.add (value);
+
+        return list;
+    };
+
+    juce::Array<juce::var> busTotals, busTotalsMs, bypasses;
+
+    for (int bus = 1; bus <= (int) info.m_masterChains.size(); ++bus)
+    {
+        busTotals.add (info.getTotalSamples (bus));
+        busTotalsMs.add (toMs (info.getTotalSamples (bus)));
+        bypasses.add (bus <= (int) info.m_liveBypassesMaster.size() && info.m_liveBypassesMaster[(size_t) bus - 1]);
+    }
+
+    juce::Array<juce::var> inputs;
+
+    for (size_t i = 0; i < info.m_liveInputs.size(); ++i)
+    {
+        const auto& live = info.m_liveInputs[i];
+        juce::Array<juce::var> totals, totalsMs;
+
+        for (int bus = 1; bus <= (int) info.m_masterChains.size(); ++bus)
+        {
+            totals.add (info.getInputTotalSamples (i, bus));
+            totalsMs.add (toMs (info.getInputTotalSamples (i, bus)));
+        }
+
+        auto entry = makeObject();
+        set (entry, "playerId", live.m_playerId);
+        set (entry, "trackId", live.m_trackId);
+        set (entry, "name", juce::String (live.m_name));
+        set (entry, "input", live.m_input + 1);
+        set (entry, "slotChain", live.m_slotChain);
+        set (entry, "inserts", ints (live.m_inserts));
+        set (entry, "alignmentGroup", live.m_alignmentGroup);
+        set (entry, "alignmentPadding", ints (live.m_alignmentPadding));
+        set (entry, "totalSamples", totals);
+        set (entry, "totalMs", totalsMs);
+        inputs.add (entry);
+    }
+
+    juce::Array<juce::var> warnings;
+
+    for (const auto& warning : info.m_warnings)
+    {
+        auto entry = makeObject();
+
+        switch (warning.m_kind)
+        {
+            case MBoxLatencyInfo::Warning::Kind::SlotChain:
+                set (entry, "kind", "slotChain");
+                set (entry, "playerId", warning.m_playerId);
+                set (entry, "bank", warning.m_bank);
+                set (entry, "slot", warning.m_slot);
+                break;
+            case MBoxLatencyInfo::Warning::Kind::Insert:
+                set (entry, "kind", "insert");
+                set (entry, "playerId", warning.m_playerId);
+                set (entry, "song", juce::String (warning.m_song));
+                set (entry, "trackId", warning.m_trackId);
+                set (entry, "bus", warning.m_bus);
+                break;
+            case MBoxLatencyInfo::Warning::Kind::Master:
+                set (entry, "kind", "master");
+                set (entry, "bus", warning.m_bus);
+                break;
+        }
+
+        set (entry, "name", juce::String (warning.m_name));
+        set (entry, "latency", warning.m_latency);
+        warnings.add (entry);
+    }
+
+    auto json = makeObject();
+    set (json, "sampleRate", info.m_sampleRate);
+    set (json, "deviceInput", info.m_deviceInput);
+    set (json, "deviceOutput", info.m_deviceOutput);
+    set (json, "playlistLoaded", info.m_playlistLoaded);
+    set (json, "masterChains", ints (info.m_masterChains));
+    set (json, "liveBypassesMaster", bypasses);
+    set (json, "recordedReadAhead", info.m_recordedReadAhead);
+    set (json, "masterAlignment", info.m_masterAlignment);
+    set (json, "totalSamples", busTotals);
+    set (json, "totalMs", busTotalsMs);
+    set (json, "liveInputs", inputs);
+    set (json, "warningThreshold", info.m_warningThreshold);
+    set (json, "warnings", warnings);
+    return json;
+}
+
+juce::var MBoxServer::toJson (const MBoxLoopbackResult& result)
+{
+    // The measured figures are null when the measurement failed
+    const auto measured = [&] (const juce::var& value) { return result.m_ok ? value : juce::var(); };
+
+    auto json = makeObject();
+    set (json, "ok", result.m_ok);
+    set (json, "message", juce::String (result.m_message));
+    set (json, "output", result.m_outputChannel);
+    set (json, "input", result.m_inputChannel);
+    set (json, "sampleRate", result.m_sampleRate);
+    set (json, "bufferSize", result.m_bufferSize);
+    set (json, "measuredSamples", measured (result.m_measuredSamples));
+    set (json, "measuredMs", measured (rounded (result.m_measuredMs, 0.01)));
+    set (json, "reportedSamples", result.m_reportedSamples);
+    set (json, "reportedMs", rounded (result.m_reportedMs, 0.01));
+    set (json, "differenceSamples", measured (result.m_differenceSamples));
+    set (json, "differenceMs", measured (rounded (result.m_differenceMs, 0.01)));
+    set (json, "peakToNoiseDb", rounded (result.m_peakToNoiseDb, 0.1));
+    set (json, "repetitionsAgreeing", result.m_repetitionsAgreeing);
+    set (json, "repetitions", result.m_repetitions);
+    return json;
 }
 
 //==============================================================================
@@ -1238,6 +1406,61 @@ namespace
             return outcome;
         }
 
+        if (method == M::getPerformance)
+            return Outcome::ok (MBoxServer::toJson (core.getPerformance()));
+
+        if (method == M::resetPerformance)
+        {
+            if (const auto outcome = core.resetPerformance(); ! outcome.wasOk())
+                return Outcome::from (outcome);
+
+            return Outcome::ok (MBoxServer::toJson (core.getPerformance()));
+        }
+
+        if (method == M::getLatency)
+            return Outcome::ok (MBoxServer::toJson (core.getLatency()));
+
+        if (method == M::setLiveLatencyWarning)
+        {
+            int samples = 0;
+
+            if (! getInt (params, "samples", samples))
+                return badParameters ("samples");
+
+            return Outcome::from (core.setLiveLatencyWarning (samples));
+        }
+
+        if (method == M::setLiveBypassesMaster)
+        {
+            int bus = 0;
+            bool on = false;
+
+            if (! getInt (params, "bus", bus) || ! getBool (params, "on", on))
+                return badParameters ("bus and on");
+
+            return Outcome::from (core.setLiveBypassesMaster (bus, on));
+        }
+
+        if (method == M::setTrackAlignmentGroup)
+        {
+            int track = 0, group = 0;
+
+            if (! getInt (params, "track", track) || ! getInt (params, "group", group))
+                return badParameters ("track and group");
+
+            return Outcome::from (core.setTrackAlignmentGroup (track, group));
+        }
+
+        if (method == M::measureLoopbackLatency)
+        {
+            int output = 0, input = 0;
+
+            if (! getInt (params, "output", output) || ! getInt (params, "input", input))
+                return badParameters ("output and input");
+
+            return Outcome::from (core.measureLoopbackLatency (output, input));
+        }
+
         if (method == M::play)   return Outcome::from (core.play());
         if (method == M::pause)  return Outcome::from (core.pause());
         if (method == M::stop)   return Outcome::from (core.stop());
@@ -1386,11 +1609,17 @@ namespace
                     set (entry, "category", juce::String (effect.m_category));
                     set (entry, "position", effect.m_position);
                     set (entry, "bypassed", effect.m_bypassed);
+                    set (entry, "latency", effect.m_latencySamples);
                     effects.add (entry);
                 }
 
+                const auto chain = core.getEffectChainLatency (target);
                 auto result = makeObject();
                 set (result, "effects", effects);
+                set (result, "running", chain.m_running);
+                set (result, "chainLatency", chain.m_running ? juce::var (chain.m_latencySamples) : juce::var());
+                set (result, "chainPadding", chain.m_padding);
+                set (result, "latencyWarning", chain.m_warning);
                 return Outcome::ok (result);
             }
 

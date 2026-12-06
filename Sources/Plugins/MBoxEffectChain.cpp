@@ -1,5 +1,8 @@
 #include "MBoxEffectChain.h"
 
+#include <algorithm>
+#include <cstring>
+
 namespace
 {
     constexpr double maxTailSeconds = 10.0;
@@ -179,6 +182,7 @@ void MBoxEffectChain::setCompensatedLatency (int totalLatency)
     m_delayPosition = 0;
     m_delay.setSize (m_numChannels, juce::jmax (1, m_delayLength));
     m_delay.clear();
+    m_delayTail.allocate ((size_t) juce::jmax (1, m_delayLength), true);
 }
 
 void MBoxEffectChain::clearDelay() noexcept
@@ -226,68 +230,114 @@ void MBoxEffectChain::process (float* const* channels, int numFrames) noexcept
     jassert (numFrames <= m_maxBlockSize || m_plugins.empty());
 
     for (auto& plugin : m_plugins)
+        processPlugin (*plugin, channels, numFrames);
+
+    if (m_delayLength > 0)
+        applyDelay (channels, numFrames);
+}
+
+void MBoxEffectChain::processPlugin (Plugin& plugin, float* const* channels, int numFrames) noexcept
+{
+    const auto numInputs = plugin.m_numInputs;
+    const auto numOutputs = plugin.m_numOutputs;
+    auto& instance = *plugin.m_instance;
+    const auto bypassed = plugin.m_bypassed.load (std::memory_order_relaxed);
+    m_midi.clear();
+
+    // Fast path, valid when the plugin's layout is the chain's (the common case): it processes
+    // the chain's channels in place, as they are; the slow path below would only copy them in
+    // and out unchanged.
+    if (numInputs == m_numChannels && numOutputs == m_numChannels)
     {
-        const auto numInputs = plugin->m_numInputs;
-        const auto numOutputs = plugin->m_numOutputs;
-        juce::AudioBuffer<float> buffer (m_scratch.getArrayOfWritePointers(), m_scratch.getNumChannels(), numFrames);
-        buffer.clear();
+        juce::AudioBuffer<float> buffer (channels, m_numChannels, numFrames);
 
-        // Chain channels -> plugin inputs
-        if (m_numChannels == 2 && numInputs == 1)
-        {
-            buffer.copyFrom (0, 0, channels[0], numFrames, 0.5f);
-            buffer.addFrom (0, 0, channels[1], numFrames, 0.5f);
-        }
+        if (bypassed)
+            instance.processBlockBypassed (buffer, m_midi);
         else
-        {
-            for (int ch = 0; ch < numInputs; ++ch)
-                buffer.copyFrom (ch, 0, channels[juce::jmin (ch, m_numChannels - 1)], numFrames);
-        }
+            instance.processBlock (buffer, m_midi);
 
-        m_midi.clear();
-
-        if (plugin->m_bypassed.load (std::memory_order_relaxed))
-            plugin->m_instance->processBlockBypassed (buffer, m_midi);
-        else
-            plugin->m_instance->processBlock (buffer, m_midi);
-
-        // Plugin outputs -> chain channels
-        if (numOutputs <= 0)
-            continue;
-
-        if (m_numChannels == 1 && numOutputs >= 2)
-        {
-            juce::FloatVectorOperations::copyWithMultiply (channels[0], buffer.getReadPointer (0), 0.5f, numFrames);
-            juce::FloatVectorOperations::addWithMultiply (channels[0], buffer.getReadPointer (1), 0.5f, numFrames);
-        }
-        else
-        {
-            for (int ch = 0; ch < m_numChannels; ++ch)
-                juce::FloatVectorOperations::copy (channels[ch], buffer.getReadPointer (juce::jmin (ch, numOutputs - 1)), numFrames);
-        }
+        return;
     }
 
-    if (m_delayLength == 0)
+    // Any layout: through the scratch buffer, adapting the channels in and out
+    juce::AudioBuffer<float> buffer (m_scratch.getArrayOfWritePointers(), m_scratch.getNumChannels(), numFrames);
+    buffer.clear();
+
+    // Chain channels -> plugin inputs
+    if (m_numChannels == 2 && numInputs == 1)
+    {
+        buffer.copyFrom (0, 0, channels[0], numFrames, 0.5f);
+        buffer.addFrom (0, 0, channels[1], numFrames, 0.5f);
+    }
+    else
+    {
+        for (int ch = 0; ch < numInputs; ++ch)
+            buffer.copyFrom (ch, 0, channels[juce::jmin (ch, m_numChannels - 1)], numFrames);
+    }
+
+    if (bypassed)
+        instance.processBlockBypassed (buffer, m_midi);
+    else
+        instance.processBlock (buffer, m_midi);
+
+    // Plugin outputs -> chain channels
+    if (numOutputs <= 0)
         return;
 
-    auto position = m_delayPosition;
+    if (m_numChannels == 1 && numOutputs >= 2)
+    {
+        juce::FloatVectorOperations::copyWithMultiply (channels[0], buffer.getReadPointer (0), 0.5f, numFrames);
+        juce::FloatVectorOperations::addWithMultiply (channels[0], buffer.getReadPointer (1), 0.5f, numFrames);
+    }
+    else
+    {
+        for (int ch = 0; ch < m_numChannels; ++ch)
+            juce::FloatVectorOperations::copy (channels[ch], buffer.getReadPointer (juce::jmin (ch, numOutputs - 1)), numFrames);
+    }
+}
+
+// The compensation delay, in blocks. Sample by sample it would be: sample i swaps with the
+// ring at (position + i) % length (it comes out as what was written length samples earlier, and
+// goes in its place). The same in blocks:
+// - a block up to a few times the delay swaps with the ring from the position on, in parts
+//   that end where the ring wraps (two at most when the block isn't longer than the delay);
+// - a longer block comes out as the whole ring (from the position on) followed by its own
+//   start, and the ring keeps its last length samples, from the new position on (a fixed
+//   number of copies, however short the delay).
+void MBoxEffectChain::applyDelay (float* const* channels, int numFrames) noexcept
+{
+    constexpr int maxSwapParts = 4;
+    const auto length = m_delayLength;
+    const auto position = m_delayPosition;
+    const auto newPosition = (int) (((std::int64_t) position + numFrames) % length);
 
     for (int ch = 0; ch < m_numChannels; ++ch)
     {
         auto* ring = m_delay.getWritePointer (ch);
         auto* samples = channels[ch];
-        position = m_delayPosition;
 
-        for (int i = 0; i < numFrames; ++i)
+        if (numFrames <= maxSwapParts * length)
         {
-            const auto delayed = ring[position];
-            ring[position] = samples[i];
-            samples[i] = delayed;
+            for (int i = 0, at = position; i < numFrames;)
+            {
+                const auto count = juce::jmin (numFrames - i, length - at);
+                std::swap_ranges (samples + i, samples + i + count, ring + at);
+                i += count;
+                at = at + count == length ? 0 : at + count;
+            }
 
-            if (++position == m_delayLength)
-                position = 0;
+            continue;
         }
+
+        auto* tail = m_delayTail.get();
+        const auto toEnd = length - position;
+        std::copy (samples + numFrames - length, samples + numFrames, tail);
+        std::memmove (samples + length, samples, sizeof (float) * (size_t) (numFrames - length));
+        std::copy (ring + position, ring + length, samples);
+        std::copy (ring, ring + position, samples + toEnd);
+        std::copy (tail, tail + length - newPosition, ring + newPosition);
+        std::copy (tail + length - newPosition, tail + length, ring);
     }
 
-    m_delayPosition = position;
+    m_delayPosition = newPosition;
 }

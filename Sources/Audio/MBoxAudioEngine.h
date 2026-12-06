@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MBoxLoopbackProbe.h"
 #include "MBoxRenderer.h"
 
 #include <juce_audio_devices/juce_audio_devices.h>
@@ -26,7 +27,7 @@ public:
 
     // Opens the saved device when there is one and it's connected, otherwise the system's
     // default device (on Windows, an ASIO device first when there is one), with all of its
-    // physical inputs and outputs, at 44100 Hz and the saved (or a 32-sample) buffer size
+    // physical inputs and outputs, at 44100 Hz and the saved (or a 64-sample) buffer size
     // where supported.
     //
     // The hardware is opened only once: each device is probed first (without staying open)
@@ -96,6 +97,91 @@ public:
     // On failure the previous buffer size is restored; if even that fails, the device is lost.
     juce::Result setBufferSize (int bufferSize);
 
+    // The buffer size asked for when the device was last opened: the saved one, or
+    // preferredBufferSize (64). The device may run another one (see getCurrentDeviceSettings()).
+    // 0 without a device.
+    int getRequestedBufferSize() const noexcept  { return m_nullDevice != nullptr ? 0 : m_requestedBufferSize; }
+
+    //==========================================================================
+    // Callback telemetry. Every block (device callback or null device) is timed around the
+    // renderer with a monotonic clock; the audio thread only writes atomics. Figures over a
+    // window are published once about a second of audio has been processed.
+
+    struct Performance
+    {
+        bool m_device { false };          // a real device runs (false: the null device)
+        double m_sampleRate { 0.0 };
+        int m_bufferSize { 0 };           // the device's buffer (the null device's chunk: 256)
+        int m_requestedBufferSize { 0 };  // 0 for the null device
+        int m_inputLatency { 0 };         // as the driver reports them, in samples (0 for the null device)
+        int m_outputLatency { 0 };
+        // The last window (about 1 s of audio). m_windowValid is false until the first one ends.
+        bool m_windowValid { false };
+        double m_callbackMeanUs { 0.0 };  // microseconds per block
+        double m_callbackMaxUs { 0.0 };
+        double m_load { 0.0 };            // time spent / audio time, over the window (1.0 = the whole period)
+        double m_peakLoad { 0.0 };        // the highest single block's load in the window
+        // Since the device opened (or resetPerformance())
+        double m_allTimeMaxUs { 0.0 };
+        juce::int64 m_overruns { 0 };     // blocks that took longer than their own duration
+        juce::int64 m_blocks { 0 };       // blocks processed
+        int m_driverXruns { -1 };         // the driver's own count; -1 when it doesn't report one (CoreAudio, ALSA)
+        int m_juceXruns { 0 };            // AudioDeviceManager::getXRunCount(): the driver's count plus JUCE's estimate
+        double m_cpuUsage { 0.0 };        // AudioDeviceManager::getCpuUsage(), 0 to 1 (0 for the null device)
+        // Live strips in parallel (MBoxRenderer::startLivePool): the pool's threads now (the audio
+        // thread included; 1: serial) and the workers in the device's audio workgroup; over the
+        // last window, the share of the live stages run on the pool and of the live jobs the
+        // workers took (both 0 to 1)
+        int m_liveThreads { 1 };
+        int m_liveWorkgroupThreads { 0 };
+        double m_liveParallelShare { 0.0 };
+        double m_liveWorkerShare { 0.0 };
+    };
+
+    // Message thread
+    Performance getPerformance() const;
+
+    // Message thread. Restarts the figures counted since the device opened: the all-time
+    // maximum, the overruns, the block count and the xrun counts.
+    void resetPerformance();
+
+    //==========================================================================
+    // Loopback latency measurement (see MBoxLoopbackProbe). Message thread.
+
+    // Plays a burst train on an output and records an input (0-based channels) for about a
+    // second. Fails when no real device is open, a channel doesn't exist, or a measurement runs.
+    juce::Result startLoopbackMeasurement (int outputChannel, int inputChannel);
+    bool isMeasuringLoopback() const noexcept  { return m_loopbackActive; }
+    // Abandons the measurement: the next takeLoopbackResult() reports this reason
+    void cancelLoopbackMeasurement (const juce::String& reason);
+
+    struct LoopbackOutcome
+    {
+        bool m_ok { false };
+        juce::String m_message;           // why it failed, or a summary
+        int m_outputChannel { 0 };        // 0-based
+        int m_inputChannel { 0 };
+        double m_sampleRate { 0.0 };
+        int m_bufferSize { 0 };
+        int m_reportedSamples { 0 };      // the driver's input + output latency
+        MBoxLoopback::Detection m_detection;
+    };
+
+    // Call regularly (the 50 ms timer). Once the measurement in progress has ended (captured
+    // and analysed, timed out after loopbackTimeoutMs, cancelled, or interrupted by a device
+    // restart or loss), returns its outcome, once.
+    std::optional<LoopbackOutcome> takeLoopbackResult();
+
+    // A measurement that hasn't captured its second of audio after this long fails
+    static constexpr double loopbackTimeoutMs = 2000.0;
+
+    //==========================================================================
+    // Audio thread: one block, as the device callback and the null device run it: the
+    // renderer, then the loopback probe, timed for the telemetry. Public so tests can drive
+    // it without a device. Never allocates, locks or logs.
+    void processBlock (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs,
+                       int numSamples) noexcept MBOX_NONBLOCKING;
+
 private:
     // Real-time audio thread entry point, called by the device for every block.
     // - inputChannelData / outputChannelData: one non-interleaved float array per active
@@ -111,7 +197,7 @@ private:
                                            float* const* outputChannelData,
                                            int numOutputChannels,
                                            int numSamples,
-                                           const juce::AudioIODeviceCallbackContext& context) override;
+                                           const juce::AudioIODeviceCallbackContext& context) MBOX_NONBLOCKING override;
 
     // Called on a non-audio thread before the first callback, and again whenever the
     // device restarts (sample rate, buffer size or device change). Prepares the renderer
@@ -157,8 +243,16 @@ private:
     // Fails, closing the device, when the open device doesn't run at 44100 Hz
     juce::Result checkSampleRate();
 
-    // Bookkeeping after a device opened: what was opened, not lost, the stall watchdog
+    // Bookkeeping after a device opened: what was opened, not lost, the stall watchdog, the
+    // telemetry restarted, and one log line with the actual settings and driver latencies
     void deviceOpened();
+
+    // Audio thread: adds one block's duration to the telemetry
+    void recordBlock (double durationUs, int numSamples) noexcept MBOX_NONBLOCKING;
+
+    // Any thread except the audio thread: the telemetry's window and all-time figures start
+    // again (the audio thread clears its window at its next block)
+    void restartTelemetry() noexcept;
 
     // Message thread. Handles the loss of the open device, if it's lost: none open, closed,
     // stopped, replaced by another one (JUCE opens the default device when the open one
@@ -186,6 +280,34 @@ private:
     double m_lastCallbackTimeMs { 0.0 };
     juce::SpinLock m_errorLock;
     juce::String m_pendingError;           // from audioDeviceError, guarded by m_errorLock
+
+    // Telemetry. The window accumulates on the audio thread (only one thread renders at a
+    // time: the null device stops before a device opens); the results are published in atomics.
+    struct TelemetryWindow
+    {
+        double m_durationUs { 0.0 }, m_periodUs { 0.0 }, m_maxUs { 0.0 }, m_peakLoad { 0.0 };
+        int m_blocks { 0 }, m_frames { 0 };
+    };
+
+    int m_requestedBufferSize { 0 };       // message thread
+    TelemetryWindow m_window;              // audio thread
+    juce::uint32 m_telemetryResetSeen { 0 };            // audio thread
+    std::atomic<juce::uint32> m_telemetryResetRequest { 0 };
+    std::atomic<bool> m_windowValid { false };
+    std::atomic<double> m_windowMeanUs { 0.0 }, m_windowMaxUs { 0.0 }, m_windowLoad { 0.0 }, m_windowPeakLoad { 0.0 };
+    std::atomic<double> m_allTimeMaxUs { 0.0 };
+    std::atomic<juce::int64> m_overruns { 0 }, m_blocks { 0 };
+    MBoxRenderer::LiveStats m_liveStatsAtWindowStart;   // audio thread
+    std::atomic<double> m_windowLiveParallelShare { 0.0 }, m_windowLiveWorkerShare { 0.0 };
+    int m_driverXrunBaseline { 0 }, m_juceXrunBaseline { 0 };   // message thread
+
+    // Loopback measurement (message thread, except the probe's audio half)
+    MBoxLoopbackProbe m_loopback;
+    bool m_loopbackActive { false };
+    std::optional<LoopbackOutcome> m_loopbackPending;   // its settings, until it ends
+    double m_loopbackStartMs { 0.0 };
+    juce::String m_loopbackCancelReason;
+    std::atomic<bool> m_loopbackInterrupted { false };  // set when the device restarts
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MBoxAudioEngine)
 };

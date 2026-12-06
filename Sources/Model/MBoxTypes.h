@@ -11,6 +11,7 @@ constexpr int numberOfMixBus          = 2;
 constexpr int numberOfBanks           = 5;
 constexpr int numberOfSlotsPerBanks   = 5;
 constexpr int maxNumberOfTrackPerSong = 16;
+constexpr int maxAlignmentGroups      = maxNumberOfTrackPerSong;  // live input alignment groups (1-based, 0 = none)
 
 constexpr int defaultTotalBar        = 32;
 constexpr int defaultTempo           = 120;

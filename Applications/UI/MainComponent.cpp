@@ -59,10 +59,18 @@ void MainComponent::paint (juce::Graphics& g)
     g.setColour (palette.textDim.brighter (0.2f));
     const auto font = ui::LookAndFeel::makeFont (12.0f);
 
+    m_latencyBounds = {};
+
     if (m_latencyText.isNotEmpty())
     {
         const auto width = juce::roundToInt (juce::GlyphArrangement::getStringWidth (font, m_latencyText)) + 4;
-        g.drawText (m_latencyText, status.removeFromRight (width), juce::Justification::centredRight, false);
+        m_latencyBounds = status.removeFromRight (width);
+
+        if (m_latencyWarning)
+            g.setColour (palette.accentWarm.brighter (0.2f));
+
+        g.drawText (m_latencyText, m_latencyBounds, juce::Justification::centredRight, false);
+        g.setColour (palette.textDim.brighter (0.2f));
         status.removeFromRight (16);
     }
 
@@ -220,12 +228,15 @@ void MainComponent::sessionChanged()
     repaint (getLocalBounds().removeFromBottom (statusHeight));
 }
 
-// Physical input to output on the selected mix bus: the device's latency (one buffer each
-// way included) plus the loaded playlist's bank slot, insert and master chain padding
+// Physical input to output on the selected mix bus, for the slowest live input: the device's
+// latency (one buffer each way included) plus that input's bank slot chain, inserts and the
+// bus's master chain (recorded material is read ahead: it adds nothing)
 void MainComponent::updateLatencyText()
 {
     const auto latency = m_session.getCore().getLatency();
     const auto bus = m_session.getSelectedBus();
+    m_latencyDetails = {};
+    m_latencyWarning = false;
 
     if (latency.m_sampleRate <= 0.0)
     {
@@ -234,10 +245,61 @@ void MainComponent::updateLatencyText()
     }
 
     const auto plugins = latency.getTotalSamples (bus) - latency.m_deviceInput - latency.m_deviceOutput;
-    m_latencyText = "In > Out " + juce::String (latency.getTotalMilliseconds (bus), 1) + " ms ("
+    m_latencyWarning = ! latency.m_warnings.empty();
+    m_latencyText = "In > Out (slowest) " + juce::String (latency.getTotalMilliseconds (bus), 1) + " ms ("
                     + juce::String (latency.getTotalSamples (bus)) + " smp: device "
                     + juce::String (latency.m_deviceInput) + " + " + juce::String (latency.m_deviceOutput)
-                    + ", plugins " + (latency.m_playlistLoaded ? juce::String (plugins) : juce::String ("-")) + ")";
+                    + ", plugins " + (latency.m_playlistLoaded ? juce::String (plugins) : juce::String ("-")) + ")"
+                    + (m_latencyWarning ? "  !" : "");
+
+    // The tooltip: each live input on this bus, then the warnings
+    auto& details = m_latencyDetails;
+    const auto b = (size_t) bus - 1;
+    details << "Input to output on " << m_session.getSelectedMixBus().getName() << " (device "
+            << latency.m_deviceInput << " + " << latency.m_deviceOutput << " samples";
+
+    if (b < latency.m_liveBypassesMaster.size() && latency.m_liveBypassesMaster[b])
+        details << "; live inputs bypass its master";
+    else if (b < latency.m_masterChains.size())
+        details << ", master " << latency.m_masterChains[b];
+
+    details << ")";
+
+    for (size_t i = 0; i < latency.m_liveInputs.size(); ++i)
+    {
+        const auto& live = latency.m_liveInputs[i];
+        details << "\n" << juce::String (live.m_name) << " (input " << live.m_input + 1 << "): "
+                << juce::String (latency.getInputTotalMilliseconds (i, bus), 1) << " ms, "
+                << latency.getInputTotalSamples (i, bus) << " smp = slot " << live.m_slotChain
+                << " + inserts " << (b < live.m_inserts.size() ? live.m_inserts[b] : 0);
+
+        if (live.m_alignmentGroup != 0)
+            details << " + alignment " << (b < live.m_alignmentPadding.size() ? live.m_alignmentPadding[b] : 0)
+                    << " (group " << live.m_alignmentGroup << ")";
+    }
+
+    if (latency.m_liveInputs.empty())
+        details << "\nNo live input in the loaded playlist";
+
+    for (const auto& warning : latency.m_warnings)
+    {
+        details << "\nWarning: ";
+
+        switch (warning.m_kind)
+        {
+            case MBoxLatencyInfo::Warning::Kind::SlotChain: details << "bankslot " << juce::String (warning.m_name); break;
+            case MBoxLatencyInfo::Warning::Kind::Insert:    details << juce::String (warning.m_name) << "'s inserts on mix " << warning.m_bus
+                                                                    << " in " << juce::String (warning.m_song); break;
+            case MBoxLatencyInfo::Warning::Kind::Master:    details << "the master of " << juce::String (warning.m_name); break;
+        }
+
+        details << ": " << warning.m_latency << " samples (above " << latency.m_warningThreshold << ")";
+    }
+}
+
+juce::String MainComponent::getTooltip()
+{
+    return m_latencyBounds.contains (getMouseXYRelative()) ? m_latencyDetails : juce::String();
 }
 
 void MainComponent::showInList (Session::ListTab, const Bar&)

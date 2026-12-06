@@ -30,6 +30,7 @@ public:
 
             testProtocol (core);
             testPlayback (core, temp.m_directory);
+            testLatencyProtocol (core);
             testSocket (core);
             testStalledClient (core);
             testOrdering (core);
@@ -175,6 +176,47 @@ private:
 
         expect (core.save().wasOk());
         expect (dataDirectory.getChildFile ("playlists/Set/songs/First/song.json").existsAsFile());
+        core.removeEventListener (listener);
+    }
+
+    void testLatencyProtocol (MBoxCoreAudio& core)
+    {
+        beginTest ("Protocol: getLatency, the latency policy methods and the latency event");
+
+        MBoxServer server (core);
+        bool hello = true;
+        auto request = [&] (const juce::String& line) { return juce::JSON::parse (server.handleRequestLine (line, hello)); };
+        std::vector<MBoxEvent> events;
+        const auto listener = core.addEventListener ([&] (const MBoxEvent& event) { events.push_back (event); });
+        auto hasEvent = [&] (const std::string& name, const std::string& fragment)
+        {
+            return std::any_of (events.begin(), events.end(), [&] (const auto& event)
+                                { return event.m_name == name && event.m_json.find (fragment) != std::string::npos; });
+        };
+
+        // Set is loaded (testPlayback): no live input, no warning
+        const auto latency = request ("{\"id\":1,\"method\":\"getLatency\"}")["result"];
+        expect ((bool) latency["playlistLoaded"]);
+        expect (latency["liveInputs"].isArray() && latency["liveInputs"].size() == 0);
+        expect (latency["warnings"].isArray() && latency["warnings"].size() == 0);
+        expectEquals (latency["masterChains"].size(), numberOfMixBus);
+        expectEquals (latency["totalSamples"].size(), numberOfMixBus);
+
+        expectEquals ((int) request ("{\"id\":2,\"method\":\"setLiveBypassesMaster\",\"params\":{\"bus\":1}}")["error"]["code"],
+                      (int) MBoxComAPI::badParameters);
+        expectEquals ((int) request ("{\"id\":3,\"method\":\"setTrackAlignmentGroup\",\"params\":{\"track\":1}}")["error"]["code"],
+                      (int) MBoxComAPI::badParameters);
+        expectEquals ((int) request ("{\"id\":4,\"method\":\"setTrackAlignmentGroup\",\"params\":{\"track\":1,\"group\":1}}")["error"]["code"],
+                      (int) MBoxComAPI::rejected);   // no physical track
+        expectEquals ((int) request ("{\"id\":5,\"method\":\"setLiveLatencyWarning\",\"params\":{\"samples\":5000}}")["error"]["code"],
+                      (int) MBoxComAPI::rejected);
+
+        // A bypass: the mixChanged event, then a latency event with the new figures
+        expect (request ("{\"id\":6,\"method\":\"setLiveBypassesMaster\",\"params\":{\"bus\":1,\"on\":true}}").hasProperty ("result"));
+        expect (hasEvent (MBoxComAPI::Event::mixChanged, "\"liveBypassesMaster\":true"));
+        expect (MBoxTest::waitUntil ([&] { return hasEvent (MBoxComAPI::Event::latency, "\"liveBypassesMaster\":[true,false]"); }, 3000));
+        expect ((bool) request ("{\"id\":7,\"method\":\"getLatency\"}")["result"]["liveBypassesMaster"][0]);
+        expect (request ("{\"id\":8,\"method\":\"setLiveBypassesMaster\",\"params\":{\"bus\":1,\"on\":false}}").hasProperty ("result"));
         core.removeEventListener (listener);
     }
 

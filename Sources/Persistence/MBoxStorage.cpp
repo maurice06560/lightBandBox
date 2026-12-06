@@ -284,6 +284,7 @@ juce::var MBoxStorage::rigToJson (const MBoxRig& rig)
         set (busJson, "masterBalance", bus.getMasterBalance());
         set (busJson, "metronomeVolume", bus.getClickVolume());
         set (busJson, "metronomeOn", bus.isClickOn());
+        set (busJson, "liveBypassesMaster", bus.doesLiveBypassMaster());
         set (busJson, "masterEffects", effectsToJson (bus.getMasterEffectChain()));
         buses.add (busJson);
     }
@@ -296,6 +297,7 @@ juce::var MBoxStorage::rigToJson (const MBoxRig& rig)
     set (json, "dmx", dmx);
     set (json, "insertLatencyBudget", rig.m_insertLatencyBudget);
     set (json, "slotLatencyBudget", rig.m_slotLatencyBudget);
+    set (json, "liveLatencyWarning", rig.m_liveLatencyWarningSamples);
     return json;
 }
 
@@ -318,6 +320,8 @@ juce::Result MBoxStorage::rigFromJson (const juce::var& json, MBoxRig& rig)
 
     rig.m_insertLatencyBudget = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, (int) get (json, "insertLatencyBudget", 0));
     rig.m_slotLatencyBudget = juce::jlimit (0, MBoxRig::maxSlotLatencyBudget, (int) get (json, "slotLatencyBudget", 0));
+    rig.m_liveLatencyWarningSamples = juce::jlimit (0, MBoxRig::maxLiveLatencyWarning,
+                                                    (int) get (json, "liveLatencyWarning", MBoxRig().m_liveLatencyWarningSamples));
 
     const auto buses = get (json, "mixBuses");
 
@@ -350,6 +354,7 @@ juce::Result MBoxStorage::rigFromJson (const juce::var& json, MBoxRig& rig)
         bus.setMasterBalance (get (busJson, "masterBalance", 0.0));
         bus.setClickVolume (get (busJson, "metronomeVolume", 0.0));
         bus.setClickOn (get (busJson, "metronomeOn", true));
+        bus.setLiveBypassesMaster (get (busJson, "liveBypassesMaster", false));
 
         if (auto result = effectsFromJson (get (busJson, "masterEffects"), bus.getMasterEffectChain()); result.failed())
             return juce::Result::fail ("rig.json: mix bus " + juce::String (id) + ": " + result.getErrorMessage());
@@ -546,6 +551,7 @@ juce::var MBoxStorage::tracksToJson (const MBoxSong& song, const juce::File& tra
             set (entry, "physicalInput", physical->getPhysicalInput());
             set (entry, "diOutput", physical->getDIOutput());
             set (entry, "monitor", physical->isMonitored());
+            set (entry, "alignmentGroup", physical->getAlignmentGroup());
             juce::Array<juce::var> changes;
 
             for (const auto& [position, slot] : physical->getBankSlotChanges())
@@ -654,6 +660,7 @@ juce::Result MBoxStorage::tracksFromJson (const juce::var& json, MBoxSong& song,
             physical->setPhysicalInput (get (entry, "physicalInput", 0));
             physical->setDIOutput (get (entry, "diOutput", -1));
             physical->setMonitored (get (entry, "monitor", false));
+            physical->setAlignmentGroup (get (entry, "alignmentGroup", 0));
 
             if (const auto changes = get (entry, "bankSlots"); changes.isArray())
             {

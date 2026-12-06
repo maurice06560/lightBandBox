@@ -1,15 +1,27 @@
 #include "MBoxAudioEngine.h"
 
+#include <chrono>
+
 //==============================================================================
 // Retrieve the information about an audio interface: the exact # of input and output
 // channels instead of forcing 2 inputs and 2 outputs
 //
 // Force the sample rate to 44100Hz (a device that doesn't support it is refused)
-// Force the buffer of sample per callback to 32, or the requested size (if the interface supports it)
+// Force the buffer of sample per callback to 64, or the requested size (if the interface supports it)
 //==============================================================================
 namespace
 {
-    constexpr int preferredBufferSize = 32;
+    // About 5 ms of round trip with a typical interface, with half the scheduling pressure of 32.
+    // A buffer size saved in the rig's device settings wins over it.
+    constexpr int preferredBufferSize = 64;
+
+    static_assert (std::atomic<double>::is_always_lock_free && std::atomic<juce::int64>::is_always_lock_free,
+                   "the audio thread publishes its telemetry through lock-free atomics");
+
+    double samplesToMs (int samples, double sampleRate)
+    {
+        return sampleRate > 0.0 ? 1000.0 * samples / sampleRate : 0.0;
+    }
 
     // A device open but silent this long has stopped: it's handled as lost
     constexpr double stalledDeviceMs = 3000.0;
@@ -40,6 +52,7 @@ namespace
         juce::AudioDeviceManager::AudioDeviceSetup setup;
         int numInputChannels  = 0;
         int numOutputChannels = 0;
+        int requestedBufferSize = 0;   // the size asked for, whether the device supports it or not
     };
 
     // Returns the name of the type's default device in the given direction. The name list must not be empty.
@@ -96,6 +109,7 @@ namespace
         preferred.numOutputChannels      = device->getOutputChannelNames().size();
 
         const auto wantedBufferSize = bufferSize > 0 ? bufferSize : preferredBufferSize;
+        preferred.requestedBufferSize = wantedBufferSize;
 
         if (device->getAvailableBufferSizes().contains (wantedBufferSize))
             preferred.setup.bufferSize = wantedBufferSize;
@@ -174,19 +188,24 @@ void MBoxAudioEngine::writeAudioEngineSetupToLogs()
 class MBoxAudioEngine::NullDevice final : private juce::Thread
 {
 public:
-    explicit NullDevice (MBoxRenderer& renderer)
-        : juce::Thread ("MBox null audio device"), m_renderer (renderer)
+    explicit NullDevice (MBoxAudioEngine& engine)
+        : juce::Thread ("MBox null audio device"), m_engine (engine)
     {
-        m_renderer.prepare (supportedSampleRate);
+        m_engine.m_renderer.prepare (supportedSampleRate);
         m_inputs.setSize (2, MBoxRenderer::maxChunkSize);
         m_outputs.setSize (numberOfMixBus * 2, MBoxRenderer::maxChunkSize);
         m_inputs.clear();
+
+        // The live pool (when it has more than one thread) at high priority: no device, no workgroup
+        m_engine.m_renderer.startLivePool (MBoxRenderer::maxChunkSize, supportedSampleRate, {}, false);
         startThread (juce::Thread::Priority::high);
     }
 
+    // The rendering thread stops before the pool it uses
     ~NullDevice() override
     {
         stopThread (2000);
+        m_engine.m_renderer.stopLivePool();
     }
 
 private:
@@ -197,9 +216,9 @@ private:
 
         while (! threadShouldExit())
         {
-            m_renderer.process (m_inputs.getArrayOfReadPointers(), m_inputs.getNumChannels(),
-                                m_outputs.getArrayOfWritePointers(), m_outputs.getNumChannels(),
-                                MBoxRenderer::maxChunkSize);
+            m_engine.processBlock (m_inputs.getArrayOfReadPointers(), m_inputs.getNumChannels(),
+                                   m_outputs.getArrayOfWritePointers(), m_outputs.getNumChannels(),
+                                   MBoxRenderer::maxChunkSize);
 
             nextTime += chunkMs;
             const auto waitMs = nextTime - juce::Time::getMillisecondCounterHiRes();
@@ -211,7 +230,7 @@ private:
         }
     }
 
-    MBoxRenderer& m_renderer;
+    MBoxAudioEngine& m_engine;
     juce::AudioBuffer<float> m_inputs, m_outputs;
 };
 
@@ -245,7 +264,9 @@ void MBoxAudioEngine::startWithoutDevice()
         m_deviceManager.closeAudioDevice();
 
     m_sampleRate = supportedSampleRate;
-    m_nullDevice = std::make_unique<NullDevice> (m_renderer);
+    restartTelemetry();
+    m_driverXrunBaseline = m_juceXrunBaseline = 0;
+    m_nullDevice = std::make_unique<NullDevice> (*this);
 }
 
 //==============================================================================
@@ -346,6 +367,7 @@ juce::Result MBoxAudioEngine::openDefaultDevice()
         return juce::Result::fail (error);
 
     m_nullDevice.reset();
+    m_requestedBufferSize = preferred->requestedBufferSize;
 
     const auto startupError = m_deviceManager.initialise (preferred->numInputChannels,
                                                           preferred->numOutputChannels,
@@ -470,8 +492,10 @@ juce::Result MBoxAudioEngine::setBufferSize (int bufferSize)
         return juce::Result::fail ("The device doesn't support " + juce::String (bufferSize) + "-sample buffers");
 
     const auto previous = m_deviceManager.getAudioDeviceSetup();
+    const auto previousRequest = m_requestedBufferSize;
     auto setup = previous;
     setup.bufferSize = bufferSize;
+    m_requestedBufferSize = bufferSize;
     auto error = m_deviceManager.setAudioDeviceSetup (setup, true);
 
     if (error.isEmpty())
@@ -485,6 +509,8 @@ juce::Result MBoxAudioEngine::setBufferSize (int bufferSize)
     }
 
     // A failed restart can leave the device closed: back to the previous buffer size
+    m_requestedBufferSize = previousRequest;
+
     if (m_deviceManager.getCurrentAudioDevice() == nullptr || checkSampleRate().failed())
     {
         const auto restoreError = m_deviceManager.setAudioDeviceSetup (previous, true);
@@ -544,6 +570,7 @@ juce::Result MBoxAudioEngine::openDevice (const juce::String& inputName, const j
     if (! preferred.has_value())
         return juce::Result::fail (probeError);
 
+    m_requestedBufferSize = preferred->requestedBufferSize;
     auto setup = preferred->setup;
     setup.useDefaultInputChannels = false;
     setup.useDefaultOutputChannels = false;
@@ -589,6 +616,34 @@ void MBoxAudioEngine::deviceOpened()
     m_lastCallbackCount = m_callbackCount.load();
     m_lastCallbackTimeMs = juce::Time::getMillisecondCounterHiRes();
     writeAudioEngineSetupToLogs();
+
+    restartTelemetry();
+    m_driverXrunBaseline = m_juceXrunBaseline = 0;
+
+    // One line with what the device really runs: the figures a latency budget starts from
+    if (auto* device = m_deviceManager.getCurrentAudioDevice())
+    {
+        const auto rate = device->getCurrentSampleRate();
+        const auto buffer = device->getCurrentBufferSizeSamples();
+        const auto input = device->getInputLatencyInSamples();
+        const auto output = device->getOutputLatencyInSamples();
+        const auto setup = m_deviceManager.getAudioDeviceSetup();
+        const auto describe = [rate] (int samples)
+        {
+            return juce::String (samples) + " samples (" + juce::String (samplesToMs (samples, rate), 2) + " ms)";
+        };
+
+        juce::String line ("MBoxAudioEngine: running " + m_deviceManager.getCurrentAudioDeviceType() + ", input \"" + setup.inputDeviceName
+                           + "\", output \"" + setup.outputDeviceName + "\", at " + juce::String (rate, 0) + " Hz, buffer "
+                           + describe (buffer));
+
+        if (m_requestedBufferSize > 0 && m_requestedBufferSize != buffer)
+            line << " (requested " << m_requestedBufferSize << ": the device runs another size)";
+
+        line << ", driver latency: input " << describe (input) << ", output " << describe (output)
+             << ", round trip " << describe (input + output);
+        juce::Logger::writeToLog (line);
+    }
 }
 
 //==============================================================================
@@ -703,7 +758,19 @@ void MBoxAudioEngine::audioDeviceIOCallbackWithContext (const float* const* inpu
                                                         const juce::AudioIODeviceCallbackContext&)
 {
     m_callbackCount.fetch_add (1, std::memory_order_relaxed);
-    m_renderer.process (inputChannelData, numInputChannels, outputChannelData, numOutputChannels, numSamples);
+    processBlock (inputChannelData, numInputChannels, outputChannelData, numOutputChannels, numSamples);
+}
+
+void MBoxAudioEngine::processBlock (const float* const* inputs, int numInputs, float* const* outputs, int numOutputs,
+                                    int numSamples) noexcept
+{
+    // steady_clock: monotonic, and reading it neither allocates nor locks
+    const auto start = std::chrono::steady_clock::now();
+    m_renderer.process (inputs, numInputs, outputs, numOutputs, numSamples);
+    m_loopback.process (inputs, numInputs, outputs, numOutputs, numSamples);
+    const auto end = std::chrono::steady_clock::now();
+
+    recordBlock (std::chrono::duration<double, std::micro> (end - start).count(), numSamples);
 }
 
 void MBoxAudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
@@ -714,6 +781,16 @@ void MBoxAudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
     m_inputLatency = device->getInputLatencyInSamples();
     m_outputLatency = device->getOutputLatencyInSamples();
     m_renderer.prepare (sampleRate);
+    restartTelemetry();
+
+    // The live pool: real-time threads with the buffer's period, in the device's audio workgroup
+    // (macOS). Started again at each restart, so a new buffer size or workgroup is taken up; the
+    // audio callback doesn't run meanwhile.
+    m_renderer.startLivePool (juce::jmax (1, device->getCurrentBufferSizeSamples()), sampleRate, device->getWorkgroup(), true);
+
+    // A measurement can't span a restart: its timing is lost
+    if (m_loopback.isRunning())
+        m_loopbackInterrupted = true;
 
     // Another rate is refused, but a device can't be closed from its own callback: the
     // message thread checks it
@@ -721,8 +798,10 @@ void MBoxAudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
         triggerAsyncUpdate();
 }
 
+// The live pool's threads leave the device's workgroup and stop before the device goes
 void MBoxAudioEngine::audioDeviceStopped()
 {
+    m_renderer.stopLivePool();
 }
 
 void MBoxAudioEngine::audioDeviceError (const juce::String& errorMessage)
@@ -733,4 +812,249 @@ void MBoxAudioEngine::audioDeviceError (const juce::String& errorMessage)
     }
 
     triggerAsyncUpdate();
+}
+
+//==============================================================================
+// Callback telemetry
+//==============================================================================
+void MBoxAudioEngine::restartTelemetry() noexcept
+{
+    m_windowValid = false;
+    m_windowMeanUs = m_windowMaxUs = m_windowLoad = m_windowPeakLoad = 0.0;
+    m_windowLiveParallelShare = m_windowLiveWorkerShare = 0.0;
+    m_allTimeMaxUs = 0.0;
+    m_overruns = 0;
+    m_blocks = 0;
+    m_telemetryResetRequest.fetch_add (1, std::memory_order_release);
+}
+
+void MBoxAudioEngine::recordBlock (double durationUs, int numSamples) noexcept
+{
+    // A restart asked for since the last block: the window starts again
+    if (const auto request = m_telemetryResetRequest.load (std::memory_order_acquire); request != m_telemetryResetSeen)
+    {
+        m_telemetryResetSeen = request;
+        m_window = {};
+        m_liveStatsAtWindowStart = m_renderer.getLiveStats();
+    }
+
+    const auto sampleRate = m_sampleRate.load (std::memory_order_relaxed);
+    const auto periodUs = sampleRate > 0.0 ? 1.0e6 * numSamples / sampleRate : 0.0;
+
+    m_window.m_durationUs += durationUs;
+    m_window.m_periodUs += periodUs;
+    m_window.m_maxUs = juce::jmax (m_window.m_maxUs, durationUs);
+    m_window.m_peakLoad = juce::jmax (m_window.m_peakLoad, periodUs > 0.0 ? durationUs / periodUs : 0.0);
+    ++m_window.m_blocks;
+    m_window.m_frames += numSamples;
+
+    m_blocks.fetch_add (1, std::memory_order_relaxed);
+
+    if (durationUs > m_allTimeMaxUs.load (std::memory_order_relaxed))
+        m_allTimeMaxUs.store (durationUs, std::memory_order_relaxed);
+
+    if (periodUs > 0.0 && durationUs > periodUs)
+        m_overruns.fetch_add (1, std::memory_order_relaxed);
+
+    // About a second of audio: published, and a new window starts
+    if (m_window.m_frames >= (int) sampleRate)
+    {
+        m_windowMeanUs.store (m_window.m_durationUs / m_window.m_blocks, std::memory_order_relaxed);
+        m_windowMaxUs.store (m_window.m_maxUs, std::memory_order_relaxed);
+        m_windowLoad.store (m_window.m_periodUs > 0.0 ? m_window.m_durationUs / m_window.m_periodUs : 0.0, std::memory_order_relaxed);
+        m_windowPeakLoad.store (m_window.m_peakLoad, std::memory_order_relaxed);
+
+        // The live stages and jobs of the window
+        const auto live = m_renderer.getLiveStats();
+        const auto stages = live.m_stages - m_liveStatsAtWindowStart.m_stages;
+        const auto jobs = live.m_jobs - m_liveStatsAtWindowStart.m_jobs;
+        m_windowLiveParallelShare.store (stages > 0 ? (double) (live.m_parallelStages - m_liveStatsAtWindowStart.m_parallelStages) / (double) stages : 0.0,
+                                         std::memory_order_relaxed);
+        m_windowLiveWorkerShare.store (jobs > 0 ? (double) (live.m_workerJobs - m_liveStatsAtWindowStart.m_workerJobs) / (double) jobs : 0.0,
+                                       std::memory_order_relaxed);
+        m_liveStatsAtWindowStart = live;
+
+        m_windowValid.store (true, std::memory_order_release);
+        m_window = {};
+    }
+}
+
+MBoxAudioEngine::Performance MBoxAudioEngine::getPerformance() const
+{
+    Performance performance;
+    auto* device = m_deviceManager.getCurrentAudioDevice();
+    performance.m_device = m_nullDevice == nullptr && device != nullptr;
+    performance.m_sampleRate = getSampleRate();
+
+    if (performance.m_device)
+    {
+        performance.m_bufferSize = device->getCurrentBufferSizeSamples();
+        performance.m_requestedBufferSize = m_requestedBufferSize;
+        performance.m_inputLatency = getInputLatency();
+        performance.m_outputLatency = getOutputLatency();
+
+        const auto driverXruns = device->getXRunCount();
+        performance.m_driverXruns = driverXruns < 0 ? -1 : juce::jmax (0, driverXruns - m_driverXrunBaseline);
+        performance.m_juceXruns = juce::jmax (0, m_deviceManager.getXRunCount() - m_juceXrunBaseline);
+        performance.m_cpuUsage = m_deviceManager.getCpuUsage();
+    }
+    else if (m_nullDevice != nullptr)
+    {
+        performance.m_bufferSize = MBoxRenderer::maxChunkSize;
+    }
+
+    performance.m_windowValid = m_windowValid.load (std::memory_order_acquire);
+    performance.m_callbackMeanUs = m_windowMeanUs.load (std::memory_order_relaxed);
+    performance.m_callbackMaxUs = m_windowMaxUs.load (std::memory_order_relaxed);
+    performance.m_load = m_windowLoad.load (std::memory_order_relaxed);
+    performance.m_peakLoad = m_windowPeakLoad.load (std::memory_order_relaxed);
+    performance.m_allTimeMaxUs = m_allTimeMaxUs.load (std::memory_order_relaxed);
+    performance.m_overruns = m_overruns.load (std::memory_order_relaxed);
+    performance.m_blocks = m_blocks.load (std::memory_order_relaxed);
+    performance.m_liveThreads = m_renderer.getLivePoolThreads();
+    performance.m_liveWorkgroupThreads = m_renderer.getLiveWorkgroupThreads();
+    performance.m_liveParallelShare = m_windowLiveParallelShare.load (std::memory_order_relaxed);
+    performance.m_liveWorkerShare = m_windowLiveWorkerShare.load (std::memory_order_relaxed);
+    return performance;
+}
+
+void MBoxAudioEngine::resetPerformance()
+{
+    m_allTimeMaxUs = 0.0;
+    m_overruns = 0;
+    m_blocks = 0;
+
+    if (auto* device = m_deviceManager.getCurrentAudioDevice(); device != nullptr && m_nullDevice == nullptr)
+    {
+        m_driverXrunBaseline = juce::jmax (0, device->getXRunCount());
+        m_juceXrunBaseline = m_deviceManager.getXRunCount();
+    }
+}
+
+//==============================================================================
+// Loopback latency measurement
+//==============================================================================
+juce::Result MBoxAudioEngine::startLoopbackMeasurement (int outputChannel, int inputChannel)
+{
+    JUCE_ASSERT_MESSAGE_THREAD
+    auto* device = m_deviceManager.getCurrentAudioDevice();
+
+    if (m_nullDevice != nullptr || device == nullptr || ! device->isPlaying())
+        return juce::Result::fail ("No audio device is open: the loopback measurement needs one, with an output patched to an input");
+
+    if (m_loopbackActive || m_loopback.isBusy())
+        return juce::Result::fail ("A loopback measurement is already running");
+
+    // The callback receives the active channels only, packed in order: a device channel's
+    // index there is the number of active channels below it
+    const auto callbackIndex = [] (const juce::BigInteger& active, int channel)
+    {
+        if (channel < 0 || ! active[channel])
+            return -1;
+
+        int index = 0;
+
+        for (int i = 0; i < channel; ++i)
+            if (active[i])
+                ++index;
+
+        return index;
+    };
+
+    const auto output = callbackIndex (device->getActiveOutputChannels(), outputChannel);
+    const auto input = callbackIndex (device->getActiveInputChannels(), inputChannel);
+
+    if (output < 0)
+        return juce::Result::fail ("The device has no output " + juce::String (outputChannel + 1));
+
+    if (input < 0)
+        return juce::Result::fail ("The device has no input " + juce::String (inputChannel + 1));
+
+    if (! m_loopback.start (output, input))
+        return juce::Result::fail ("A loopback measurement is already running");
+
+    LoopbackOutcome pending;
+    pending.m_outputChannel = outputChannel;
+    pending.m_inputChannel = inputChannel;
+    pending.m_sampleRate = getSampleRate();
+    pending.m_bufferSize = device->getCurrentBufferSizeSamples();
+    pending.m_reportedSamples = getInputLatency() + getOutputLatency();
+
+    m_loopbackPending = pending;
+    m_loopbackActive = true;
+    m_loopbackInterrupted = false;
+    m_loopbackCancelReason.clear();
+    m_loopbackStartMs = juce::Time::getMillisecondCounterHiRes();
+
+    juce::Logger::writeToLog ("MBoxAudioEngine: loopback measurement from output " + juce::String (outputChannel + 1)
+                              + " to input " + juce::String (inputChannel + 1));
+    return juce::Result::ok();
+}
+
+void MBoxAudioEngine::cancelLoopbackMeasurement (const juce::String& reason)
+{
+    if (! m_loopbackActive)
+        return;
+
+    m_loopback.cancel();
+    m_loopbackCancelReason = reason.isNotEmpty() ? reason : juce::String ("Cancelled");
+}
+
+std::optional<MBoxAudioEngine::LoopbackOutcome> MBoxAudioEngine::takeLoopbackResult()
+{
+    if (! m_loopbackActive || ! m_loopbackPending.has_value())
+        return std::nullopt;
+
+    auto outcome = *m_loopbackPending;
+
+    const auto finish = [&] (bool ok, const juce::String& message)
+    {
+        m_loopback.cancel();
+        m_loopbackActive = false;
+        m_loopbackPending.reset();
+        outcome.m_ok = ok;
+        outcome.m_message = message;
+        juce::Logger::writeToLog ("MBoxAudioEngine: loopback measurement " + juce::String (ok ? "done: " : "failed: ") + message);
+        return std::optional<LoopbackOutcome> (outcome);
+    };
+
+    if (m_loopbackCancelReason.isNotEmpty())
+        return finish (false, m_loopbackCancelReason);
+
+    if (m_nullDevice != nullptr || m_deviceManager.getCurrentAudioDevice() == nullptr)
+        return finish (false, "The audio device stopped during the measurement");
+
+    if (m_loopbackInterrupted.load())
+        return finish (false, "The audio device restarted during the measurement");
+
+    const auto channels = "output " + juce::String (outcome.m_outputChannel + 1) + " to input " + juce::String (outcome.m_inputChannel + 1);
+
+    if (m_loopback.isCaptured())
+    {
+        outcome.m_detection = m_loopback.analyse();
+        const auto& detection = outcome.m_detection;
+        const auto rate = outcome.m_sampleRate;
+
+        if (! detection.m_found && detection.m_peakToNoiseDb <= 0.0)
+            return finish (false, "No signal found: check that a cable patches " + channels);
+
+        if (! detection.m_found)
+            return finish (false, "No clear signal found from " + channels + ": peak-to-noise "
+                                      + juce::String (detection.m_peakToNoiseDb, 1) + " dB, at least "
+                                      + juce::String (MBoxLoopback::minPeakToNoiseDb, 0) + " dB needed");
+
+        return finish (true, "round trip " + juce::String (detection.m_delaySamples) + " samples ("
+                                 + juce::String (samplesToMs (detection.m_delaySamples, rate), 2) + " ms) from " + channels
+                                 + "; the driver reports " + juce::String (outcome.m_reportedSamples) + " samples ("
+                                 + juce::String (samplesToMs (outcome.m_reportedSamples, rate), 2) + " ms); peak-to-noise "
+                                 + juce::String (detection.m_peakToNoiseDb, 1) + " dB, "
+                                 + juce::String (detection.m_repetitionsAgreeing) + "/" + juce::String (detection.m_repetitions)
+                                 + " repetitions agree");
+    }
+
+    if (juce::Time::getMillisecondCounterHiRes() - m_loopbackStartMs > loopbackTimeoutMs)
+        return finish (false, "No signal found: the capture didn't complete within "
+                                  + juce::String (loopbackTimeoutMs / 1000.0, 0) + " s (the device stopped calling back)");
+
+    return std::nullopt;
 }

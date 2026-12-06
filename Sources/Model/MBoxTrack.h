@@ -93,7 +93,7 @@ private:
 // when monitored (like a DAW's input monitoring button) it also sounds while stopped or paused.
 //
 // In a playlist, a physical track is one song's view of a player (an MBoxPlaylistTrack): the
-// name, input, DI output, monitoring and instrument belong to the player and are the same in
+// name, input, DI output, monitoring, alignment group and instrument belong to the player and are the same in
 // every song (MBoxPlaylist keeps them in sync); the slot automation and the inserts (in the
 // song's mixes) belong to the song. m_playerId is 0 until a playlist adopts the track.
 //==============================================================================
@@ -116,6 +116,11 @@ public:
     void setMonitored (bool monitored) noexcept  { m_monitored = monitored; }
     bool isMonitored() const noexcept            { return m_monitored; }
 
+    // The player's alignment group (MBoxPlaylistTrack::m_alignmentGroup): 0 for none, clamped
+    // to 0..maxAlignmentGroups. Apply it with MBoxCoreAudio::setTrackAlignmentGroup.
+    void setAlignmentGroup (int group) noexcept;
+    int getAlignmentGroup() const noexcept       { return m_alignmentGroup; }
+
     // Adds a slot change, replacing any change already at that position. Keeps the list sorted.
     void setBankSlotChange (const Bar& position, const MBoxSlotRef& slot);
     bool removeBankSlotChange (const Bar& position);
@@ -135,6 +140,7 @@ private:
     int m_physicalInput { 0 };
     int m_DIOutput { -1 };
     bool m_monitored { false };
+    int m_alignmentGroup { 0 };
     std::vector<std::pair<Bar, MBoxSlotRef>> m_bankSlots;
 };
 

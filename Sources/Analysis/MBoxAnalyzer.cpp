@@ -297,8 +297,12 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
     auto session = std::make_unique<MBoxAnalysisSession>();
     session->m_configuration = configuration;
     session->m_timeline = timeline;
-    const auto totalLatency = (std::int64_t) request.m_player->m_totalLatency;
-    const auto slotLatency = (std::int64_t) request.m_player->m_maxSlotLatency;
+    // Tap offsets (Docs/AnalysisEnginePlan.md §4.3): the transport position is what is heard.
+    // The renderer captures the recorded points with the position that maps to them, so a WAV
+    // source is read readAhead frames ahead, a recorded track after its inserts the longest
+    // master latency ahead. The live points lag by the chains they went through.
+    const auto masterLatency = (std::int64_t) request.m_player->m_maxMasterLatency;
+    const auto readAhead = (std::int64_t) request.m_player->getReadAheadFrames();
     const auto capacity = captureSeconds * (int) timeline.getSampleRate();
     auto& plan = session->m_plan;
     plan.m_playerGeneration = request.m_player->m_generation;
@@ -335,7 +339,10 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
         {
             tap.m_sourceType = MBoxAnalysisSourceType::Master;
             tap.m_trackId = 0;
-            offset = totalLatency + request.m_player->m_masterChains[busIndex]->getLatencySamples();
+            // The recorded sum is on the position there; the live inputs carry their own
+            // latency, with or without the master's (when they bypass it, they are captured
+            // after joining the bus behind the master, as heard)
+            offset = 0;
             slot = &plan.m_masters[busIndex];
             sourceName = "Master " + juce::String (tap.m_bus);
         }
@@ -356,14 +363,19 @@ juce::Result MBoxAnalyzer::start (const StartRequest& request)
             sourceName = track->getName();
             auto& taps = plan.m_tracks[(size_t) std::distance (songPlayer.m_tracks.begin(), it)];
 
+            // A live input's slot chain: the one in use at the analysis start, with its padding
+            // (an alignment group's member is padded on its slot chains and inserts)
+            const auto slotLatency = it->m_strip != nullptr
+                                         ? (std::int64_t) it->m_strip->m_liveInput.getLatencySamples (it->getSlotAt (startFrame)) : 0;
+
             switch (tap.m_analysisPoint)
             {
-                case MBoxAnalysisPoint::DIInput:       numChannels = 1; offset = totalLatency; slot = &taps.m_diInput; break;
-                case MBoxAnalysisPoint::PostBankSlot:  numChannels = 1; offset = totalLatency + slotLatency; slot = &taps.m_postBankSlot; break;
-                case MBoxAnalysisPoint::WAVSource:     numChannels = 2; offset = 0; slot = &taps.m_wavSource; break;
+                case MBoxAnalysisPoint::DIInput:       numChannels = 1; offset = 0; slot = &taps.m_diInput; break;
+                case MBoxAnalysisPoint::PostBankSlot:  numChannels = 1; offset = slotLatency; slot = &taps.m_postBankSlot; break;
+                case MBoxAnalysisPoint::WAVSource:     numChannels = 2; offset = -readAhead; slot = &taps.m_wavSource; break;
                 case MBoxAnalysisPoint::PostTrackInserts:
                     numChannels = it->m_inserts[busIndex]->getNumChannels();
-                    offset = physical ? 2 * totalLatency : totalLatency;
+                    offset = physical ? slotLatency + it->m_inserts[busIndex]->getTotalLatencySamples() : -masterLatency;
                     slot = &taps.m_postInserts[busIndex];
                     break;
                 case MBoxAnalysisPoint::PostFader:

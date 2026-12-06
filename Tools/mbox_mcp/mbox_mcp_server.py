@@ -133,7 +133,8 @@ TARGET = {
 }
 
 EVENT_NAMES = ("transport", "playlistLoading", "playlistLoaded", "songChanged", "mixChanged",
-               "deviceChanged", "deviceLost", "tunerChanged", "tuner", "error")
+               "deviceChanged", "deviceLost", "tunerChanged", "tuner", "performance", "loopbackResult", "latency",
+               "error")
 
 
 #===================================================================================================
@@ -221,6 +222,11 @@ def build_registry():
     r.add(rack_tool("setTrackMonitor", "Switches input monitoring of a physical track (every bus), for the selected song: "
                     "when on, its input is also heard while the transport is stopped or paused.",
                     {"track": TRACK, "on": boolean("true to monitor")}, ["track", "on"]))
+    r.add(rack_tool("setTrackAlignmentGroup",
+                    "Sets the alignment group of a physical track's player (every song): live inputs in one group stay "
+                    "sample-aligned with each other on every bus (two microphones on one source, a DI and a microphone); "
+                    "each member is delayed to the group's slowest bank slot + inserts. Rebuilds the loaded playlist.",
+                    {"track": TRACK, "group": integer("Group number, 1 to 16; 0 for none", 0)}, ["track", "group"]))
     r.add(rack_tool("setBusVolume", "Sets a bus's master volume.",
                     {"bus": BUS, "volume": VOLUME_DB}, ["bus", "volume"]))
     r.add(rack_tool("setBusBalance", "Sets a bus's master balance.",
@@ -234,11 +240,19 @@ def build_registry():
                                      ["off", "fourCountdownOnly", "on"])}, ["state"]))
     r.add(rack_tool("setMetronomeInMix", "Whether the click plays in a bus's mix at all (rack-wide setting).",
                     {"bus": BUS, "on": boolean("true to include the click in that bus")}, ["bus", "on"]))
+    r.add(rack_tool("setLiveBypassesMaster",
+                    "Whether a bus's live inputs bypass its master chain (rack-wide, off by default; for in-ear mixes "
+                    "with a latent master). On: the master processes the WAVs and clicks only, and the live inputs join "
+                    "after it, with none of its latency and none of its processing (they keep the master volume and "
+                    "balance). Applied live with a short crossfade.",
+                    {"bus": BUS, "on": boolean("true to route the live inputs around the master chain")}, ["bus", "on"]))
 
     # Effects
     r.add(rack_tool("getEffects",
                     "The plugins of an effect chain, in processing order. Result: {effects: [{instanceId, name, "
-                    "manufacturer, format, category, position, bypassed}]}.",
+                    "manufacturer, format, category, position, bypassed, latency (samples the running plugin reports, "
+                    "0 when not running)}], running, chainLatency (the chain's total in samples, null when not running), "
+                    "chainPadding, latencyWarning (a live latency offender)}.",
                     {"target": TARGET}, ["target"], read_only=True))
     r.add(rack_tool("getEffectParameters",
                     "The parameters of one plugin (needs the playlist loaded). Result: {parameters: [{id, name, "
@@ -307,6 +321,46 @@ def build_registry():
     r.add(rack_tool("setTunerOff", "Switches the tuner off. Result: {on, input}."))
     r.add(rack_tool("selectTunerInput", "Changes the tuner's input. Rejected while the tuner is off.",
                     {"input": integer("Physical input of the audio device, 1-based", 1)}, ["input"]))
+
+    # Performance and latency measurement
+    r.add(rack_tool("getPerformance",
+                    "How the audio callback keeps up, and the device's real settings. Result: {device (false: no "
+                    "audio device, the null device runs), sampleRate, bufferSize, requestedBufferSize, inputLatency, "
+                    "outputLatency (driver-reported, samples), inputLatencyMs, outputLatencyMs, windowValid, "
+                    "callbackMeanUs, callbackMaxUs, load, peakLoad (over the last ~1 s; load 1.0 = a whole buffer "
+                    "period), allTimeMaxUs, overruns, blocks, driverXruns (null when the driver reports none), "
+                    "juceXruns, cpuUsage, droppedMidi (MIDI messages dropped: the queue to the MIDI sender was full), "
+                    "stemUnderruns, liveThreads (threads processing the live inputs, audio thread included; 1: "
+                    "serial), liveWorkgroupThreads, liveParallel, liveParallelShare, liveWorkerShare (share of live "
+                    "jobs taken by the pool's other threads)}. "
+                    "The rack also pushes this as \"performance\" events about once a second.",
+                    read_only=True))
+    r.add(rack_tool("resetPerformance",
+                    "Restarts the figures counted since the device opened (allTimeMaxUs, overruns, blocks, xruns). "
+                    "Result: the getPerformance data after the reset."))
+    r.add(rack_tool("measureLoopbackLatency",
+                    "Measures the real round-trip latency from a device output to a device input that a cable "
+                    "patches together: plays a burst (-12 dBFS) four times over one second on the output. Needs a real "
+                    "device and a stopped transport. The outcome arrives as a \"loopbackResult\" event (use "
+                    "waitForEvent): {ok, message, output, input, sampleRate, bufferSize, measuredSamples, measuredMs, "
+                    "reportedSamples, reportedMs, differenceSamples, differenceMs, peakToNoiseDb, repetitionsAgreeing, "
+                    "repetitions}.",
+                    {"output": integer("Device output channel, 1-based", 1),
+                     "input": integer("Device input channel, 1-based", 1)}, ["output", "input"]))
+    r.add(rack_tool("getLatency",
+                    "The input-to-output latency. Result: {sampleRate, deviceInput, deviceOutput (driver-reported, "
+                    "samples), playlistLoaded, masterChains [per bus], liveBypassesMaster [per bus], recordedReadAhead, "
+                    "masterAlignment (recorded material is read ahead by these: no live cost), totalSamples, totalMs "
+                    "[per bus: the worst live input], liveInputs: [{playerId, trackId, name, input, slotChain, inserts "
+                    "[per bus], alignmentGroup, alignmentPadding [per bus], totalSamples [per bus], totalMs [per bus]}], "
+                    "warningThreshold, warnings: [{kind: slotChain|insert|master, playerId/bank/slot, playerId/song/"
+                    "trackId/bus or bus, name, latency}]}. The rack pushes the same as \"latency\" events when a figure "
+                    "changes.",
+                    read_only=True))
+    r.add(rack_tool("setLiveLatencyWarning",
+                    "The live latency warning threshold (rack-wide, default 32): a plugin chain on a live input's path "
+                    "with more latency is listed in getLatency's warnings.",
+                    {"samples": integer("Samples, 0 to disable, at most 4096", 0)}, ["samples"]))
 
     # Events (served from the client's history, not rack methods)
     r.add(ToolSpec(

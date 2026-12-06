@@ -5,6 +5,52 @@
 
 #include <thread>
 
+namespace
+{
+    // A pass-through plugin that reports a latency (for the latency figures and warnings)
+    class LatencyPlugin final : public juce::AudioPluginInstance
+    {
+    public:
+        explicit LatencyPlugin (int latency)
+            : AudioPluginInstance (BusesProperties().withInput ("In", juce::AudioChannelSet::stereo())
+                                                    .withOutput ("Out", juce::AudioChannelSet::stereo()))
+        {
+            setLatencySamples (latency);
+        }
+
+        void fillInPluginDescription (juce::PluginDescription& description) const override  { description.name = getName(); }
+        const juce::String getName() const override  { return "Latency"; }
+        bool isBusesLayoutSupported (const BusesLayout& layouts) const override
+        {
+            return layouts.getMainInputChannelSet() == layouts.getMainOutputChannelSet();
+        }
+        void prepareToPlay (double, int) override {}
+        void releaseResources() override {}
+        void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override {}
+        double getTailLengthSeconds() const override  { return 0.0; }
+        bool acceptsMidi() const override  { return false; }
+        bool producesMidi() const override  { return false; }
+        juce::AudioProcessorEditor* createEditor() override  { return nullptr; }
+        bool hasEditor() const override  { return false; }
+        int getNumPrograms() override  { return 1; }
+        int getCurrentProgram() override  { return 0; }
+        void setCurrentProgram (int) override {}
+        const juce::String getProgramName (int) override  { return {}; }
+        void changeProgramName (int, const juce::String&) override {}
+        void getStateInformation (juce::MemoryBlock&) override {}
+        void setStateInformation (const void*, int) override {}
+    };
+
+    // A prepared chain of one LatencyPlugin
+    std::unique_ptr<MBoxEffectChain> makeLatencyChain (int numChannels, int latency)
+    {
+        auto chain = std::make_unique<MBoxEffectChain> (numChannels);
+        chain->addPlugin (std::make_unique<LatencyPlugin> (latency), false);
+        chain->prepare (supportedSampleRate, MBoxRenderer::maxChunkSize);
+        return chain;
+    }
+}
+
 //==============================================================================
 // The API added for the UI (UIPortPlan step 4), through MBoxCoreAudio with the null device:
 // channel names, the click per mix, playlist copies, playFrom, meters, effectChanged, and
@@ -267,6 +313,184 @@ public:
                 expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading; }));
             }
 
+            beginTest ("Latency: getLatency over TCP, latency events, chain and plugin latencies, warnings, bypass, groups");
+            {
+                expect (core.addPlaylist ("Latency").wasOk());
+                expect (core.addSong ("Latency", "Song").wasOk());
+                auto guitar = std::make_unique<MBoxPhysicalTrack> (0, "Guitar");
+                guitar->setPhysicalInput (1);
+                int guitarTrack = 0;
+                expect (core.getSongInstance ("Latency", "Song")->addTrack (std::move (guitar), &guitarTrack).wasOk());
+                expect (core.songChanged ("Latency", "Song").wasOk());
+                expect (core.selectSong ("Latency", "Song").wasOk());
+                expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading && core.getTransportInfo().m_playlist == "Latency"; }));
+
+                std::vector<juce::var> latencyEvents;
+                const auto listener = core.addEventListener ([&] (const MBoxEvent& event)
+                {
+                    if (event.m_name == "latency")
+                        latencyEvents.push_back (juce::JSON::parse (juce::String (event.m_json)));
+                });
+                auto waitForEvent = [&] (const std::function<bool (const juce::var&)>& matches)
+                {
+                    return MBoxTest::waitUntil ([&]
+                    {
+                        return std::any_of (latencyEvents.begin(), latencyEvents.end(), matches);
+                    }, 3000);
+                };
+
+                MBoxServer server (core);
+                bool hello = true;
+                auto request = [&] (const juce::String& line) { return juce::JSON::parse (server.handleRequestLine (line, hello)); };
+
+                // The JSON's shape
+                auto latency = request ("{\"id\":1,\"method\":\"getLatency\"}")["result"];
+                expect (latency.isObject());
+                expectEquals ((double) latency["sampleRate"], supportedSampleRate);
+                expect ((bool) latency["playlistLoaded"]);
+
+                for (const auto* key : { "deviceInput", "deviceOutput", "recordedReadAhead", "masterAlignment", "warningThreshold" })
+                    expect (latency.hasProperty (key), key);
+
+                for (const auto* key : { "masterChains", "liveBypassesMaster", "totalSamples", "totalMs" })
+                    expectEquals (latency[key].size(), numberOfMixBus, key);
+
+                expectEquals ((int) latency["warningThreshold"], 32);
+                expectEquals (latency["warnings"].size(), 0);
+                expectEquals (latency["liveInputs"].size(), 1);
+                const auto live = latency["liveInputs"][0];
+                expectEquals ((int) live["trackId"], guitarTrack);
+                expectEquals (live["name"].toString(), juce::String ("Guitar"));
+                expectEquals ((int) live["input"], 2);
+                expectEquals ((int) live["slotChain"], 0);
+                expectEquals ((int) live["alignmentGroup"], 0);
+
+                for (const auto* key : { "inserts", "alignmentPadding", "totalSamples", "totalMs" })
+                    expectEquals (live[key].size(), numberOfMixBus, key);
+
+                // A change gives a latency event
+                expectEquals ((int) request ("{\"id\":2,\"method\":\"setLiveLatencyWarning\",\"params\":{}}")["error"]["code"],
+                              (int) MBoxComAPI::badParameters);
+                expect (request ("{\"id\":3,\"method\":\"setLiveLatencyWarning\",\"params\":{\"samples\":16}}").hasProperty ("result"));
+                expect (! core.setLiveLatencyWarning (-1).wasOk());
+                expect (! core.setLiveLatencyWarning (MBoxRig::maxLiveLatencyWarning + 1).wasOk());
+                expectEquals (core.getLiveLatencyWarning(), 16);
+                expect (waitForEvent ([] (const juce::var& e) { return (int) e["warningThreshold"] == 16; }), "after the change");
+
+                // Latent chains on the live paths: a 100-sample master on bus 2 (with its effect in
+                // the model, for the listing), a 48-sample insert of the guitar on bus 1, a 64-sample
+                // bank slot chain the guitar gets
+                auto& renderer = core.getAudioEngine()->getRenderer();
+                auto replaced = std::make_unique<MBoxPlaylistPlayer> (*renderer.getPublishedPlayer());
+                replaced->m_masterChains[1] = makeLatencyChain (2, 100);
+                MBoxEffect latentEffect;
+                latentEffect.m_name = "Latency";
+                core.getRig()->m_mixBuses[1].getMasterEffectChain().push_back (latentEffect);
+
+                const auto& running = *replaced->m_songs[0];
+                auto song = std::make_shared<MBoxSongPlayer>();
+                song->m_name = running.m_name;
+                song->m_timeline = running.m_timeline;
+                song->m_leftFrame = running.m_leftFrame;
+                song->m_rightFrame = running.m_rightFrame;
+                song->m_countInFrames = running.m_countInFrames;
+                song->m_endDelayFrames = running.m_endDelayFrames;
+                song->m_endSongAction = running.m_endSongAction;
+                song->m_countInClicks = running.m_countInClicks;
+                song->m_metronomeClicks = running.m_metronomeClicks;
+                song->m_metronomeState = running.m_metronomeState.load();
+                song->m_tracks = running.m_tracks;
+                song->findTrack (guitarTrack)->m_inserts[0] = makeLatencyChain (1, 48);
+                replaced->m_songs[0] = song;
+                auto& strip = *replaced->m_strips.begin()->second;
+                strip.m_liveInput.addSlotChain ({ 2, 3 }, makeLatencyChain (1, 64));
+                renderer.publish (std::move (replaced));
+
+                using Kind = MBoxLatencyInfo::Warning::Kind;
+                auto hasWarning = [&] (Kind kind, int latencySamples)
+                {
+                    const auto warnings = core.getLatency().m_warnings;
+                    return std::any_of (warnings.begin(), warnings.end(),
+                                        [&] (const auto& w) { return w.m_kind == kind && w.m_latency == latencySamples; });
+                };
+
+                expect (MBoxTest::waitUntil ([&] { return core.getLatency().m_masterChains[1] == 100; }));
+                expect (hasWarning (Kind::Master, 100), "the master");
+                expect (hasWarning (Kind::Insert, 48), "the guitar's insert");
+                expect (hasWarning (Kind::SlotChain, 64), "the bank slot");
+                expectEquals ((int) core.getLatency().m_warnings.size(), 3);
+                expectEquals (core.getLatency().getInputTotalSamples (0, 1), 48, "its insert (no device)");
+                expectEquals (core.getLatency().getInputTotalSamples (0, 2), 100, "the master");
+
+                // The listings: per chain and per plugin
+                MBoxEffectTarget master;
+                master.m_kind = MBoxEffectTarget::Kind::Master;
+                master.m_bus = 2;
+                auto chain = core.getEffectChainLatency (master);
+                expect (chain.m_running && chain.m_warning);
+                expectEquals (chain.m_latencySamples, 100);
+                expectEquals ((int) core.getEffects (master).size(), 1);
+                expectEquals (core.getEffects (master).front().m_latencySamples, 100);
+
+                MBoxEffectTarget slot;
+                slot.m_bank = 2;
+                slot.m_slot = 3;
+                expectEquals (core.getEffectChainLatency (slot).m_latencySamples, 64);
+                expect (core.getEffectChainLatency (slot).m_warning);
+
+                MBoxEffectTarget insert;
+                insert.m_kind = MBoxEffectTarget::Kind::Insert;
+                insert.m_bus = 1;
+                insert.m_track = guitarTrack;
+                expectEquals (core.getEffectChainLatency (insert).m_latencySamples, 48);
+                insert.m_bus = 2;
+                expect (core.getEffectChainLatency (insert).m_running && ! core.getEffectChainLatency (insert).m_warning);
+
+                const auto listing = request ("{\"id\":4,\"method\":\"getEffects\",\"params\":{\"target\":{\"master\":{\"bus\":2}}}}")["result"];
+                expectEquals ((int) listing["chainLatency"], 100);
+                expect ((bool) listing["running"] && (bool) listing["latencyWarning"]);
+                expectEquals ((int) listing["effects"][0]["latency"], 100);
+
+                // A bypassed master is no offender, and costs the live inputs nothing
+                expect (request ("{\"id\":5,\"method\":\"setLiveBypassesMaster\",\"params\":{\"bus\":2,\"on\":true}}").hasProperty ("result"));
+                expect (core.getLiveBypassesMaster (2) && ! core.getLiveBypassesMaster (1));
+                expect (core.getRig()->m_mixBuses[1].doesLiveBypassMaster());
+                expect (! hasWarning (Kind::Master, 100));
+                expect (! core.getEffectChainLatency (master).m_warning);
+                expectEquals (core.getLatency().getInputTotalSamples (0, 2), 0);
+                expect (waitForEvent ([] (const juce::var& e) { return (bool) e["liveBypassesMaster"][1] && e["warnings"].size() == 2; }),
+                        "the bypass in an event");
+                expect (! core.setLiveBypassesMaster (3, true).wasOk());
+                expect (core.setLiveBypassesMaster (2, false).wasOk());
+                expect (hasWarning (Kind::Master, 100));
+
+                // Threshold 0: no warnings at all
+                expect (core.setLiveLatencyWarning (0).wasOk());
+                expect (core.getLatency().m_warnings.empty());
+                expect (! core.getEffectChainLatency (slot).m_warning);
+                expect (waitForEvent ([] (const juce::var& e) { return (int) e["warningThreshold"] == 0 && e["warnings"].size() == 0; }));
+                expect (core.setLiveLatencyWarning (64).wasOk());
+                expectEquals ((int) core.getLatency().m_warnings.size(), 1, "only the master is above 64");
+
+                // The alignment group, over TCP: saved, in the mix, and the playlist rebuilt (in
+                // full, so without the test's plugin, which the host can't create)
+                core.getRig()->m_mixBuses[1].getMasterEffectChain().clear();
+                expectEquals ((int) request ("{\"id\":6,\"method\":\"setTrackAlignmentGroup\",\"params\":{\"track\":" + juce::String (guitarTrack)
+                                             + ",\"group\":99}}")["error"]["code"], (int) MBoxComAPI::rejected);
+                expect (request ("{\"id\":7,\"method\":\"setTrackAlignmentGroup\",\"params\":{\"track\":" + juce::String (guitarTrack)
+                                 + ",\"group\":1}}").hasProperty ("result"));
+                expectEquals ((int) juce::JSON::parse (core.getMixJson (1))[0]["alignmentGroup"], 1);
+                expect (MBoxTest::waitUntil ([&]
+                {
+                    const auto info = core.getLatency();
+                    return ! core.getTransportInfo().m_loading && info.m_liveInputs.size() == 1 && info.m_liveInputs[0].m_alignmentGroup == 1;
+                }));
+
+                expect (core.setLiveLatencyWarning (32).wasOk());
+                core.removeEventListener (listener);
+                expect (core.removePlaylist ("Latency").wasOk());
+            }
+
             beginTest ("Removing the selected song selects one that stays");
             {
                 expect (core.addPlaylist ("Order").wasOk());
@@ -429,6 +653,95 @@ public:
             core.reset();
             expectLessThan (juce::Time::getMillisecondCounterHiRes() - start, 5000.0);
         }
+
+        beginTest ("Destroying the library while MIDI and DMX tracks play doesn't crash");
+        {
+            MBoxTest::TemporaryDirectory showTemp;
+            auto showOptions = options;
+            showOptions.m_dataDirectory = showTemp.m_directory.getFullPathName().toStdString();
+            auto core = std::make_unique<MBoxCoreAudio> (showOptions);
+            expect (core->getInitialisationResult().wasOk(), core->getInitialisationResult().m_message);
+
+            expect (core->addPlaylist ("Show").wasOk());
+            expect (core->addSong ("Show", "Song").wasOk());
+            auto* song = core->getSongInstance ("Show", "Song");
+
+            auto midi = std::make_unique<MBoxMidiTrack> (0, "Keys");
+            midi->setMidiOutput ("No such device");
+
+            for (int bar = 1; bar <= 8; ++bar)
+            {
+                expect (midi->addEvent ({ bar, 1, 1, 0 }, juce::MidiMessage::noteOn (1, 60, (std::uint8_t) 100)).wasOk());
+                expect (midi->addEvent ({ bar, 3, 1, 0 }, juce::MidiMessage::noteOff (1, 60)).wasOk());
+                expect (midi->addEvent ({ bar, 2, 1, 0 }, juce::MidiMessage::controllerEvent (1, 7, bar * 10)).wasOk());
+            }
+
+            expect (song->addTrack (std::move (midi)).wasOk());
+
+            auto dmx = std::make_unique<MBoxDMXTrack> (0, "Lights");
+            MBoxDmxCue cue;
+            cue.m_start = { 1, 1, 1, 0 };
+            cue.m_end = { 1, 1, 1, 0 };
+            cue.m_universe = 1;
+            cue.m_channel = 4;
+            cue.m_startValue = 0;
+            cue.m_endValue = 99;
+            expect (dmx->addCue (cue).wasOk());
+            cue.m_start = { 2, 1, 1, 0 };
+            cue.m_end = { 4, 1, 1, 0 };
+            cue.m_channel = 5;
+            cue.m_endValue = 255;
+            expect (dmx->addCue (cue).wasOk());
+            expect (song->addTrack (std::move (dmx)).wasOk());
+            expect (core->songChanged ("Show", "Song").wasOk());
+
+            expect (core->selectSong ("Show", "Song").wasOk());
+            expect (MBoxTest::waitUntil ([&] { return ! core->getTransportInfo().m_loading && core->getTransportInfo().m_song == "Song"; }),
+                    "loading " + juce::String ((int) core->getTransportInfo().m_loading) + ", song " + core->getTransportInfo().m_song
+                        + ", playlist " + core->getTransportInfo().m_playlist);
+            expect (core->playFrom ("1.1.1.0").wasOk());
+            expect (MBoxTest::waitUntil ([&] { return core->getTransportInfo().m_state == "playing" && core->getDmxUniverse (1)[3] == 99; }, 3000));
+
+            // While the MIDI and DMX threads read the renderer
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            core.reset();
+            expectLessThan (juce::Time::getMillisecondCounterHiRes() - start, 5000.0);
+        }
+        beginTest ("Destroying the library while a playlist decodes its WAVs is quick and safe");
+        {
+            MBoxTest::TemporaryDirectory loadTemp;
+            auto loadOptions = options;
+            loadOptions.m_dataDirectory = loadTemp.m_directory.getFullPathName().toStdString();
+            auto core = std::make_unique<MBoxCoreAudio> (loadOptions);
+            expect (core->getInitialisationResult().wasOk(), core->getInitialisationResult().m_message);
+
+            expect (core->addPlaylist ("Long").wasOk());
+            expect (core->addSong ("Long", "Song").wasOk());
+            auto* song = core->getSongInstance ("Long", "Song");
+            constexpr std::int64_t frames = 30 * 44100;
+
+            for (int i = 0; i < 4; ++i)
+            {
+                const auto file = loadTemp.m_directory.getChildFile ("stem" + juce::String (i) + ".wav");
+                expect (MBoxTest::writeWav (file, frames, [i] (auto) { return std::pair { 0.1f * (float) (i + 1), -0.1f }; }).wasOk());
+                auto track = std::make_unique<MBoxAudioTrack> (0, "Stem " + juce::String (i));
+                track->setFilename (file, frames);
+                expect (song->addTrack (std::move (track)).wasOk());
+            }
+
+            expect (core->songChanged ("Long", "Song").wasOk());
+            expect (core->selectSong ("Long", "Song").wasOk());
+            juce::Thread::sleep (20);
+            expect (core->getTransportInfo().m_loading);
+
+            // Not quit(): it stops JUCE's message loop for good (no message can be posted after
+            // it), which would break every later test in this process. Destruction is what quit
+            // leads to in the apps.
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            core.reset();
+            expectLessThan (juce::Time::getMillisecondCounterHiRes() - start, 5000.0);
+        }
+
     }
 };
 

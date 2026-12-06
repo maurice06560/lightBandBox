@@ -193,6 +193,7 @@ void MBoxPlaylist::syncPlayerTracks (const MBoxPlaylistTrack& player)
             track->setPhysicalInput (player.m_physicalInput);
             track->setDIOutput (player.m_DIOutput);
             track->setMonitored (player.m_monitored);
+            track->setAlignmentGroup (player.m_alignmentGroup);
             track->setInstrumentType (player.m_instrumentType);
         }
     }
@@ -227,6 +228,7 @@ juce::Result MBoxPlaylist::addPlayer (const MBoxPlaylistTrack& settings, int* ne
     player.m_id = m_nextPlayerId++;
     player.m_physicalInput = juce::jmax (0, player.m_physicalInput);
     player.m_DIOutput = juce::jmax (-1, player.m_DIOutput);
+    player.m_alignmentGroup = juce::jlimit (0, maxAlignmentGroups, player.m_alignmentGroup);
 
     for (const auto& song : m_songs)
     {
@@ -316,6 +318,21 @@ juce::Result MBoxPlaylist::setPlayerMonitored (int playerId, bool monitored)
     return juce::Result::ok();
 }
 
+juce::Result MBoxPlaylist::setPlayerAlignmentGroup (int playerId, int group)
+{
+    auto* player = findPlayer (playerId);
+
+    if (player == nullptr)
+        return juce::Result::fail ("No player " + juce::String (playerId) + " in playlist " + m_name);
+
+    if (group < 0 || group > maxAlignmentGroups)
+        return juce::Result::fail ("Invalid alignment group " + juce::String (group) + " (0 to " + juce::String (maxAlignmentGroups) + ")");
+
+    player->m_alignmentGroup = group;
+    syncPlayerTracks (*player);
+    return juce::Result::ok();
+}
+
 juce::Result MBoxPlaylist::setPlayerInstrument (int playerId, MBoxInstrumentType type)
 {
     auto* player = findPlayer (playerId);
@@ -377,6 +394,7 @@ juce::Result MBoxPlaylist::applySongEdit (MBoxSong& song, bool& playersChanged, 
         player->m_physicalInput = physical->getPhysicalInput();
         player->m_DIOutput = physical->getDIOutput();
         player->m_monitored = physical->isMonitored();
+        player->m_alignmentGroup = physical->getAlignmentGroup();
         player->m_instrumentType = physical->getInstrumentType();
         syncPlayerTracks (*player);
     }
@@ -398,6 +416,7 @@ juce::Result MBoxPlaylist::applySongEdit (MBoxSong& song, bool& playersChanged, 
         player.m_physicalInput = physical->getPhysicalInput();
         player.m_DIOutput = physical->getDIOutput();
         player.m_monitored = physical->isMonitored();
+        player.m_alignmentGroup = physical->getAlignmentGroup();
         player.m_instrumentType = physical->getInstrumentType();
         physical->setPlayerId (player.m_id);
 
@@ -505,6 +524,7 @@ void MBoxPlaylist::normalisePlayers()
             player.m_physicalInput = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getPhysicalInput(); }, "input");
             player.m_DIOutput = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getDIOutput(); }, "DI output");
             player.m_monitored = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->isMonitored(); }, "monitoring");
+            player.m_alignmentGroup = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getAlignmentGroup(); }, "alignment group");
             player.m_instrumentType = mostCommon (group, [] (MBoxPhysicalTrack* t) { return t->getInstrumentType(); }, "instrument");
         }
 

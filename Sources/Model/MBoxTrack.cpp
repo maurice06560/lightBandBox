@@ -75,6 +75,7 @@ void MBoxPhysicalTrack::setPhysicalInput (const int physicalInput)  { m_physical
 int MBoxPhysicalTrack::getPhysicalInput() const                     { return m_physicalInput; }
 void MBoxPhysicalTrack::setDIOutput (const int DIOutput)            { m_DIOutput = juce::jmax (-1, DIOutput); }
 int MBoxPhysicalTrack::getDIOutput() const                          { return m_DIOutput; }
+void MBoxPhysicalTrack::setAlignmentGroup (int group) noexcept      { m_alignmentGroup = juce::jlimit (0, maxAlignmentGroups, group); }
 
 void MBoxPhysicalTrack::setBankSlotChange (const Bar& position, const MBoxSlotRef& slot)
 {

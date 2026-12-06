@@ -48,6 +48,15 @@ public:
     void setClickOn (bool on) noexcept      { m_clickSend.m_on = on; }
     bool isClickOn() const noexcept         { return m_clickSend.m_on; }
 
+    // Whether the live inputs bypass the master chain (off by default). For a monitor (in-ear)
+    // mix with a latent master (a limiter's look-ahead, a linear-phase EQ): the master chain
+    // then processes the recorded material (WAVs, clicks, the metronome) only, and the live
+    // inputs join after it, so they get none of its latency and none of its processing. They
+    // still get the bus's master volume and balance. Recorded material stays on the transport
+    // position. Applied live with a 10 ms crossfade (MBoxCoreAudio::setLiveBypassesMaster).
+    void setLiveBypassesMaster (bool bypass) noexcept  { m_liveBypassesMaster = bypass; }
+    bool doesLiveBypassMaster() const noexcept         { return m_liveBypassesMaster; }
+
     std::vector<MBoxEffect>& getMasterEffectChain() noexcept              { return m_masterEffectChain; }
     const std::vector<MBoxEffect>& getMasterEffectChain() const noexcept  { return m_masterEffectChain; }
 
@@ -59,11 +68,12 @@ private:
     double m_masterBalance { 0.0 };
     std::pair<int, int> m_outputs { 0, 1 };
     MBoxClickSend m_clickSend;
+    bool m_liveBypassesMaster { false };
 };
 
 //==============================================================================
 // The audio device to open. Empty names mean the system's default device. A buffer size of
-// 0 means the preferred size (32 samples where the device supports it).
+// 0 means the preferred size (64 samples where the device supports it).
 //==============================================================================
 struct MBoxDeviceSettings
 {
@@ -97,20 +107,26 @@ struct MBoxRig
     MBoxDeviceSettings m_device;
     MBoxDmxSettings m_dmx;
 
-    // The insert latency budget, in samples (0 to maxInsertLatencyBudget): the least latency
-    // every playlist's track inserts are padded to. Adding or changing an insert whose chain
-    // fits in it rebuilds only its song; a longer chain rebuilds the whole playlist. It delays
-    // every live input by that much, even with no latent plugin. 0: only what the plugins need.
+    // The insert latency budget, in samples (0 to maxInsertLatencyBudget): the least read-ahead
+    // of every playlist's recorded tracks (WAV, info...), whose inserts are padded to it.
+    // Adding or changing a recorded track's insert whose chain fits in it rebuilds only its
+    // song; a longer chain rebuilds the whole playlist. It costs live inputs nothing (they
+    // aren't padded); it only lengthens the priming after a jump by that much.
     int m_insertLatencyBudget { 0 };
     static constexpr int maxInsertLatencyBudget = 4096;
 
-    // The bank slot latency budget, in samples (0 to maxSlotLatencyBudget): the least latency
-    // every player's slot chains are padded to. When a song switches a player to a bank slot it
-    // doesn't run yet, a slot chain that fits in it is added to the running player (only its
-    // song is rebuilt); a longer one rebuilds the whole playlist. Every path (live inputs, WAVs,
-    // clicks) is delayed by that much. 0: only what the plugins need.
+    // The bank slot latency budget: no longer used. Slot chains aren't padded any more (a live
+    // input carries only its own latency), so a new slot chain never needs room and never
+    // forces a full build. Kept, saved and loaded so stored rigs keep their value.
     int m_slotLatencyBudget { 0 };
     static constexpr int maxSlotLatencyBudget = 4096;
+
+    // The live latency warning threshold, in samples (0 disables the warnings, at most
+    // maxLiveLatencyWarning): a plugin chain on a live path (a bank slot chain a live input
+    // uses, a physical track's inserts, the master chain of a bus with live inputs that don't
+    // bypass it) whose latency exceeds it is reported (MBoxLatencyInfo::m_warnings) and logged.
+    int m_liveLatencyWarningSamples { 32 };
+    static constexpr int maxLiveLatencyWarning = 4096;
 };
 
 // Converts between a volume in dB and a linear gain. Volumes at or below minVolumeDb are silent.

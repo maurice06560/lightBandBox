@@ -8,12 +8,14 @@
     buffer size is chosen here too: smaller means less latency for live inputs, and more CPU load.
     The choice is saved in rig.json and reopened at the next launch.
 
-    Insert budget: the least latency the track inserts are padded to (MBoxRig::m_insertLatencyBudget).
-    With room for a latent plugin, adding or changing an insert rebuilds only its song, not the
-    whole playlist; every live input is delayed by that much.
-    Bankslot budget: the same for the players' bankslot chains (MBoxRig::m_slotLatencyBudget), so
-    switching a player to a bankslot it doesn't use yet, with a latent plugin, rebuilds only its
-    song; everything is delayed by that much.
+    Insert budget: the least read-ahead of the recorded tracks (MBoxRig::m_insertLatencyBudget):
+    their inserts are padded to it. With room for a latent plugin, adding or changing such an
+    insert rebuilds only its song, not the whole playlist. It costs live inputs nothing. (The
+    rig's bankslot budget no longer means anything, as live chains aren't padded: not shown.)
+
+    Warn above: the live latency warning threshold (MBoxRig::m_liveLatencyWarningSamples): a
+    plugin chain on a live path (a bank slot, a live track's inserts, a master the live inputs
+    go through) with more latency is highlighted where it is shown. Changing it rebuilds nothing.
 
     Underneath, where the DMX tracks' lights go (an Art-Net address) and whether they black out
     when the transport stops.
@@ -46,8 +48,8 @@ private:
     juce::ComboBox m_buffer;
     ui::Label m_budgetCaption { "Inserts", ui::Label::Style::Caption };
     juce::ComboBox m_budget;
-    ui::Label m_slotBudgetCaption { "Bankslots", ui::Label::Style::Caption };
-    juce::ComboBox m_slotBudget;
+    ui::Label m_warningCaption { "Warn above", ui::Label::Style::Caption };
+    juce::ComboBox m_warning;
 
     // Fills a budget box with the usual sizes (and value, when off the list), each with its duration
     static void fillBudgets (juce::ComboBox& box, int value, double sampleRate);

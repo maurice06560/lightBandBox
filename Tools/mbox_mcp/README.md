@@ -10,6 +10,18 @@ Lets an AI agent drive the rack through the Model Context Protocol (stdio).
   rack method, with the same name and params, plus `getRecentEvents` and `waitForEvent` for
   the events the rack pushes.
 
+To validate a buffer size or the latency: `getPerformance` (callback timing, load, overruns,
+xruns, the actual buffer size and the driver's latencies; also pushed as `performance` events
+about once a second) and `measureLoopbackLatency` (patch an output to an input with a cable,
+stop the transport, call it, then `waitForEvent` with `["loopbackResult"]`).
+
+For the latency policy: `getLatency` (every live input's latency per bus, what makes it up, and
+the warnings: plugin chains on a live path above the threshold; also pushed as `latency` events
+when a figure changes), `setLiveLatencyWarning` (the threshold), `setLiveBypassesMaster` (a bus's
+live inputs skip its latent master: none of its latency, none of its processing),
+`setTrackAlignmentGroup` (live inputs kept phase-aligned with each other), and `getEffects`,
+which also gives each plugin's and the chain's latency.
+
 ## Setup
 
 ```sh

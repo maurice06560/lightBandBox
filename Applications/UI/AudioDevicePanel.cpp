@@ -92,7 +92,7 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
     addAndMakeVisible (m_panel);
 
     for (auto* c : std::initializer_list<juce::Component*> { &m_outputCaption, &m_output, &m_inputCaption, &m_input, &m_bufferCaption,
-                                                              &m_buffer, &m_budgetCaption, &m_budget, &m_slotBudgetCaption, &m_slotBudget, &m_details, &m_listHeading, &m_listViewport, &m_rescan,
+                                                              &m_buffer, &m_budgetCaption, &m_budget, &m_warningCaption, &m_warning, &m_details, &m_listHeading, &m_listViewport, &m_rescan,
                                                               &m_dmxHeading, &m_artNetCaption, &m_artNet, &m_blackout })
         m_panel.addAndMakeVisible (c);
 
@@ -128,9 +128,9 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
         refresh();
     };
 
-    m_budget.setTooltip ("Latency budget of the track inserts. Room for a latent plugin (a limiter, a look-ahead "
-                         "compressor) means adding or changing an insert rebuilds only its song, not the whole playlist. "
-                         "Every live input is delayed by that much.");
+    m_budget.setTooltip ("Read-ahead budget of the WAV and cue tracks' inserts. Room for a latent plugin (a limiter, a "
+                         "look-ahead compressor) means adding or changing such an insert rebuilds only its song, not the "
+                         "whole playlist. It costs no live latency: recorded tracks are read that much earlier.");
     m_budget.onChange = [this]
     {
         const auto budget = m_budget.getSelectedId() - 1;   // ids are budget + 1: 0 can't be an id
@@ -144,19 +144,21 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
         refresh();
     };
 
-    m_slotBudget.setTooltip ("Latency budget of the bankslot chains. Room for a latent plugin means switching a player to a "
-                             "bankslot it doesn't use yet rebuilds only its song, not the whole playlist. "
-                             "Everything (live inputs, WAVs, clicks) is delayed by that much.");
-    m_slotBudget.onChange = [this]
+    m_warning.setTooltip ("Live latency warning: a plugin chain a live input goes through (a bankslot, a live track's "
+                          "inserts, a master it doesn't bypass) with more latency than this is shown in orange. "
+                          "Every such plugin delays what the musician hears.");
+    m_warning.onChange = [this]
     {
-        const auto budget = m_slotBudget.getSelectedId() - 1;   // ids are budget + 1
+        const auto threshold = m_warning.getSelectedId() - 1;   // ids are threshold + 1
+        auto& core = m_session.getCore();
 
-        if (budget < 0 || budget == m_session.getRig().m_slotLatencyBudget)
+        if (threshold < 0 || threshold == core.getLiveLatencyWarning())
             return;
 
-        m_session.editRig ([budget] (MBoxRig& rig) { rig.m_slotLatencyBudget = budget; return juce::Result::ok(); },
-                           budget == 0 ? juce::String ("No bankslot latency budget")
-                                       : "Bankslot latency budget " + juce::String (budget) + " samples");
+        const auto result = core.setLiveLatencyWarning (threshold);
+        m_session.report (result.wasOk() ? juce::Result::ok() : juce::Result::fail (juce::String (result.m_message)),
+                          threshold == 0 ? juce::String ("No live latency warnings")
+                                         : "Live latency warnings above " + juce::String (threshold) + " samples");
         refresh();
     };
 
@@ -180,7 +182,7 @@ AudioDevicePanel::AudioDevicePanel (Session& session) : m_session (session)
         refresh();
     };
     m_session.addListener (this);
-    setSize (580, 694);
+    setSize (580, 728);
     refresh();
 }
 
@@ -197,7 +199,6 @@ void AudioDevicePanel::sessionChanged()
     m_list->setAlpha (unlocked ? 1.0f : 0.45f);   // greyed while playback locks device changes
     m_buffer.setEnabled (unlocked);
     m_budget.setEnabled (unlocked);
-    m_slotBudget.setEnabled (unlocked);
     m_artNet.setEnabled (unlocked);
     m_blackout.setEnabled (unlocked);
     m_listHeading.setText (unlocked ? "Available devices: click one to use it" : "Available devices: stop playback to switch",
@@ -226,7 +227,24 @@ void AudioDevicePanel::refresh()
     m_buffer.setSelectedId (current.m_bufferSize, juce::dontSendNotification);
 
     fillBudgets (m_budget, m_session.getRig().m_insertLatencyBudget, rate);
-    fillBudgets (m_slotBudget, m_session.getRig().m_slotLatencyBudget, rate);
+
+    // The warning thresholds, with what they last; a saved value off the list is shown too
+    {
+        const auto value = core.getLiveLatencyWarning();
+        std::vector<int> thresholds { 0, 16, 32, 64, 128, 256 };
+
+        if (std::find (thresholds.begin(), thresholds.end(), value) == thresholds.end())
+            thresholds.insert (std::upper_bound (thresholds.begin(), thresholds.end(), value), value);
+
+        m_warning.clear (juce::dontSendNotification);
+
+        for (auto size : thresholds)
+            m_warning.addItem (size == 0 ? juce::String ("Off")
+                                         : juce::String (size) + " samples  (" + juce::String (1000.0 * size / rate, 1) + " ms)",
+                               size + 1);
+
+        m_warning.setSelectedId (value + 1, juce::dontSendNotification);
+    }
 
     const auto& dmx = m_session.getRig().m_dmx;
     m_artNet.setText (dmx.m_artNetAddress.isEmpty() ? juce::String ("Off") : dmx.m_artNetAddress, juce::dontSendNotification);
@@ -288,8 +306,8 @@ void AudioDevicePanel::resized()
 
     {
         auto row = area.removeFromTop (28);
-        m_slotBudgetCaption.setBounds (row.removeFromLeft (70));
-        m_slotBudget.setBounds (row.removeFromLeft (220));
+        m_warningCaption.setBounds (row.removeFromLeft (70));
+        m_warning.setBounds (row.removeFromLeft (220));
         area.removeFromTop (6);
     }
 

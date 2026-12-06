@@ -24,6 +24,11 @@ struct MBoxPlaylistTrack
     int m_DIOutput { -1 };
     bool m_monitored { false };
     MBoxInstrumentType m_instrumentType { MBoxInstrumentType::Unknown };
+    // Alignment group (0 = none, 1 to maxAlignmentGroups): the live inputs of one group stay
+    // sample-aligned with each other on every bus whatever their plugins (two microphones on
+    // one source, a DI and a microphone): each member's path is padded to the group's longest
+    // slot chain plus inserts (see padPlaylistPlayer). Members get that extra latency.
+    int m_alignmentGroup { 0 };
 };
 
 //==============================================================================
@@ -33,7 +38,8 @@ struct MBoxPlaylistTrack
 // It also owns the players (MBoxPlaylistTrack). Invariant, kept by the methods: every song has
 // exactly one physical track per player (its m_playerId), with the player's name, input, DI
 // output, monitoring and instrument, and no other physical track. Players aren't stored on
-// their own: loading rebuilds them from the songs' physical tracks (see addSong).
+// their own: loading rebuilds them from the songs' physical tracks (see addSong). The same goes
+// for their alignment group.
 //==============================================================================
 class MBoxPlaylist
 {
@@ -87,6 +93,7 @@ public:
     juce::Result setPlayerDIOutput (int playerId, int output);  // 0-based, -1 for none
     juce::Result setPlayerMonitored (int playerId, bool monitored);
     juce::Result setPlayerInstrument (int playerId, MBoxInstrumentType type);
+    juce::Result setPlayerAlignmentGroup (int playerId, int group);  // 0 (none) to maxAlignmentGroups
 
     // After one of its songs was edited directly (MBoxCoreAudio::songChanged): an edit of a
     // physical track applies to the whole playlist. A physical track without a player becomes

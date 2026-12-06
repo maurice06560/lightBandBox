@@ -83,7 +83,9 @@ private:
 };
 
 //==============================================================================
-/** The selected slot's effects, in processing order. Double-click one to open its window. */
+/** The selected slot's effects, in processing order. Double-click one to open its window. A
+    running plugin with latency shows it on the right, in the warning colour when the chain is a
+    live latency offender. */
 class BanksEditor::ChainList final : public juce::Component
 {
 public:
@@ -107,6 +109,10 @@ public:
             return;
         }
 
+        auto& core = m_owner.m_session.getCore();
+        const auto target = m_owner.slotTarget();
+        const auto offender = core.getEffectChainLatency (target).m_warning;
+
         for (int index = 0; index < (int) chain.size(); ++index)
         {
             const auto& effect = chain[(size_t) index];
@@ -117,11 +123,21 @@ public:
                                                      selected ? palette.accent.darker (0.3f) : palette.capBottom, 0.0f, row.getBottom(), false));
             g.fillRoundedRectangle (row, 5.0f);
 
+            auto text = row.reduced (12.0f, 0.0f);
+            const auto plugins = core.getRunningPlugins (target, index);
+
+            if (const auto latency = plugins.empty() || plugins.front() == nullptr ? 0 : plugins.front()->getLatencySamples(); latency > 0)
+            {
+                g.setColour (offender ? palette.accentWarm.brighter (0.2f) : (selected ? palette.textOnAccent : palette.textDim.brighter (0.2f)));
+                g.setFont (ui::LookAndFeel::makeFont (11.5f));
+                g.drawText (juce::String (latency) + " smp", text.removeFromRight (70.0f), juce::Justification::centredRight, false);
+            }
+
             g.setColour ((selected ? palette.textOnAccent : palette.text.brighter (0.3f)).withMultipliedAlpha (effect.m_bypassed ? 0.5f : 1.0f));
             g.setFont (ui::LookAndFeel::makeFont (13.0f, true));
             g.drawText (juce::String (index + 1) + ".  " + effect.m_name + "  (" + PluginMenu::formatLabel (effect.m_format) + ")"
                             + (effect.m_bypassed ? "   bypassed" : ""),
-                        row.reduced (12.0f, 0.0f), juce::Justification::centredLeft, true);
+                        text, juce::Justification::centredLeft, true);
         }
     }
 
@@ -279,8 +295,44 @@ void BanksEditor::sessionChanged()
                                             : juce::String(),
                           juce::dontSendNotification);
 
+    updateChainHeading();
     m_slotList->repaint();
     m_chainList->repaint();
+}
+
+// The chain's latency, while it runs; in the warning colour when a live input hears it late
+void BanksEditor::updateChainHeading()
+{
+    const auto latency = m_session.getCore().getEffectChainLatency (slotTarget());
+    auto text = juce::String ("Effect chain (signal flows top to bottom)");
+
+    if (latency.m_running)
+        text << ", latency " << latency.m_latencySamples << " samples"
+             << (latency.m_warning ? ": above the live latency warning" : "");
+
+    m_chainHeading.setText (text, juce::dontSendNotification);
+    m_chainHeading.setStyle (ui::Label::Style::Heading);   // the theme's colour back
+
+    if (latency.m_warning)
+        m_chainHeading.setColour (juce::Label::textColourId, ui::getTheme (*this).getPalette().accentWarm);
+    m_chainHeading.setTooltip (latency.m_warning ? "A live input playing this bankslot is delayed by its plugins' latency, "
+                                                   "more than the live latency warning set in Audio device"
+                                                 : juce::String());
+}
+
+void BanksEditor::sessionLatencyChanged()
+{
+    updateChainHeading();
+    m_chainList->repaint();
+}
+
+MBoxEffectTarget BanksEditor::slotTarget() const
+{
+    MBoxEffectTarget target;
+    target.m_kind = MBoxEffectTarget::Kind::Slot;
+    target.m_bank = m_selected.m_bank;
+    target.m_slot = m_selected.m_slot;
+    return target;
 }
 
 //==============================================================================

@@ -9,6 +9,36 @@ option(MBOX_BUILD_TESTS "Build the MBoxCoreTests unit test runner" ON)
 option(MBOX_BUILD_RACK "Build the headless Rack application (links the MBoxCore shared library)" ON)
 option(MBOX_BUILD_UI "Build the OneBoxBand JUCE UI application (compiles the library in)" ON)
 set(MBOX_ASIO_SDK_DIR "" CACHE PATH "Windows only: the Steinberg ASIO SDK folder (the one containing common/iasiodrv.h)")
+set(MBOX_SANITIZE "" CACHE STRING "Builds the test runner with a sanitizer: empty (none), address, thread or realtime (Clang 20+)")
+set_property(CACHE MBOX_SANITIZE PROPERTY STRINGS "" address thread realtime)
+
+#===============================================================================
+# Sanitizers (MBOX_SANITIZE), for the test runner and everything compiled into it (not the
+# prebuilt SQLite static library, which MBoxCore shares). Use a
+# separate build directory per sanitizer. realtime is Clang's RealtimeSanitizer: it reports
+# allocations, locks and system calls inside functions marked MBOX_NONBLOCKING
+# (Sources/MBoxRealtime.h); Apple Clang doesn't have it (use Homebrew's LLVM, for example).
+#===============================================================================
+set(MBOX_SANITIZE_FLAGS "")
+
+if(MBOX_SANITIZE)
+    if(NOT MBOX_SANITIZE MATCHES "^(address|thread|realtime)$")
+        message(FATAL_ERROR "MBOX_SANITIZE must be empty, address, thread or realtime (not '${MBOX_SANITIZE}')")
+    endif()
+
+    include(CheckCXXCompilerFlag)
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=${MBOX_SANITIZE}")
+    check_cxx_compiler_flag("-fsanitize=${MBOX_SANITIZE}" MBOX_HAS_SANITIZER_${MBOX_SANITIZE})
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+
+    if(NOT MBOX_HAS_SANITIZER_${MBOX_SANITIZE})
+        message(FATAL_ERROR "The compiler (${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}) doesn't support "
+                            "-fsanitize=${MBOX_SANITIZE}. The realtime sanitizer needs Clang 20 or later, which Apple "
+                            "Clang isn't: configure with -DCMAKE_CXX_COMPILER=<LLVM clang++> (and CMAKE_C_COMPILER).")
+    endif()
+
+    set(MBOX_SANITIZE_FLAGS -fsanitize=${MBOX_SANITIZE} -fno-omit-frame-pointer -g)
+endif()
 
 add_subdirectory(JUCE)
 
@@ -55,7 +85,10 @@ target_sources(MBoxCoreSources
         Sources/Audio/MBoxAudioEngine.cpp
         Sources/Audio/MBoxClickSynth.cpp
         Sources/Audio/MBoxDmxSender.cpp
+        Sources/Audio/MBoxLivePool.cpp
+        Sources/Audio/MBoxLoopbackProbe.cpp
         Sources/Audio/MBoxMidiSender.cpp
+        Sources/Audio/MBoxPreRenderer.cpp
         Sources/Audio/MBoxRenderer.cpp
         Sources/Audio/MBoxSongPlayer.cpp
         Sources/Audio/MBoxTuner.cpp
@@ -162,9 +195,13 @@ if(MBOX_BUILD_TESTS)
             Tests/MBoxAnalysisDspTests.cpp
             Tests/MBoxAnalysisEngineTests.cpp
             Tests/MBoxAnalysisProtocolTests.cpp
+            Tests/MBoxRenderPathTests.cpp
             Tests/MBoxCoreFeatureTests.cpp
+            Tests/MBoxLivePoolTests.cpp
             Tests/MBoxMidiDmxTests.cpp
             Tests/MBoxModelTests.cpp
+            Tests/MBoxPerformanceTests.cpp
+            Tests/MBoxPreRenderTests.cpp
             Tests/MBoxPluginScannerTests.cpp
             Tests/MBoxRendererTests.cpp
             Tests/MBoxServerTests.cpp
@@ -187,6 +224,18 @@ if(MBOX_BUILD_TESTS)
             MBoxCoreEmbedded
             juce::juce_recommended_config_flags
             juce::juce_recommended_warning_flags)
+
+    if(MBOX_SANITIZE_FLAGS)
+        target_compile_options(MBoxCoreTests PRIVATE ${MBOX_SANITIZE_FLAGS})
+        target_link_options(MBoxCoreTests PRIVATE -fsanitize=${MBOX_SANITIZE})
+
+        # The audio callbacks get [[clang::nonblocking]] (MBoxRealtime.h); the compile-time
+        # effect analysis would flag every unannotated call, so only the runtime checks run
+        if(MBOX_SANITIZE STREQUAL "realtime")
+            target_compile_definitions(MBoxCoreTests PRIVATE MBOX_REALTIME_SANITIZER=1)
+            target_compile_options(MBoxCoreTests PRIVATE -Wno-function-effects)
+        endif()
+    endif()
 
     add_test(NAME MBoxCoreTests COMMAND MBoxCoreTests)
 endif()

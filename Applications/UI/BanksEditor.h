@@ -10,6 +10,8 @@
     A plugin opens in its own window: the running instance when the loaded playlist uses the
     slot (heard at once), an instance of its own otherwise; its settings are saved with the banks.
     The chains and names don't change while a song plays or is paused; plugin windows still work.
+    While the slot runs, its chain's latency is shown (with each latent plugin's), in the warning
+    colour when it exceeds the rig's live latency warning.
 */
 class BanksEditor final : public juce::Component,
                           private Session::Listener
@@ -28,6 +30,9 @@ private:
 
     void sessionChanged() override;
     void sessionMixChanged() override {}
+    void sessionLatencyChanged() override;
+    void updateChainHeading();
+    MBoxEffectTarget slotTarget() const;
 
     MBoxBankSlot& slot();
     const MBoxEffect* selectedEffect();

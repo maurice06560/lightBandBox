@@ -94,10 +94,10 @@ fixed buffers, no containers grown); benchmarks with real plugin loads on the ra
 | Physical tracks may be mono or stereo | Physical tracks are **mono** (`m_physicalInput`, one channel). WAVs and buses are stereo. | Stereo analysis on a physical tap reports `NotApplicable` (spec §20.6). Overheads on two mono inputs are two taps; a stereo pair analysis is a cross-track analysis (phase 6). |
 | Transport with tick/sample conversion, tempo map (§6.2) | `MBoxTimeline` (immutable, shareable with the audio thread): `Bar` ↔ ticks (960 PPQ) ↔ seconds ↔ frames, variable tempo and signature. Positions in the API are `"bar.beat.division.tick"` strings. | Reused as is. The range is stored as `Bar` positions (like the locators) and snapshotted as ticks and frames per session (§3.3). |
 | Transport "stop returns to the analysis start" (§6.1) | `MBoxRenderer` transport: **Stopped always means "at the left locator"**; Paused holds the position. Commands go through a lock-free FIFO; the renderer already splits a chunk at the exact song-end frame (`processChunk`). | New renderer command for analysis playback with an exact end frame enforced on the audio thread (§4.4). The end state is **Paused at the analysis start** (decision D2). |
-| Plugin latency compensation (§20.1) | Every path is padded to `MBoxPlaylistPlayer::m_totalLatency`; live slot chains to `m_maxSlotLatency`. What is heard lags the render position by `m_totalLatency`. | Each tap gets a fixed **latency offset** from render frame to song frame (§4.3), so all taps are measured on the same song range. |
+| Plugin latency compensation (§20.1) | Recorded material is read ahead (`MBoxPlaylistPlayer::m_recordedReadAhead` + `m_maxMasterLatency`) so it is heard at the transport position; live inputs carry only their own chains' latency. | Each tap gets a fixed **latency offset** from render frame to song frame (§4.3), so all taps are measured on the same song range. |
 | "Audio graph revision" (§7.11) | Each published player has `m_generation`; structural changes go through `songChanged` / `rigChanged` / `banksChanged` → rebuild + atomic swap + `collectGarbage()`. | `audioGraphRevision` = the player generation. Structural changes are rejected while a session is active (§4.6). |
 | Audio thread rules | CLAUDE.md: nothing on the audio thread allocates, locks or logs. Existing SPSC patterns: `juce::AbstractFifo` (commands, tuner, MIDI), triple buffer (DMX), atomic pointer + generation (players). | Capture buffers use `juce::AbstractFifo`; the capture plan is published like a player (§4.1). |
-| Audio block 32 samples (§4.5) | Device buffer preferred 32; the renderer works in chunks of ≤ 256 frames (`maxChunkSize`) and splits further at song events. | Taps receive variable-length segments; nothing assumes 32. |
+| Audio block 32 samples (§4.5) | Device buffer preferred 64 (32 where saved in the rig); the renderer works in chunks of ≤ 256 frames (`maxChunkSize`) and splits further at song events. | Taps receive variable-length segments; nothing assumes 32. |
 | TCP fixed-size fields `char parameters[32][32]` (§17) | **Not the case.** The protocol is newline-delimited JSON (JSON-RPC style), `protocolVersion` 1, **max 65 536 bytes per message**, events broadcast to every client. | No protocol redesign. Large results use pagination, filters and base64 float32 spectra so every response stays under the limit (§10.3). |
 | Effects API (§18) | `getEffects`, `getEffectParameters`, `setEffectParameter`, `setEffectBypass`, by **0-based index** on a target (`slot`, `insert {bus, track}`, `master {bus}`). Parameters: `{id, name, value 0..1}`. Structural edits only through the model + `songChanged`/`rigChanged` (UI). | Add stable effect instance ids, insert add/remove/move, batched parameters, richer metadata, presets (§11). |
 | LUFS, FFT, oversampling | No DSP of this kind yet (`juce_dsp` isn't linked; `Applications/UI/LoudnessMeterView.h` is a display with no meter behind it; the bank-slot loudness meter is "postponed" in `ImplementationPlan.md`). | Add `juce::juce_dsp` to `MBoxCoreSources` (FFT, `dsp::Oversampling`, IIR). The LUFS algorithm also serves the postponed loudness meter and `Docs/autoMix.md`. |
@@ -329,17 +329,21 @@ lookup, no branch cost when analysis is off (the plan pointer is null).
 
 ### 4.3 Timing: render frame → song frame
 
-The renderer's `m_position` is the render frame; what is heard is `m_position - totalLatency`.
+The renderer's `m_position` is what is heard. Recorded sources are read `D = R + Mmax` frames
+ahead (R: `m_recordedReadAhead`, Mmax: `m_maxMasterLatency`); the renderer captures the recorded
+points with `p - primeRemaining` (the position that maps to them while it primes after a jump),
+and doesn't capture the live points and masters while priming.
 Each tap gets a constant offset at session start so all taps are gated on the **same song range**
 `[startFrame, endFrame)` (spec §6.2, §20.1):
 
 | Point | Song frame of the sample rendered at `p` |
 |---|---|
-| `wavSource` | `p` |
-| `postTrackInserts` (WAV), `postMasterInserts` | `p - totalLatency` |
-| `diInput` | `p - totalLatency` (the musician plays along with what they hear) |
-| `postBankSlot` | `p - totalLatency - maxSlotLatency` |
-| `postTrackInserts` (physical) | `p - 2 × totalLatency` |
+| `wavSource` | `p + D` (offset `-D`) |
+| `postTrackInserts` (WAV) | `p + Mmax` (offset `-Mmax`) |
+| `postMasterInserts` | `p` (recorded material; live inputs lag by their own chains; on a bus whose live inputs bypass its master, they are captured after joining behind it, without its latency) |
+| `diInput` | `p` (the musician plays along with what they hear) |
+| `postBankSlot` | `p - slot` (the slot chain in use at the analysis start, its alignment group padding included) |
+| `postTrackInserts` (physical) | `p - slot - inserts on that bus` (both with their alignment group padding) |
 
 Device input/output latency is not included (decision D6). The tap stores its offset as
 `m_effectiveLatencySamples` (session tap snapshot). A block straddling a boundary is cut so only

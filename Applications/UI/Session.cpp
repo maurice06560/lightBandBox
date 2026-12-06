@@ -127,6 +127,10 @@ void Session::handleEvent (const MBoxEvent& event)
     {
         changed();
     }
+    else if (name == MBoxComAPI::Event::latency)
+    {
+        m_listeners.call ([] (Listener& l) { l.sessionLatencyChanged(); });
+    }
     else if (name == MBoxComAPI::Event::tunerChanged)
     {
         m_listeners.call ([] (Listener& l) { l.sessionTunerChanged(); });
@@ -815,6 +819,40 @@ juce::Result Session::setTrackDIOutput (int trackId, int output)
         setStatus (message);
 
     changed();
+    return result;
+}
+
+juce::Result Session::setTrackAlignmentGroup (int trackId, int group)
+{
+    const auto message = (group == 0 ? juce::String ("No alignment group") : "Alignment group " + juce::String (group))
+                       + ", in every song of the playlist";
+
+    if (! isSelectionLoaded())
+        return editSong ([&] (MBoxSong& song)
+                         {
+                             auto* physical = dynamic_cast<MBoxPhysicalTrack*> (song.getTrack (trackId));
+                             return physical != nullptr ? (physical->setAlignmentGroup (group), juce::Result::ok())
+                                                        : juce::Result::fail ("Not a physical track");
+                         },
+                         message);
+
+    const auto result = liveMix (m_core.setTrackAlignmentGroup (trackId, group));
+
+    if (result.wasOk())
+        setStatus (message + ": rebuilding");
+
+    changed();
+    return result;
+}
+
+juce::Result Session::setLiveBypassesMaster (bool bypass)
+{
+    const auto result = liveMix (m_core.setLiveBypassesMaster (m_bus, bypass));
+
+    if (result.wasOk())
+        setStatus (bypass ? "Live inputs bypass the master plugins of " + getSelectedMixBus().getName()
+                          : "Live inputs go through the master plugins of " + getSelectedMixBus().getName());
+
     return result;
 }
 

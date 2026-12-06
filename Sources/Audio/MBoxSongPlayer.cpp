@@ -63,6 +63,20 @@ MBoxSongPlayer::Track* MBoxSongPlayer::findTrack (int trackId) noexcept
     return nullptr;
 }
 
+void MBoxSongPlayer::updateLiveJobs()
+{
+    if (m_liveJobsReady)
+        return;
+
+    m_liveJobs.clear();
+
+    for (size_t i = 0; i < m_tracks.size(); ++i)
+        if (m_tracks[i].m_type == TrackType::Physical && m_tracks[i].m_strip != nullptr)
+            m_liveJobs.push_back ((int) i);
+
+    m_liveJobsReady = true;
+}
+
 //==============================================================================
 // Building
 //==============================================================================
@@ -349,6 +363,7 @@ namespace
             }
 
             const auto numChannels = track.m_type == TrackType::Audio ? 2 : 1;
+            const auto carriesAudio = track.m_type != TrackType::Midi && track.m_type != TrackType::Dmx;
             const auto* previousTrack = build.m_previous != nullptr ? const_cast<MBoxSongPlayer*> (build.m_previous)->findTrack (track.m_trackId)
                                                                     : nullptr;
 
@@ -362,7 +377,13 @@ namespace
                 const auto* trackMix = song.getTrackMix (bus, track.m_trackId);
                 track.m_insertEffects[b] = trackMix != nullptr ? trackMix->m_inserts : std::vector<MBoxEffect> {};
 
-                if (previousTrack != nullptr && samePlugins (previousTrack->m_insertEffects[b], track.m_insertEffects[b]))
+                // MIDI and DMX carry no audio: no insert chain would ever run (their mix states
+                // stay, for the solo logic)
+                if (! carriesAudio)
+                {
+                    track.m_inserts[b] = nullptr;
+                }
+                else if (previousTrack != nullptr && samePlugins (previousTrack->m_insertEffects[b], track.m_insertEffects[b]))
                 {
                     track.m_inserts[b] = previousTrack->m_inserts[b];
                 }
@@ -420,6 +441,62 @@ namespace
         return std::any_of (chains.begin(), chains.end(), [] (const auto* chain) { return latencyMoved (*chain); });
     }
 
+    // The alignment groups' padding (see padPlaylistPlayer): per group, each member's longest
+    // slot chain S_m and, per bus, the group's longest S_m + longest inserts of the member on
+    // that bus over every song. Each member's slot chains are padded to S_m, its inserts on bus
+    // b to the group's figure on b minus S_m.
+    void padAlignmentGroups (MBoxPlaylistPlayer& player)
+    {
+        std::map<int, std::vector<MBoxPlayerStrip*>> groups;
+
+        for (auto& [id, strip] : player.m_strips)
+            if (strip->m_alignmentGroup != 0)
+                groups[strip->m_alignmentGroup].push_back (strip.get());
+
+        const auto forEachInserts = [&player] (const MBoxPlayerStrip* strip, auto&& function)
+        {
+            for (auto& song : player.m_songs)
+                for (auto& track : song->m_tracks)
+                    if (track.m_strip == strip)
+                        for (size_t bus = 0; bus < track.m_inserts.size(); ++bus)
+                            if (track.m_inserts[bus] != nullptr)
+                                function (bus, *track.m_inserts[bus]);
+        };
+
+        for (auto& [group, members] : groups)
+        {
+            std::array<int, numberOfMixBus> target {};
+            std::map<const MBoxPlayerStrip*, int> slotLatency;
+
+            for (const auto* member : members)
+            {
+                int longestSlot = 0;
+
+                for (const auto* chain : member->m_liveInput.getAllChains())
+                    longestSlot = juce::jmax (longestSlot, chain->getLatencySamples());
+
+                slotLatency[member] = longestSlot;
+                std::array<int, numberOfMixBus> longestInserts {};
+                forEachInserts (member, [&] (size_t bus, MBoxEffectChain& inserts)
+                                { longestInserts[bus] = juce::jmax (longestInserts[bus], inserts.getLatencySamples()); });
+
+                for (size_t bus = 0; bus < target.size(); ++bus)
+                    target[bus] = juce::jmax (target[bus], longestSlot + longestInserts[bus]);
+            }
+
+            for (auto* member : members)
+            {
+                const auto longestSlot = slotLatency[member];
+
+                for (auto* chain : member->m_liveInput.getAllChains())
+                    chain->setCompensatedLatency (longestSlot);
+
+                forEachInserts (member, [&] (size_t bus, MBoxEffectChain& inserts)
+                                { inserts.setCompensatedLatency (target[bus] - longestSlot); });
+            }
+        }
+    }
+
     // Warms a chain (or live input) up unless the build is cancelled, before or during it.
     // Returns false, with the error set, when cancelled.
     template <typename Warmable>
@@ -436,26 +513,103 @@ namespace
 //==============================================================================
 // MBoxPlaylistPlayer
 //==============================================================================
-bool MBoxPlaylistPlayer::takeLatencyChange()
+bool MBoxPlaylistPlayer::takeLatencyChange (bool* liveChanged)
 {
-    bool changed = false;
+    bool changed = false, live = false;
 
-    // Every chain is asked, so each change is reported (and consumed) once
+    // Every chain is asked, so each change is reported (and consumed) once. An alignment
+    // group's members are padded: their changes need a build, like a recorded track's.
     for (auto& [id, strip] : m_strips)
+    {
         for (auto* chain : strip->m_liveInput.getAllChains())
-            changed = chain->takeLatencyChange() || changed;
+        {
+            if (! chain->takeLatencyChange())
+                continue;
+
+            if (strip->m_alignmentGroup != 0)
+                changed = true;
+            else
+                live = true;
+        }
+    }
 
     for (auto& song : m_songs)
+    {
         for (auto& track : song->m_tracks)
+        {
             for (auto& inserts : track.m_inserts)
-                if (inserts != nullptr)
-                    changed = inserts->takeLatencyChange() || changed;
+            {
+                if (inserts == nullptr || ! inserts->takeLatencyChange())
+                    continue;
+
+                if (track.isRecorded() || (track.m_strip != nullptr && track.m_strip->m_alignmentGroup != 0))
+                    changed = true;
+                else
+                    live = true;
+            }
+        }
+    }
 
     for (auto& master : m_masterChains)
         if (master != nullptr)
             changed = master->takeLatencyChange() || changed;
 
+    if (liveChanged != nullptr)
+        *liveChanged = live;
+
     return changed;
+}
+
+void padPlaylistPlayer (MBoxPlaylistPlayer& player, int insertLatencyBudget, double sampleRate, int maxBlockSize)
+{
+    // The read-ahead: room for the longest recorded insert chain, and at least the budget
+    int readAhead = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, insertLatencyBudget);
+
+    for (auto& song : player.m_songs)
+        for (auto& track : song->m_tracks)
+            if (track.isRecorded())
+                for (auto& inserts : track.m_inserts)
+                    if (inserts != nullptr)
+                        readAhead = juce::jmax (readAhead, inserts->getLatencySamples());
+
+    player.m_recordedReadAhead = readAhead;
+
+    // Recorded inserts padded to it; a live input's chains carry only their own latency
+    for (auto& song : player.m_songs)
+        for (auto& track : song->m_tracks)
+            for (auto& inserts : track.m_inserts)
+                if (inserts != nullptr)
+                    inserts->setCompensatedLatency (track.isRecorded() ? readAhead : 0);
+
+    for (auto& [id, strip] : player.m_strips)
+        for (auto* chain : strip->m_liveInput.getAllChains())
+            chain->setCompensatedLatency (0);
+
+    padAlignmentGroups (player);
+
+    // The masters aren't padded: the recorded sum of a bus with a shorter master is delayed
+    // to the longest one instead, so recorded audio is heard at once on every bus
+    int maxMaster = 0;
+
+    for (auto& master : player.m_masterChains)
+    {
+        if (master == nullptr)
+            continue;
+
+        master->setCompensatedLatency (0);
+        maxMaster = juce::jmax (maxMaster, master->getPaddedLatencySamples());
+    }
+
+    player.m_maxMasterLatency = maxMaster;
+
+    for (size_t bus = 0; bus < player.m_alignmentDelays.size(); ++bus)
+    {
+        auto delay = std::make_shared<MBoxEffectChain> (2);
+        delay->prepare (sampleRate, maxBlockSize);
+        const auto master = player.m_masterChains[bus] != nullptr ? player.m_masterChains[bus]->getPaddedLatencySamples() : 0;
+        delay->setCompensatedLatency (maxMaster - master);
+        player.m_alignmentDelays[bus] = std::move (delay);
+    }
 }
 
 std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& playlist,
@@ -494,12 +648,15 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     }
 
     //==========================================================================
-    // Prepare every chain, then pad them all to one latency: live slot chains to the largest
-    // slot latency, and inserts so that every track path totals m_totalLatency. The inserts take
-    // at least the rig's budget, so a single-song rebuild has room for a new latent plugin.
+    // Prepare every chain, then pad the recorded paths (padPlaylistPlayer). The read-ahead is
+    // at least the rig's insert budget, so a single-song rebuild has room for a new latent insert.
     for (auto& [id, strip] : playlistPlayer->m_strips)
+    {
         for (auto* chain : strip->m_liveInput.getAllChains())
             chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
+
+        strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize);
+    }
 
     for (auto* inserts : build.m_newInserts)
         inserts->prepare (context.m_sampleRate, context.m_maxBlockSize);
@@ -507,34 +664,7 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
     for (auto& master : playlistPlayer->m_masterChains)
         master->prepare (context.m_sampleRate, context.m_maxBlockSize);
 
-    auto pad = [&]
-    {
-        int maxSlotLatency = juce::jlimit (0, MBoxRig::maxSlotLatencyBudget, context.m_rig.m_slotLatencyBudget);
-        int maxInsertLatency = juce::jlimit (0, MBoxRig::maxInsertLatencyBudget, context.m_rig.m_insertLatencyBudget);
-
-        for (auto& [id, strip] : playlistPlayer->m_strips)
-            maxSlotLatency = juce::jmax (maxSlotLatency, strip->m_liveInput.getLatencySamples());
-
-        for (auto* inserts : build.m_newInserts)
-            maxInsertLatency = juce::jmax (maxInsertLatency, inserts->getLatencySamples());
-
-        playlistPlayer->m_maxSlotLatency = maxSlotLatency;
-        playlistPlayer->m_maxInsertLatency = maxInsertLatency;
-        playlistPlayer->m_totalLatency = maxSlotLatency + maxInsertLatency;
-
-        for (auto& [id, strip] : playlistPlayer->m_strips)
-            strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize, maxSlotLatency);
-
-        for (auto& player : playlistPlayer->m_songs)
-            for (auto& track : player->m_tracks)
-                for (auto& inserts : track.m_inserts)
-                    inserts->setCompensatedLatency (track.m_type == TrackType::Physical ? maxInsertLatency
-                                                                                        : playlistPlayer->m_totalLatency);
-
-        for (auto& master : playlistPlayer->m_masterChains)
-            master->setCompensatedLatency (master->getLatencySamples());
-    };
-
+    const auto pad = [&] { padPlaylistPlayer (*playlistPlayer, context.m_rig.m_insertLatencyBudget, context.m_sampleRate, context.m_maxBlockSize); };
     pad();
 
     //==========================================================================
@@ -596,9 +726,13 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& play
     playlistPlayer->m_generation = 0;
 
     // The strips of players removed from the playlist go. The songs not rebuilt may still
-    // point at them: that takes rebuilding every song.
+    // point at them: that takes rebuilding every song. A player whose alignment group changed
+    // needs its group padded again: a full build.
     for (auto it = playlistPlayer->m_strips.begin(); it != playlistPlayer->m_strips.end();)
     {
+        if (const auto* settings = playlist.getPlayer (it->first); settings != nullptr && settings->m_alignmentGroup != it->second->m_alignmentGroup)
+            return nullptr;
+
         if (playlist.getPlayer (it->first) != nullptr)
             ++it;
         else if (songIndexes.size() == songs.size())
@@ -625,44 +759,66 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& play
             context.m_onProgress (0.5f * (float) (i + 1) / (float) songIndexes.size());
     }
 
-    // New slot chains, of new strips or for running ones, fit in the slot latency the playlist
-    // is padded to, or it takes a full build
+    // An alignment group's padding is only made by a full build: a new strip, slot chain or
+    // physical insert of a group member takes one
+    const auto inGroup = [] (const MBoxPlayerStrip* strip) { return strip != nullptr && strip->m_alignmentGroup != 0; };
+
+    if (std::any_of (build.m_newStrips.begin(), build.m_newStrips.end(), inGroup)
+        || std::any_of (build.m_newSlotChains.begin(), build.m_newSlotChains.end(), [&] (const auto& c) { return inGroup (c.m_strip); }))
+        return nullptr;
+
+    for (auto& player : players)
+        for (auto& track : player->m_tracks)
+            if (inGroup (track.m_strip))
+                for (auto& inserts : track.m_inserts)
+                    if (isNew (build, inserts.get()))
+                        return nullptr;
+
+    // New slot chains, of new strips or for running ones, carry only their own latency
     for (auto* strip : build.m_newStrips)
     {
         for (auto* chain : strip->m_liveInput.getAllChains())
             chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
 
-        if (strip->m_liveInput.getLatencySamples() > playlistPlayer->m_maxSlotLatency)
-            return nullptr;
-
-        strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize, playlistPlayer->m_maxSlotLatency);
+        strip->m_liveInput.prepare (context.m_sampleRate, context.m_maxBlockSize);
     }
 
     for (auto& newChain : build.m_newSlotChains)
     {
         newChain.m_chain->prepare (context.m_sampleRate, context.m_maxBlockSize);
-
-        if (newChain.m_chain->getLatencySamples() > playlistPlayer->m_maxSlotLatency)
-            return nullptr;
-
-        newChain.m_chain->setCompensatedLatency (playlistPlayer->m_maxSlotLatency);
+        newChain.m_chain->setCompensatedLatency (0);
     }
 
-    // The new chains fit in the latency the playlist is padded to, or it takes a full build
+    // A new insert of a recorded track fits in the read-ahead, or it takes a full build; a
+    // physical track's isn't padded
+    std::vector<MBoxEffectChain*> newRecordedInserts;
+
     for (auto* inserts : build.m_newInserts)
-    {
         inserts->prepare (context.m_sampleRate, context.m_maxBlockSize);
 
-        if (inserts->getLatencySamples() > playlistPlayer->m_maxInsertLatency)
-            return nullptr;
-    }
-
     for (auto& player : players)
+    {
         for (auto& track : player->m_tracks)
+        {
             for (auto& inserts : track.m_inserts)
-                if (isNew (build, inserts.get()))
-                    inserts->setCompensatedLatency (track.m_type == TrackType::Physical ? playlistPlayer->m_maxInsertLatency
-                                                                                        : playlistPlayer->m_totalLatency);
+            {
+                if (! isNew (build, inserts.get()))
+                    continue;
+
+                if (! track.isRecorded())
+                {
+                    inserts->setCompensatedLatency (0);
+                    continue;
+                }
+
+                if (inserts->getLatencySamples() > playlistPlayer->m_recordedReadAhead)
+                    return nullptr;
+
+                inserts->setCompensatedLatency (playlistPlayer->m_recordedReadAhead);
+                newRecordedInserts.push_back (inserts.get());
+            }
+        }
+    }
 
     for (auto* inserts : build.m_newInserts)
         if (! warmUpUnlessCancelled (*inserts, context, error))
@@ -682,11 +838,10 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& play
         return nullptr;
     }
 
-    // A new plugin that settled its latency while warming up no longer fits the padding made
-    // for it: only a full build pads every path again
-    if (std::any_of (build.m_newInserts.begin(), build.m_newInserts.end(), [] (const auto* c) { return latencyMoved (*c); })
-        || std::any_of (build.m_newSlotChains.begin(), build.m_newSlotChains.end(), [] (const auto& c) { return latencyMoved (*c.m_chain); })
-        || std::any_of (build.m_newStrips.begin(), build.m_newStrips.end(), [] (const auto* strip) { return latencyMoved (strip->m_liveInput); }))
+    // A new recorded insert that settled its latency while warming up no longer fits the
+    // padding made for it: only a full build pads every recorded path again. A live input's
+    // chains need nothing: they aren't padded.
+    if (std::any_of (newRecordedInserts.begin(), newRecordedInserts.end(), [] (const auto* c) { return latencyMoved (*c); }))
         return nullptr;
 
     // Ready: the running strips get their new chains. If this player is never published (a
@@ -701,6 +856,63 @@ std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& play
         context.m_onProgress (1.0f);
 
     return playlistPlayer;
+}
+
+//==============================================================================
+// Each frame's envelope is min (1, frames after the left locator / fade, frames before the right
+// one / fade): below 1 only before fadeInEnd and from fadeOutStart on. In between it is exactly
+// 1, and multiplying by it changed nothing.
+//==============================================================================
+void renderClipSource (const MBoxSongPlayer& song, const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames,
+                       float* left, float* right, int fadeFrames) noexcept
+{
+    if (track.m_clip == nullptr)
+        return;
+
+    const auto* samples = track.m_clip->getSamples();
+    const auto clipStart = track.m_startFrame;
+    constexpr float scale = 1.0f / 32768.0f;
+
+    // The frames of the block inside both the locators and the clip
+    const auto begin = juce::jmax (from, song.m_leftFrame, clipStart);
+    const auto end = juce::jmin (from + numFrames, song.m_rightFrame, clipStart + track.m_clip->m_numFrames);
+
+    if (begin >= end)
+        return;
+
+    const auto fadeInEnd = juce::jlimit (begin, end, song.m_leftFrame + fadeFrames);
+    const auto fadeOutStart = juce::jlimit (fadeInEnd, end, song.m_rightFrame - fadeFrames);
+
+    const auto copyFaded = [&] (std::int64_t first, std::int64_t last)
+    {
+        for (auto frame = first; frame < last; ++frame)
+        {
+            const auto i = frame - from;
+            const auto clipFrame = frame - clipStart;
+            const auto envelope = juce::jmin (1.0f,
+                                              (float) (frame - song.m_leftFrame) / (float) fadeFrames,
+                                              (float) (song.m_rightFrame - 1 - frame) / (float) fadeFrames);
+
+            left[i]  = samples[clipFrame * 2] * scale * envelope;
+            right[i] = samples[clipFrame * 2 + 1] * scale * envelope;
+        }
+    };
+
+    copyFaded (begin, fadeInEnd);
+
+    // The plain part, in a loop the compiler vectorises: scale is a power of two, so each
+    // sample converts exactly as above
+    const auto* source = samples + (fadeInEnd - clipStart) * 2;
+    auto* destinationLeft = left + (fadeInEnd - from);
+    auto* destinationRight = right + (fadeInEnd - from);
+
+    for (int i = 0, count = (int) (fadeOutStart - fadeInEnd); i < count; ++i)
+    {
+        destinationLeft[i]  = source[i * 2] * scale;
+        destinationRight[i] = source[i * 2 + 1] * scale;
+    }
+
+    copyFaded (fadeOutStart, end);
 }
 
 std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playlist, const juce::String& songName,

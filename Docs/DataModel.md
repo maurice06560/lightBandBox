@@ -35,16 +35,17 @@ MBoxCoreAudio (exported; std:: types only)
 └── Impl
     ├── MBoxStorage                      the JSON data folder
     ├── MBoxPlaylist (n)                 ordered, names unique ignoring case
-    │   ├── MBoxPlaylistTrack (n)        the players: name, input, DI output, monitor, instrument
+    │   ├── MBoxPlaylistTrack (n)        the players: name, input, DI output, monitor, alignment group, instrument
     │   └── MBoxSong (n)                 ordered, names unique ignoring case
     │       ├── MBoxTrack (n, max 16)    MBoxAudioTrack | MBoxPhysicalTrack | MBoxInfoTrack ...
     │       │                            names unique ignoring case
     │       └── MBoxTrackMix (one per track, per mix bus)  ──by m_trackId──> MBoxTrack
     ├── MBoxRig                          rack-wide
-    │   ├── MBoxMixBus (3)               outputs, master section, MBoxClickSend
+    │   ├── MBoxMixBus (3)               outputs, master section, MBoxClickSend, live bypass of the master
     │   ├── MBoxDeviceSettings, MBoxDmxSettings
-    │   ├── m_insertLatencyBudget        the least latency the inserts are padded to (samples)
-    │   └── m_slotLatencyBudget          the least latency the bankslot chains are padded to
+    │   ├── m_insertLatencyBudget        the least read-ahead of recorded tracks (samples)
+    │   ├── m_slotLatencyBudget          unused (kept so stored rigs load)
+    │   └── m_liveLatencyWarningSamples  the live latency warning threshold (samples, 0: off)
     ├── MBoxBanks = MBoxBank (5)         rack-wide
     │   └── MBoxBankSlot (5)             a mono effect chain: MBoxEffect (n)
     ├── MBoxPluginHost, MBoxAudioClipCache, MBoxAudioEngine (MBoxRenderer), MBoxServer
@@ -102,6 +103,7 @@ struct MBoxPlaylistTrack        // a player: a musician's live input, for the wh
     int m_DIOutput { -1 };      // 0-based output channel, -1 for none
     bool m_monitored { false };
     MBoxInstrumentType m_instrumentType { MBoxInstrumentType::Unknown };
+    int m_alignmentGroup { 0 }; // 0: none; 1..maxAlignmentGroups (16): see Latency
 };
 ```
 
@@ -113,11 +115,12 @@ deep copies, WAV files included.
 
 Players: where an instrument is plugged in, and where its DI goes, is the same for the whole
 set. Invariant: every song has exactly one physical track per player (`m_playerId`), carrying
-the player's name, input, DI output, monitoring and instrument, and no other physical track.
+the player's name, input, DI output, monitoring, alignment group and instrument, and no other
+physical track.
 The song's own part of it is its slot automation and its inserts (in the song's mixes).
 
 - `addPlayer`, `removePlayer`, `renamePlayer`, `setPlayerInput`, `setPlayerDIOutput`,
-  `setPlayerMonitored`, `setPlayerInstrument` edit a player in every song. A player's name
+  `setPlayerMonitored`, `setPlayerAlignmentGroup`, `setPlayerInstrument` edit a player in every song. A player's name
   can't be one any song's track already has.
 - `applySongEdit (song)`: after a song was edited directly, an edit of a physical track applies
   to the playlist: a new physical track becomes a player every song gets, one removed is removed
@@ -181,6 +184,7 @@ class MBoxPhysicalTrack : public MBoxTrack     // a live mono input
     int m_physicalInput { 0 };                 // 0-based input channel
     int m_DIOutput { -1 };                     // 0-based output channel, -1 for none
     bool m_monitored { false };                // input monitoring: heard while stopped too
+    int m_alignmentGroup { 0 };                // its player's alignment group, 0 for none
     std::vector<std::pair<Bar, MBoxSlotRef>> m_bankSlots;   // slot automation, sorted
 };
 
@@ -212,7 +216,7 @@ struct MBoxDmxCue                              // one channel of one universe
 
 - A physical track's input goes through the bank slot active at the playhead: the last entry
   at or before it, or the first entry before any. Then to its DI output (if any), then to the
-  mixes. Its name, input, DI output, monitoring and instrument are its player's (see
+  mixes. Its name, input, DI output, monitoring, alignment group and instrument are its player's (see
   `MBoxPlaylist`); its slot automation is the song's.
 - Track names are unique within a song, ignoring case (`addTrack` and `renameTrack` refuse a
   duplicate; `makeUniqueTrackName` adds a number). Files with duplicates load with a number added.
@@ -223,6 +227,9 @@ struct MBoxDmxCue                              // one channel of one universe
 - Input monitoring (`m_monitored`, saved as `monitor`, the "I" button of the arrangement): the
   input is also heard while the transport is stopped or paused, through the slot at the
   transport position. It's a track setting, not per bus; `setTrackMonitor()` applies it live.
+- The alignment group (`m_alignmentGroup`, saved as `alignmentGroup`, 0 when absent): live inputs
+  of one group are kept sample-aligned with each other (see Latency). `setTrackAlignmentGroup()`
+  sets it for the player and rebuilds the loaded playlist in full.
 - An info cue clicks once per beat-unit, as many times as the numerator of its bar's signature,
   the first click accented. Cue clicks outside the locators don't sound.
 - MIDI events are short channel messages only (notes, controllers, programs, pitch bend: no
@@ -257,6 +264,7 @@ class MBoxMixBus                     // rack-wide (in rig.json); id 1 to 2 (numb
     double                  m_masterBalance { 0.0 };
     std::pair<int, int>     m_outputs { 0, 1 };    // 0-based; mono when second is -1, silent when first is -1
     MBoxClickSend           m_clickSend;
+    bool                    m_liveBypassesMaster { false };   // live inputs join after the master chain (see Latency)
 };
 
 struct MBoxClickSend
@@ -304,7 +312,11 @@ struct MBoxRig
     std::array<MBoxMixBus, numberOfMixBus> m_mixBuses;   // m_mixBuses[i] has id i + 1
     MBoxDeviceSettings                     m_device;
     MBoxDmxSettings                        m_dmx;
+    int m_insertLatencyBudget { 0 };        // the least read-ahead of recorded tracks (see Latency)
+    int m_slotLatencyBudget { 0 };          // unused, kept so stored rigs load
+    int m_liveLatencyWarningSamples { 32 }; // live latency warnings above this (0: none), 0..4096
 };
+
 
 struct MBoxDmxSettings
 {
@@ -315,11 +327,15 @@ struct MBoxDmxSettings
 struct MBoxDeviceSettings            // empty names: the system default device
 {
     juce::String m_typeName, m_inputDeviceName, m_outputDeviceName;
-    int          m_bufferSize { 0 }; // 0: the preferred size (32 where supported)
+    int          m_bufferSize { 0 }; // 0: the preferred size (64 where supported)
 };
 ```
 
 A device that isn't connected at startup falls back to the system default.
+
+In `rig.json`: `insertLatencyBudget`, `slotLatencyBudget`, `liveLatencyWarning` (32 when absent)
+and, per entry of `mixBuses`, `liveBypassesMaster` (false when absent). Files written before
+these keys existed load with their defaults.
 
 ## Storage (`MBoxStorage`)
 
@@ -379,8 +395,10 @@ changed, so it saves and updates the running player:
 
 Live values (track volume, balance, mute, solo; a player's input, DI output and monitoring
 through `setTrackInput`, `setTrackDIOutput`, `setTrackMonitor`; bus master volume and balance;
-metronome volume and on/off per bus; effect bypass and parameters) go to the model and the
-running player at once.
+metronome volume and on/off per bus; a bus's live bypass of its master through
+`setLiveBypassesMaster`; the live latency warning threshold through `setLiveLatencyWarning`;
+effect bypass and parameters) go to the model and the running player at once. A player's
+alignment group (`setTrackAlignmentGroup`) rebuilds the loaded playlist in full.
 
 ## Runtime objects (`Sources/Audio/MBoxSongPlayer.h`)
 
@@ -393,7 +411,8 @@ struct MBoxPlaylistPlayer
     std::vector<std::shared_ptr<MBoxSongPlayer>> m_songs;
     std::map<int, std::shared_ptr<MBoxPlayerStrip>> m_strips;   // one per player, by player id
     std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_masterChains;
-    int m_maxSlotLatency, m_maxInsertLatency, m_totalLatency;
+    std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_alignmentDelays;
+    int m_recordedReadAhead, m_maxMasterLatency;   // R and Mmax (see Latency)
 };
 
 struct MBoxSongPlayer
@@ -406,7 +425,8 @@ struct MBoxSongPlayer
     std::vector<Track> m_tracks;   // per track: the decoded clip or live input and slot changes,
                                    // the info clicks, the MIDI events (frames, port index), the
                                    // DMX cues per channel, and per bus its inserts
-                                   // (MBoxEffectChain) and mix state (atomics); physical
+                                   // (MBoxEffectChain; none on MIDI and DMX tracks)
+                                   // and mix state (atomics); physical
                                    // tracks point at their player's strip
     int m_dmxUniverses;            // the highest universe its DMX tracks drive
 };
@@ -414,23 +434,26 @@ struct MBoxSongPlayer
 struct MBoxPlayerStrip           // a player's runtime part, shared by every song
 {
     int m_playerId;
+    int m_alignmentGroup;                   // fixed: a change takes a full build
     std::atomic<int> m_input, m_diOutput;   // live: no rebuild to switch
     MBoxLiveInput m_liveInput;              // the slot chains of every song
     MBoxMonitorState m_monitor;             // live
+    Job m_job;                              // the renderer's live job buffers (see Live strips in parallel)
 };
 ```
 
 - WAVs are decoded once into `MBoxAudioClipCache` (kept as 16-bit) and played from memory: no
   disk access while playing. The transport's `int64` frame counter is the only position.
 - Every plugin chain is created (on the message thread), prepared and warmed up at load, so the
-  first use in a show makes no noise. Plugin latency is compensated: every path (WAVs, live
-  inputs, clicks) is padded to `m_totalLatency`.
+  first use in a show makes no noise. Plugin latency is compensated by reading recorded
+  material ahead, never by delaying live inputs (see Latency below).
 - A player's strip is shared by all the songs, so an instrument's chain keeps running across
-  songs. A slot switch crossfades over 10 ms, and the old chain's tail rings out. Switching the
+  songs. A slot switch crossfades over 10 ms (the faster chain's fade waits for the slower
+  one's, so the crossfade lines up), and the old chain's tail rings out. Switching the
   player's input or DI output only stores an atomic: the renderer crossfades from the old
   channel to the new one over 10 ms, without a rebuild. The device inputs themselves need no
   object of their own: the renderer meters them and hands the tuner its input.
-- MIDI and DMX run on the same frame clock, as heard (latency included), and nothing touches a
+- MIDI and DMX run on the same frame clock, at the transport position, and nothing touches a
   device or the network on the audio thread. The renderer queues MIDI messages in a lock-free
   FIFO that `MBoxMidiSender` drains every millisecond to the MIDI output devices (opened by
   name, retried every 2 s). It evaluates the DMX state 40 times per second while playing or
@@ -447,12 +470,135 @@ struct MBoxPlayerStrip           // a player's runtime part, shared by every son
   its chains in a fixed array (every bank slot plus the dry chain) whose count is an atomic, so
   a chain is added while the audio thread runs, without a lock on its side. If the player built
   on it is never published, the strip just keeps an unused chain.
-- A rebuild falls back to a full one when a new insert or slot chain is longer than the
-  latency the playlist is padded to, or the song list changed. The inserts' padding
-  (`m_maxInsertLatency`) is at least the rig's `m_insertLatencyBudget`, and the slot chains'
-  (`m_maxSlotLatency`) at least its `m_slotLatencyBudget` (both 0 by default, set in the UI's
-  audio panel), so a new latent plugin that fits only rebuilds its song, at the cost of that
-  much latency: on every live input for the inserts' budget, on every path for the slots'.
+- A rebuild falls back to a full one when a new insert of a recorded track is longer than the
+  read-ahead (or settles on another latency while warming up), or the song list changed. New
+  slot chains and physical tracks' inserts never need room: they aren't padded (except for an
+  alignment group's members: a new strip, slot chain or insert of a member, or a changed group,
+  takes a full build). The read-ahead
+  is at least the rig's `m_insertLatencyBudget` (0 by default, set in the UI's audio panel), so
+  a new latent recorded insert that fits only rebuilds its song, at no live latency cost. The
+  rig's `m_slotLatencyBudget` is no longer used.
+
+### Latency
+
+The transport position is what is heard.
+
+- **Live inputs carry only their own latency.** On bus b a player is heard device input + the
+  slot chain in use + its insert chain on b + bus b's master (none when the bus's live inputs
+  bypass it) + device output after its sound reaches the interface. Nothing else pads its path:
+  no other track, song, player or budget. Live inputs with different chains are therefore not
+  sample-aligned with each other, unless they share an alignment group.
+- **Alignment groups.** The members of one group (players with the same `m_alignmentGroup`) are
+  padded (`padPlaylistPlayer`, with `setCompensatedLatency`) so they stay aligned on every bus:
+  each member's slot chains (the dry one included) are padded to its longest slot chain S_m
+  over every slot of the playlist, so its timing doesn't move when it switches slots; its
+  inserts on bus b, in every song, to T_b - S_m, where T_b is the group's largest S_m + the
+  member's longest inserts on b over every song. Every member is then heard T_b after its input
+  on bus b (plus the master and device). Members pay the group's worst latency; players outside
+  any group are untouched. A latency change of a member's chain takes a full build, like a
+  recorded track's insert.
+- **Live inputs bypassing the master** (`MBoxMixBus::m_liveBypassesMaster`, per bus, off by
+  default). For in-ear mixes whose master is latent (a limiter's look-ahead, a linear-phase EQ):
+  the master chain of that bus processes the recorded sum only, and the live inputs are added
+  after it (before the master volume and balance), so they get none of its latency and none of
+  its processing. The recorded sum still goes through the alignment delay and the master, so
+  recorded material stays on the position. The renderer reads the setting from an atomic and
+  crossfades the live sum between the two joins over 10 ms, the fade after the master waiting
+  for the master's latency so both line up at the output (no click, no rebuild). The analysis
+  captures the bus after the join (offset 0, as before). With the option off, the output is
+  bit-identical to the renderer without it.
+- **Recorded material is read ahead.** R (`m_recordedReadAhead`) is the longest insert chain
+  of a recorded track (WAV, info, MIDI, DMX: every non-physical track) over every song and bus,
+  at least the insert budget; every recorded track's inserts are padded to R. Mmax
+  (`m_maxMasterLatency`) is the longest master chain. The renderer reads the recorded sources
+  at position + R + Mmax, the metronome at position + Mmax; on bus b the recorded sum waits
+  Mmax - M_b (`m_alignmentDelays`), then the live inputs join it and the master runs. So
+  recorded audio and clicks come out at exactly the position on every bus. MIDI and DMX are
+  sent at the position.
+- **Priming.** After a jump (play from a stop, `playFrom`, Continue, an analysis start) the
+  position holds for R + Mmax frames while the recorded sources are read from it onwards; their
+  first R frames of output (stale) are muted, and the fade-in follows. A pause keeps what was
+  read ahead and doesn't prime again.
+- **Latency changes.** A plugin that changes its latency on a live input's chain needs no
+  rebuild (`getLatency()` shows it at once, and a `latency` event follows). On a recorded
+  track's insert, a master or an alignment group member's chain it triggers a full build
+  (`MBoxPlaylistPlayer::takeLatencyChange()`), which pads again.
+- `MBoxCoreAudio::getLatency()` reports the device terms, the master chains and their bypass,
+  per live input its slot chain (at the position), inserts and alignment padding per bus, R and
+  Mmax for information, and the warnings. The `latency` event (TCP and listeners) carries the
+  same, whenever a figure changes, at most 4 times per second.
+- **Warnings.** A plugin chain on a live path whose plugins' latency exceeds the rig's
+  `m_liveLatencyWarningSamples` (32 by default, 0: none) is an offender: a bank slot chain a
+  live input uses, a physical track's inserts (in any song of the loaded playlist), or the
+  master of a bus with live inputs that don't bypass it. They are listed in
+  `MBoxLatencyInfo::m_warnings`, flagged in the effect listings (`getEffectChainLatency`, and
+  `getEffects`, which also gives each running plugin's latency), shown in the UI, and logged
+  once each when they appear.
+
+### Pre-rendering
+
+With `MBoxCoreOptions::m_preRender` (on by default; `MBoxRenderer::setPreRender`), worker threads
+(`MBoxPreRenderer`) render each recorded audio track (WAV, info track) through each bus's inserts
+ahead of the playhead; the audio thread only reads the result. Everything after the inserts
+(volume, pan, mute, solo, meters, the transport fades, the bus sum, the metronome, alignment
+delays, masters) stays on the audio thread, so mix moves are heard on the next block; insert
+changes on a recorded track are heard after the read-ahead (`m_preRenderAheadMs`, 40 ms).
+
+- **Rings.** `MBoxPlaylistPlayer::m_stemRings` (`MBoxStemRings`, allocated at publish, shared
+  with the players a single-song rebuild makes): per lane set (song index % 2) and slot
+  (`Track::m_stemSlot`), one SPSC ring per bus (post-insert) plus the source (for the analysis
+  WAV source tap), addressed by song frame. `Track::m_stemId` identifies a track across rebuilds
+  (assigned in `MBoxRenderer::publish`, kept by a track rebuilt with the same mix state).
+- **Timing** is the inline path's: R padding and the R + Mmax read-ahead are unchanged; a jump
+  additionally waits (position held, recorded material muted) until each worker has the first
+  block of its stems, at most 100 ms (then it counts an underrun and goes on). The next song of
+  a Continue is rendered ahead, so the Continue gap is unchanged.
+- **Underruns.** A stem missing frames is silent for them and counted
+  (`MBoxPerformanceInfo::m_stemUnderruns`, `stemUnderruns` in the `performance` event, which is
+  sent at once when it grows).
+- **Ownership.** The recorded tracks' inserts are processed by their worker only (rendering,
+  clearing the padding at a jump, the flush after a stop). A replaced player is freed once the
+  audio thread and every worker have moved on to a newer one.
+- **WAVs.** When pre-rendering, `MBoxAudioClipCache` memory-maps the WAVs instead of decoding
+  them (`m_mapAudioFiles`, off by default on Windows, where mapped files and their folders
+  can't be renamed or removed): only the workers read them.
+
+### Live strips in parallel
+
+With `MBoxCoreOptions::m_liveThreads` (0, the default, chooses min (3, performance cores - 2),
+at least 1; 1 is serial; up to 8; `MBoxRenderer::setLiveThreads`), the live strips of each
+chunk are processed side by side on a small real-time pool (`MBoxLivePool`: that many threads,
+the audio thread included). It buys CPU headroom at small buffers; it doesn't change latency.
+
+- **Jobs.** `MBoxSongPlayer::m_liveJobs` (set at publish): one job per physical track with a
+  strip. A job does what touches only its strip: the monitor gain ramp, the device input (and its
+  input crossfade), the slot chain, the inserts on each bus, into the strip's own buffers
+  (`MBoxPlayerStrip::Job`, allocated with the strip). The flush after a stop runs the stopped
+  song's strips as jobs too.
+- **Join.** After every job of the chunk has finished, the audio thread adds the strips in track
+  order with the serial path's arithmetic: the live analysis taps, the DI output, fader, pan,
+  meters, solo and mute into the bus or the live sum. The output is bit-identical to the serial
+  path whichever thread ran which strip. Recorded tracks, the metronome, alignment delays,
+  masters, MIDI and DMX stay on the audio thread.
+- **Dispatch.** The jobs are claimed through one atomic word (compare-and-swap; no lock, no
+  allocation); the audio thread takes jobs too, then spins only for jobs a worker took. Workers
+  spin about 80 µs after their last job, then sleep on a semaphore the audio thread posts
+  (only to sleeping workers, once per chunk). A late worker finds nothing left.
+- **Automatic serial rule.** The pool is used when 2 or more strips are processed and the work
+  of a live stage (the jobs' summed time; a rise counts at once, a fall slowly) exceeds 25 µs
+  (until it falls below half of it); light strips stay on the audio thread.
+- **Threads.** The pool starts with the device: real-time with the buffer's period (macOS: a
+  time-constraint thread joined to the device's audio workgroup; Windows: highest priority plus
+  MMCSS "Pro Audio"; Linux: SCHED_RR, or high priority with a log line without the rights), and
+  stops (leaving the workgroup) when the device stops. With the null device it runs at high
+  priority. Workers hold nothing between chunks, so player reclamation is unchanged.
+- **Telemetry.** `MBoxPerformanceInfo::m_liveThreads`, `m_liveWorkgroupThreads`,
+  `m_liveParallel`, `m_liveParallelShare`, `m_liveWorkerShare` (`liveThreads`,
+  `liveWorkgroupThreads`, `liveParallel`, `liveParallelShare`, `liveWorkerShare` in the
+  `performance` event).
+- Plugins on live strips are processed on several threads (each instance by one thread at a
+  time, a chunk at a time): a plugin sharing unprotected global state between its instances
+  would misbehave; set `m_liveThreads` to 1 for it.
 
 ## Transport rules
 
@@ -462,9 +608,11 @@ struct MBoxPlayerStrip           // a player's runtime part, shared by every son
   `Off`. `playFrom()` starts anywhere (count-in only at the left locator). `pause()` keeps the
   position, `stop()` returns to the left locator. All fade over 10 ms.
 - WAVs fade in over 10 ms from the left locator and out over 10 ms up to the right locator.
-- A song ends once its right locator has been heard (latency included). Then it stops, or with
-  `Continue` goes on to the next song after `m_endStopDelay` seconds and that song's count-in.
-  After the last song, playback stops. Between songs, only the count-in clicks sound.
+- A song ends once the position reaches its right locator, which is when it has been heard
+  (recorded material is read ahead). Then it stops, or with `Continue` goes on to the next song
+  after `m_endStopDelay` seconds and that song's count-in (the next song's priming is taken from
+  that delay, so the gap is longer only when the delay is shorter than R + Mmax). After the last
+  song, playback stops. Between songs, only the count-in clicks sound.
 - The metronome clicks every beat-unit, beat 1 accented; the count-in is 4 beat-units at the
   left locator's tempo and signature. Info clicks (cues) are cymbal-like sounds above 4 kHz,
   as loud as the metronome: a crash on beat 1, short ticks on the other beats.
@@ -482,7 +630,8 @@ struct MBoxPlayerStrip           // a player's runtime part, shared by every son
   The transport carries on through the swap.
 - Plugins can change their latency while running. The chains listen to them, and
   `MBoxPlaylistPlayer::takeLatencyChange()` tells the message thread when a full build is
-  needed to pad every path again.
+  needed to pad the recorded paths again (a recorded insert, a master or an alignment group
+  member's chain changed; another live input's chain needs nothing).
 - MIDI follows the transport (see Tracks). The lights are evaluated at the position while
   playing or paused; when stopped they hold, or black out (`MBoxDmxSettings`).
 - While the tuner is on (`setTunerOn()`, not saved), its device input is captured for pitch

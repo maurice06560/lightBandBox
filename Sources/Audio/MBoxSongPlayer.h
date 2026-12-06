@@ -12,6 +12,7 @@
 #include <optional>
 
 class MBoxPluginHost;
+class MBoxStemRings;
 
 //==============================================================================
 // The runtime state of one track in one mix bus. The message thread writes the targets; the
@@ -64,13 +65,17 @@ struct MBoxMonitorState
 struct MBoxPlayerStrip
 {
     explicit MBoxPlayerStrip (const MBoxPlaylistTrack& player)
-        : m_playerId (player.m_id), m_input (player.m_physicalInput), m_diOutput (player.m_DIOutput),
+        : m_playerId (player.m_id), m_alignmentGroup (player.m_alignmentGroup),
+          m_input (player.m_physicalInput), m_diOutput (player.m_DIOutput),
           m_currentInput (player.m_physicalInput), m_currentDIOutput (player.m_DIOutput)
     {
         m_monitor.m_on = player.m_monitored;
     }
 
     const int m_playerId;
+    // The player's alignment group (0: none), fixed for the strip's life: a change takes a full
+    // build, which pads the group's members (padPlaylistPlayer)
+    const int m_alignmentGroup;
     std::atomic<int> m_input;     // 0-based device input
     std::atomic<int> m_diOutput;  // 0-based device output, -1 for none
     MBoxLiveInput m_liveInput;
@@ -80,6 +85,34 @@ struct MBoxPlayerStrip
     // frames left of each fade
     int m_currentInput, m_previousInput { -1 }, m_inputFadeRemaining { 0 };
     int m_currentDIOutput, m_previousDIOutput { -1 }, m_diFadeRemaining { 0 };
+
+    // The renderer's live job for this strip (MBoxRenderer::processLiveJob): what one chunk of
+    // the strip's own work leaves for the join, in buffers of its own (allocated here, off the
+    // audio thread), so strips can be processed on different threads. Written by the thread
+    // running the job, read by the audio thread after the join; the audio thread sets m_active
+    // before the jobs start.
+    struct Job
+    {
+        static constexpr int maxFrames = 256;   // MBoxRenderer::maxChunkSize
+
+        Job() : m_buffers (3 + 2 * numberOfMixBus, maxFrames) { m_buffers.clear(); }
+
+        float* getMono() noexcept               { return m_buffers.getWritePointer (0); }   // the input after the slot chain
+        float* getPreSlot() noexcept            { return m_buffers.getWritePointer (1); }   // before it (an analysis tap only)
+        float* getGains() noexcept              { return m_buffers.getWritePointer (2); }   // the monitor/transport gain per frame
+        float* getBus (int bus, int ch) noexcept { return m_buffers.getWritePointer (3 + 2 * bus + ch); }
+
+        juce::AudioBuffer<float> m_buffers;
+        bool m_active { false };                        // processed this chunk (playing, or monitored)
+        const float* m_gainValues { nullptr };          // the gain per frame, or m_gainConstant for every frame
+        float m_gainConstant { 0.0f };
+        int m_bank { 0 }, m_slot { 0 };                 // the slot in use (0: none), for the taps
+        std::array<std::array<const float*, 2>, numberOfMixBus> m_busSources {};   // each bus's post-insert audio
+        std::array<int, numberOfMixBus> m_busChannels {};
+        float m_micros { 0.0f };                        // the job's duration (the automatic serial rule)
+    };
+
+    Job m_job;
 
     JUCE_DECLARE_NON_COPYABLE (MBoxPlayerStrip)
 };
@@ -185,9 +218,11 @@ struct MBoxSongPlayer
 
         std::vector<DmxChannel> m_dmxChannels;
 
-        // Per mix bus: inserts (always present, possibly empty, padded for latency), the
-        // effects they were built from, and mix state. Shared with the players a single-song
-        // rebuild makes, so a running chain or mix keeps going through the swap.
+        // Per mix bus: inserts (always present, possibly empty, except on MIDI and DMX tracks,
+        // which carry no audio: null there), the effects they were built from, and mix state. A recorded track's inserts are padded to the playlist's read-ahead
+        // (MBoxPlaylistPlayer::m_recordedReadAhead); a physical track's carry only their own
+        // latency. Shared with the players a single-song rebuild makes, so a running chain or
+        // mix keeps going through the swap.
         std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_inserts;
         std::array<std::vector<MBoxEffect>, numberOfMixBus> m_insertEffects;
         std::array<std::shared_ptr<MBoxMixState>, numberOfMixBus> m_mix;
@@ -195,6 +230,21 @@ struct MBoxSongPlayer
         // The slot of a physical track at a frame: the last change at or before it, or the
         // first change when the frame is before all of them
         std::optional<MBoxSlotRef> getSlotAt (std::int64_t frame) const noexcept;
+
+        // Whether the track is recorded material (WAV, info, MIDI, DMX: known in advance, read
+        // ahead) rather than a live input (a physical track)
+        bool isRecorded() const noexcept  { return m_type != TrackType::Physical; }
+
+        // Whether the track is recorded audio (a WAV or an info track): what the pre-render
+        // workers render through its inserts when the renderer pre-renders (MBoxPreRenderer)
+        bool isRecordedAudio() const noexcept  { return m_type == TrackType::Audio || m_type == TrackType::Info; }
+
+        // Pre-rendering (set by MBoxRenderer::publish when it pre-renders, -1 / 0 otherwise):
+        // the track's slot in the player's stem rings, and an id unique to this track and its
+        // mix (kept by the rebuilt versions of the same track, so its rings carry on through
+        // a single-song rebuild). Read by the audio thread and the workers.
+        int m_stemSlot { -1 };
+        std::uint64_t m_stemId { 0 };
     };
 
     juce::String m_name;
@@ -213,6 +263,15 @@ struct MBoxSongPlayer
     std::vector<Track> m_tracks;
     int m_dmxUniverses { 0 };  // the highest universe its DMX tracks drive, 0 without DMX
 
+    // The renderer's live jobs: the indices of the physical tracks with a strip, in track order
+    // (one job each, see MBoxRenderer.h, "Live strips in parallel"). Set by MBoxRenderer::publish
+    // (updateLiveJobs) before the song first reaches the audio thread; fixed afterwards.
+    std::vector<int> m_liveJobs;
+    bool m_liveJobsReady { false };
+
+    // Message thread, before the song is published: fills m_liveJobs once
+    void updateLiveJobs();
+
     Track* findTrack (int trackId) noexcept;
 
     // The count-in played before the left locator: 0 when the metronome is Off
@@ -226,6 +285,15 @@ struct MBoxSongPlayer
 // The runtime version of a whole playlist, swapped in as one unit by the renderer. Its parts
 // are shared, so a copy (made on the message thread) can serve as the base of a single-song
 // rebuild: the new player shares every unchanged part with the running one.
+//
+// Latency (see MBoxRenderer.h): live inputs carry only their own latency (their slot chain,
+// their inserts, their bus's master); nothing is padded on their path, except to align the
+// members of an alignment group with each other (see padPlaylistPlayer). Recorded material is
+// read ahead instead: every recorded track's inserts are padded to m_recordedReadAhead (R),
+// and on bus b the recorded sum (with the metronome) is delayed by m_maxMasterLatency - M_b
+// (m_alignmentDelays) before the live inputs join it and the master (latency M_b) runs. The
+// renderer reads the recorded sources R + m_maxMasterLatency frames ahead of the transport,
+// so they are heard exactly at the transport position on every bus.
 //==============================================================================
 struct MBoxPlaylistPlayer
 {
@@ -235,18 +303,47 @@ struct MBoxPlaylistPlayer
     // keeps running across songs
     std::map<int, std::shared_ptr<MBoxPlayerStrip>> m_strips;
     std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_masterChains;
-    int m_maxSlotLatency { 0 };     // the live inputs' slot chains are padded to this
-    int m_maxInsertLatency { 0 };   // the inserts are padded so each path totals m_totalLatency
-    int m_totalLatency { 0 };       // every path (live, WAV, clicks) is delayed to this
+    // Per bus: a plugin-less stereo chain delaying the bus's recorded sum by
+    // m_maxMasterLatency minus that bus's master latency. Shared like the master chains.
+    std::array<std::shared_ptr<MBoxEffectChain>, numberOfMixBus> m_alignmentDelays;
+    int m_recordedReadAhead { 0 };  // R: the recorded tracks' inserts are padded to this (samples)
+    int m_maxMasterLatency { 0 };   // the longest master chain's latency (samples)
     std::uint64_t m_generation { 0 };  // set by the renderer when published
+    // Pre-rendering: the rings the workers fill for the audio thread (MBoxPreRenderer.h). Set
+    // by MBoxRenderer::publish when it pre-renders; shared with the players a single-song
+    // rebuild makes, so the rendered audio carries on through that swap. Null otherwise.
+    std::shared_ptr<MBoxStemRings> m_stemRings;
 
-    // Message thread: whether a plugin of any chain of this player (live input slot chains,
-    // track inserts, master chains) reported a latency other than the one its path is padded
-    // with since the last call (see MBoxEffectChain::takeLatencyChange). The padding is only
+    // How far ahead of the transport position the recorded sources are read: R plus the
+    // longest master latency. A jump primes the recorded chains for that many frames.
+    int getReadAheadFrames() const noexcept  { return m_recordedReadAhead + m_maxMasterLatency; }
+
+    // Message thread: whether a plugin of a chain this player pads or aligns (a recorded
+    // track's inserts, a master chain) reported a latency other than the one it was padded for
+    // since the last call (see MBoxEffectChain::takeLatencyChange). The padding is only
     // computed by a build: when this returns true, the playlist needs a full build
-    // (buildPlaylistPlayer) to be aligned again. Each change is reported once.
-    bool takeLatencyChange();
+    // (buildPlaylistPlayer) to be aligned again. The chains of an alignment group's members
+    // (their slot chains and their physical tracks' inserts) count as padded too. A change in
+    // another live input's chains needs no rebuild, as nothing is padded for them: it is
+    // consumed too, and reported through liveChanged when given. Each change is reported once.
+    bool takeLatencyChange (bool* liveChanged = nullptr);
 };
+
+// Before the player is handed to the audio thread (a build, or a test that replaced chains):
+// computes m_recordedReadAhead (the longest insert chain of a recorded track over every song
+// and bus, at least insertLatencyBudget, clamped to 0..MBoxRig::maxInsertLatencyBudget) and
+// m_maxMasterLatency, pads every recorded track's inserts to the read-ahead, takes the padding
+// off the live inputs' chains (slot chains and physical tracks' inserts), and makes the
+// alignment delays. Every chain must be prepared. Not for a running player.
+//
+// Alignment groups (MBoxPlayerStrip::m_alignmentGroup): the members of one group are padded
+// so that, on each bus, each member's input reaches its fader after the same delay: the
+// group's largest "slot chain + inserts on that bus", taking for each member its longest slot
+// chain over every slot of the playlist and its longest inserts on the bus over every song.
+// Every slot chain of a member (the dry one included) is padded to the member's longest one
+// (so the member's timing doesn't move when it switches slots), and the member's inserts on
+// bus b to the group's figure on b minus that. Members of no group carry only their own latency.
+void padPlaylistPlayer (MBoxPlaylistPlayer& player, int insertLatencyBudget, double sampleRate, int maxBlockSize);
 
 //==============================================================================
 // What buildPlaylistPlayer needs besides the playlist
@@ -269,7 +366,7 @@ struct MBoxPlayerBuildContext
 
 // Builds the players of every song of a playlist snapshot: decodes the WAVs (through the
 // cache), computes every click, creates, prepares and warms up every plugin chain, and pads
-// all paths to a common latency. Slow; call it on a loader thread with a copy of the
+// the recorded paths (padPlaylistPlayer). Slow; call it on a loader thread with a copy of the
 // playlist. Returns nullptr with an error on failure or cancellation.
 std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& playlist,
                                                          const MBoxPlayerBuildContext& context,
@@ -285,12 +382,23 @@ std::unique_ptr<MBoxPlaylistPlayer> buildPlaylistPlayer (const MBoxPlaylist& pla
 // running strip lacking a bank slot a song now switches to gets that slot's chain, created,
 // prepared and warmed up here, then added to it (MBoxLiveInput::addSlotChain): the only change
 // made to the running parts, which are otherwise only read.
-// Returns nullptr with an empty error when it can't (the songs differ, or a new insert or slot
-// chain is longer than the latency the playlist is padded to: see the rig's budgets): do a full
-// build then. Returns nullptr with an error on failure or cancellation.
+// New slot chains and new inserts of physical tracks need no room: live inputs aren't padded.
+// (Within an alignment group they are: a new strip, slot chain or physical insert of a group
+// member, or a player whose alignment group changed, takes a full build.)
+// Returns nullptr with an empty error when it can't (the songs differ, or a new insert of a
+// recorded track is longer than the playlist's read-ahead, which the rig's insert budget
+// sizes, or settles on another latency while warming up): do a full build then. Returns
+// nullptr with an error on failure or cancellation.
 std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayers (const MBoxPlaylist& playlist, const juce::StringArray& songNames,
                                                         MBoxPlaylistPlayer base, const MBoxPlayerBuildContext& context,
                                                         juce::String& error);
+
+// Writes the frames [from, from + numFrames) of an audio track's WAV into left and right: the
+// part inside [left locator, right locator), with a fadeFrames fade-in at the left locator and a
+// fadeFrames fade-out ending at the right locator. The frames outside it are left as they are.
+// Allocation-free (the renderer's audio thread and the pre-render workers).
+void renderClipSource (const MBoxSongPlayer& song, const MBoxSongPlayer::Track& track, std::int64_t from, int numFrames,
+                       float* left, float* right, int fadeFrames) noexcept;
 
 // rebuildSongPlayers for one song
 std::unique_ptr<MBoxPlaylistPlayer> rebuildSongPlayer (const MBoxPlaylist& playlist, const juce::String& songName,

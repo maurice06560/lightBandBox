@@ -56,8 +56,15 @@ public:
 
     // Message thread. Sends an event to every client that has said hello. Never blocks on the
     // network: the line is queued for the writer thread. Frequent state events (transport,
-    // tuner, analysisProgress) still queued replace their previous unsent copy.
+    // tuner, analysisProgress, performance, latency) still queued replace their previous unsent copy.
     void broadcast (const MBoxEvent& event);
+
+    // The protocol's JSON for the getPerformance result and performance event, and for the
+    // loopbackResult event (see MBoxComAPI.h). Any thread.
+    static juce::var toJson (const MBoxPerformanceInfo& info);
+    static juce::var toJson (const MBoxLoopbackResult& result);
+    // The getLatency result and latency event (see MBoxComAPI.h). Any thread.
+    static juce::var toJson (const MBoxLatencyInfo& info);
 
     // A client's session state, updated by "hello"
     struct Session

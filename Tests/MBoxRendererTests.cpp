@@ -1,5 +1,6 @@
 #include "MBoxTestUtilities.h"
 #include "Plugins/MBoxPluginHost.h"
+#include "MBoxCoreAudio.h"
 
 #include <thread>
 
@@ -96,6 +97,64 @@ namespace
         chain->prepare (44100.0, MBoxRenderer::maxChunkSize);
         chain->setCompensatedLatency (totalLatency);
         return chain;
+    }
+
+    // A prepared chain holding one TestDelayPlugin that delays by latency and reports it, unpadded
+    std::unique_ptr<MBoxEffectChain> makeLatentChainUnique (int numChannels, int latency, TestDelayPlugin** plugin = nullptr)
+    {
+        auto chain = std::make_unique<MBoxEffectChain> (numChannels);
+        auto instance = std::make_unique<TestDelayPlugin> (latency, 0.0);
+        instance->changeLatency (latency);
+
+        if (plugin != nullptr)
+            *plugin = instance.get();
+
+        chain->addPlugin (std::move (instance), false);
+        chain->prepare (44100.0, MBoxRenderer::maxChunkSize);
+        return chain;
+    }
+
+    std::shared_ptr<MBoxEffectChain> makeLatentChain (int numChannels, int latency, TestDelayPlugin** plugin = nullptr)
+    {
+        return makeLatentChainUnique (numChannels, latency, plugin);
+    }
+
+    // The runtime track of a song that plays a strip
+    MBoxSongPlayer::Track* findStripTrack (MBoxSongPlayer& song, const MBoxPlayerStrip& strip)
+    {
+        for (auto& track : song.m_tracks)
+            if (track.m_strip == &strip)
+                return &track;
+
+        return nullptr;
+    }
+
+    // Renders numFrames in blocks of 128 with a single 1.0 sample at frame at of one device input
+    // (of numInputs, at most 4), every other input sample silent
+    juce::AudioBuffer<float> renderImpulse (MBoxRenderer& renderer, int inputChannel, int at, int numFrames, int numInputs = 2)
+    {
+        constexpr int maxInputs = 4, numOutputs = 8;
+        numInputs = juce::jlimit (1, maxInputs, numInputs);
+        juce::AudioBuffer<float> inputs (numInputs, numFrames), outputs (numOutputs, numFrames);
+        inputs.clear();
+        inputs.setSample (inputChannel, at, 1.0f);
+
+        for (int start = 0; start < numFrames; start += 128)
+        {
+            const auto length = juce::jmin (128, numFrames - start);
+            std::array<const float*, maxInputs> in {};
+            std::array<float*, numOutputs> out;
+
+            for (int ch = 0; ch < numInputs; ++ch)
+                in[(size_t) ch] = inputs.getReadPointer (ch, start);
+
+            for (int ch = 0; ch < numOutputs; ++ch)
+                out[(size_t) ch] = outputs.getWritePointer (ch, start);
+
+            renderer.process (in.data(), numInputs, out.data(), numOutputs, length);
+        }
+
+        return outputs;
     }
 
     float largestStep (const juce::AudioBuffer<float>& buffer, int channel)
@@ -205,7 +264,7 @@ public:
             expectEquals (fromMiddle.getSample (0, fade + 10), 0.5f);
         }
 
-        beginTest ("With latency, a song's faded end is heard before the next one, and a start plays no stale audio");
+        beginTest ("Read ahead, a song's faded end is heard before the next one, and a start plays no stale audio");
         {
             MBoxPlaylist playlist ("P");
             playlist.addSong ("A");
@@ -216,7 +275,9 @@ public:
             a.setEndSongAction (EndSongAction::Continue);
             a.setEndSongDelay (0);
 
-            // A playlist padded to 1000 frames, as a latent plugin somewhere would make it
+            // Recorded tracks read 1000 frames ahead, as a latent insert somewhere would make it.
+            // A start primes the chains for that long first (the position holds), so position p
+            // is heard at output frame p + latency.
             constexpr int latency = 1000;
             const auto banks = createDefaultBanks();
             const MBoxRig rig;
@@ -224,7 +285,7 @@ public:
             juce::String error;
             auto player = buildPlaylistPlayer (playlist, context, error);
             expect (player != nullptr, error);
-            player->m_totalLatency = latency;
+            player->m_recordedReadAhead = latency;
 
             for (auto& song : player->m_songs)
                 for (auto& track : song->m_tracks)
@@ -238,7 +299,8 @@ public:
             renderer.play();
             const auto output = MBoxTest::render (renderer, bar + latency + 2000);
 
-            // Heard latency frames late, faded out up to the right locator, then song B
+            // Heard after the priming, faded out up to the right locator (the end read ahead is
+            // all heard), then song B (no end delay: primed for the read-ahead, silent)
             expectEquals (output.getSample (0, latency + 1000), 0.5f);
             expectEquals (output.getSample (0, bar + latency - 500), 0.5f, "the end still in the delay is heard");
             expectLessThan (std::abs (output.getSample (0, bar + latency - 1)), 0.01f);
@@ -448,7 +510,7 @@ public:
             expectEquals (output.getMagnitude (0, 1024, 2 * bar - 1024), 0.0f);   // bus 1: muted track, no click
         }
 
-        beginTest ("The rig's insert latency budget pads the playlist, even without a latent plugin");
+        beginTest ("The rig's insert latency budget sizes the read-ahead; the bankslot budget does nothing");
         {
             MBoxPlaylist playlist ("P");
             playlist.addSong ("Song");
@@ -461,30 +523,29 @@ public:
             juce::String error;
             auto player = buildPlaylistPlayer (playlist, context, error);
             expect (player != nullptr, error);
-            expectEquals (player->m_maxInsertLatency, 128);
-            expectEquals (player->m_totalLatency, 128);
+            expectEquals (player->m_recordedReadAhead, 128);
+            expectEquals (player->getReadAheadFrames(), 128);
 
+            // Heard on its frame: the start primes for 128 frames, then position p is output p + 128
             MBoxRenderer renderer;
             renderer.publish (std::move (player));
             MBoxTest::render (renderer, 1);
             renderer.play();
             expectEquals (MBoxTest::findOnset (MBoxTest::render (renderer, bar + 1000), 0), bar + 128);
 
-            // The bankslot budget pads the slot chains, and so every path, the same way
+            // The bankslot budget no longer pads anything
             rig.m_insertLatencyBudget = 0;
             rig.m_slotLatencyBudget = 64;
             player = buildPlaylistPlayer (playlist, context, error);
-            expectEquals (player->m_maxSlotLatency, 64);
-            expectEquals (player->m_totalLatency, 64);
-            rig.m_slotLatencyBudget = 1 << 20;
-            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxSlotLatency, MBoxRig::maxSlotLatencyBudget);
+            expectEquals (player->m_recordedReadAhead, 0);
+            expectEquals (player->getReadAheadFrames(), 0);
             rig.m_slotLatencyBudget = 0;
 
             // Out of range: clamped
             rig.m_insertLatencyBudget = -5;
-            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxInsertLatency, 0);
+            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_recordedReadAhead, 0);
             rig.m_insertLatencyBudget = 1 << 20;
-            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_maxInsertLatency, MBoxRig::maxInsertLatencyBudget);
+            expectEquals (buildPlaylistPlayer (playlist, context, error)->m_recordedReadAhead, MBoxRig::maxInsertLatencyBudget);
         }
 
         beginTest ("Input meters: raw device input peaks, stopped or playing, reset when taken, kept for the tuner's input");
@@ -902,7 +963,7 @@ public:
 
             auto player = buildPlayer (playlist);
             auto& track = player->m_songs[0]->m_tracks[0];
-            track.m_inserts[0] = makeDelayChain (2, delay, 0.01, player->m_totalLatency);
+            track.m_inserts[0] = makeDelayChain (2, delay, 0.01, player->m_recordedReadAhead);
             MBoxRenderer renderer;
             renderer.publish (std::move (player));
 
@@ -971,7 +1032,7 @@ public:
             slotChain->prepare (44100.0, 256);
             input.addSlotChain ({ 1, 1 }, std::move (slotChain));
             input.addSlotChain ({ 1, 2 }, std::make_unique<MBoxEffectChain> (1));
-            input.prepare (44100.0, 256, 0);
+            input.prepare (44100.0, 256);
             const auto slotQueries = slotPlugin->getTailQueries();
             std::vector<float> samples (256, 0.0f);
             input.process (samples.data(), 256, MBoxSlotRef { 1, 1 });
@@ -1003,7 +1064,7 @@ public:
 
             MBoxLiveInput input;
             input.addSlotChain ({ 1, 1 }, std::make_unique<MBoxEffectChain> (1));
-            input.prepare (44100.0, 256, 0);
+            input.prepare (44100.0, 256);
             expect (! input.warmUp (1.0, [] { return true; }));
         }
 
@@ -1106,7 +1167,7 @@ public:
             MBoxLiveInput input;
             input.addSlotChain ({ 1, 1 }, std::make_unique<MBoxEffectChain> (1));
             input.addSlotChain ({ 1, 2 }, std::make_unique<MBoxEffectChain> (1));
-            input.prepare (44100.0, 256, 0);
+            input.prepare (44100.0, 256);
 
             std::vector<float> samples (256);
             float minimum = 1.0f, maximum = 0.0f;
@@ -1121,6 +1182,756 @@ public:
 
             expectWithinAbsoluteError (minimum, 1.0f, 1.0e-5f);
             expectWithinAbsoluteError (maximum, 1.0f, 1.0e-5f);
+        }
+
+        //======================================================================
+        // Latency: live inputs carry only their own; recorded material is read ahead
+        //======================================================================
+        const auto impulseWav = temp.m_directory.getChildFile ("impulse.wav");
+        expect (MBoxTest::writeWav (impulseWav, 44100, [] (auto frame) { return frame == 1000 ? std::pair { 0.5f, 0.5f } : std::pair { 0.0f, 0.0f }; }).wasOk());
+        const auto sineWav = temp.m_directory.getChildFile ("sine.wav");
+        expect (MBoxTest::writeWav (sineWav, 8 * 44100, [] (auto frame)
+        {
+            const auto v = 0.4f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 331.0 * (double) frame / 44100.0);
+            return std::pair { v, -v };
+        }).wasOk());
+
+        beginTest ("A live input is delayed by its own chains only (+ its bus's master), whatever the other paths and budgets");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("A");
+            playlist.addSong ("B");
+            int guitarId = 0, bassId = 0;
+            MBoxPlaylistTrack guitar;
+            guitar.m_name = "Guitar";
+            guitar.m_physicalInput = 0;
+            guitar.m_DIOutput = 6;
+            expect (playlist.addPlayer (guitar, &guitarId).wasOk());
+            MBoxPlaylistTrack bass;
+            bass.m_name = "Bass";
+            bass.m_physicalInput = 1;
+            bass.m_DIOutput = 7;
+            expect (playlist.addPlayer (bass, &bassId).wasOk());
+            addAudioTrack (*playlist.getSongInstance ("A"), wav, { 3, 1, 1, 0 });
+            addAudioTrack (*playlist.getSongInstance ("B"), wav, { 3, 1, 1, 0 });
+
+            auto player = buildPlayer (playlist);
+            auto& a = *player->m_songs[0];
+            auto& guitarTrack = *findStripTrack (a, *player->m_strips.at (guitarId));
+            auto& bassTrack = *findStripTrack (a, *player->m_strips.at (bassId));
+
+            // Latency everywhere but on the guitar's path: a WAV's insert in this song and in
+            // another, the bass's slot chain and insert, a master on bus 2 only, the budgets
+            for (auto& track : a.m_tracks)
+                if (track.m_type == TrackType::Audio)
+                    track.m_inserts[0] = makeLatentChain (2, 500);
+
+            for (auto& track : player->m_songs[1]->m_tracks)
+                if (track.m_type == TrackType::Audio)
+                    track.m_inserts[1] = makeLatentChain (2, 700);
+
+            auto& bassInput = player->m_strips.at (bassId)->m_liveInput;
+            bassInput.addSlotChain ({ 1, 1 }, makeLatentChainUnique (1, 400));
+            bassInput.prepare (44100.0, MBoxRenderer::maxChunkSize);
+            bassTrack.m_slotChanges = { { 0, MBoxSlotRef { 1, 1 } } };
+            bassTrack.m_inserts[0] = makeLatentChain (1, 32);
+            player->m_masterChains[1] = makeLatentChain (2, 64);
+            padPlaylistPlayer (*player, 300, 44100.0, MBoxRenderer::maxChunkSize);
+            expectEquals (player->m_recordedReadAhead, 700);
+            expectEquals (player->m_maxMasterLatency, 64);
+            expect (guitarTrack.m_strip != nullptr);
+
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+            MBoxTest::render (renderer, 1);
+            renderer.play();
+            MBoxTest::render (renderer, 4000);   // primed and faded in
+
+            // The guitar: on time on bus 1 and its DI; bus 2 only adds its own master
+            auto output = renderImpulse (renderer, 0, 1000, 3000);
+            expectEquals (MBoxTest::findOnset (output, 0), 1000, "guitar, bus 1");
+            expectEquals (MBoxTest::findOnset (output, 6), 1000, "guitar, DI");
+            expectEquals (MBoxTest::findOnset (output, 2), 1000 + 64, "guitar, bus 2 (its master)");
+            expectEquals (output.getSample (7, 1400), 0.0f);
+
+            // The bass: its slot chain, its insert on bus 1, the master on bus 2
+            output = renderImpulse (renderer, 1, 1000, 3000);
+            expectEquals (MBoxTest::findOnset (output, 7), 1000 + 400, "bass, DI");
+            expectEquals (MBoxTest::findOnset (output, 0), 1000 + 400 + 32, "bass, bus 1");
+            expectEquals (MBoxTest::findOnset (output, 2), 1000 + 400 + 64, "bass, bus 2");
+        }
+
+        beginTest ("A WAV is heard on its exact transport frame on every bus, with latent inserts, masters and a budget");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            addAudioTrack (*playlist.getSongInstance ("Song"), impulseWav, { 2, 1, 1, 0 });
+            constexpr int impulse = bar + 1000;
+
+            auto player = buildPlayer (playlist);
+            auto& track = player->m_songs[0]->m_tracks[0];
+            track.m_inserts[0] = makeLatentChain (2, 300);
+            track.m_inserts[1] = makeLatentChain (2, 100);
+            player->m_masterChains[1] = makeLatentChain (2, 80);
+            padPlaylistPlayer (*player, 400, 44100.0, MBoxRenderer::maxChunkSize);
+            expectEquals (player->m_recordedReadAhead, 400);
+            expectEquals (player->getReadAheadFrames(), 480);
+
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+            MBoxTest::render (renderer, 1);
+            renderer.play();
+
+            // Primed for 480 frames from position 0, then position p is output frame p + 480
+            const auto output = MBoxTest::render (renderer, impulse + 3000);
+            expectEquals (renderer.getStatus().m_position, (std::int64_t) (impulse + 3000 - 480));
+
+            for (const auto channel : { 0, 1, 2, 3 })
+                expectEquals (MBoxTest::findOnset (output, channel), impulse + 480, "output " + juce::String (channel));
+        }
+
+        beginTest ("Read ahead, everything comes out as without latency, after the priming: count-in, clicks, cues, Continue, the song end");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("A");
+            playlist.addSong ("B");
+            auto& a = *playlist.getSongInstance ("A");
+            a.setMetronomeState (MetronomeState::On);
+            addAudioTrack (a, sineWav, { 1, 3, 1, 0 });
+            auto cues = std::make_unique<MBoxInfoTrack> (0, "Cues");
+            cues->addInfoClick ({ 2, 1, 1, 0 });
+            expect (a.addTrack (std::move (cues)).wasOk());
+            expect (a.setRightLocator ({ 4, 1, 1, 0 }).wasOk());
+            a.setEndSongAction (EndSongAction::Continue);
+            a.setEndSongDelay (1);
+            auto& b = *playlist.getSongInstance ("B");
+            b.setMetronomeState (MetronomeState::FourCountdownOnly);
+            addAudioTrack (b, sineWav, { 1, 1, 1, 0 });
+            expect (b.setRightLocator ({ 3, 1, 1, 0 }).wasOk());   // inside the WAV: its end is cut there
+
+            auto reference = buildPlayer (playlist);
+            auto latent = buildPlayer (playlist);
+            auto& la = *latent->m_songs[0];
+            la.m_tracks[0].m_inserts[0] = makeLatentChain (2, 300);
+            la.m_tracks[0].m_inserts[1] = makeLatentChain (2, 100);
+            la.m_tracks[1].m_inserts[0] = makeLatentChain (1, 200);
+            latent->m_songs[1]->m_tracks[0].m_inserts[0] = makeLatentChain (2, 250);
+            latent->m_masterChains[1] = makeLatentChain (2, 80);
+            padPlaylistPlayer (*latent, 50, 44100.0, MBoxRenderer::maxChunkSize);
+            const auto readAhead = latent->getReadAheadFrames();
+            expectEquals (readAhead, 380);
+
+            MBoxRenderer referenceRenderer, latentRenderer;
+            referenceRenderer.publish (std::move (reference));
+            latentRenderer.publish (std::move (latent));
+            MBoxTest::render (referenceRenderer, 1);
+            MBoxTest::render (latentRenderer, 1);
+            referenceRenderer.play();
+            latentRenderer.play();
+
+            constexpr int length = 7 * bar + 44100 + 4000;
+            const auto expected = MBoxTest::render (referenceRenderer, length);
+            const auto actual = MBoxTest::render (latentRenderer, length + readAhead);
+            expect (referenceRenderer.getStatus().m_state == TransportState::Stopped);
+            expect (latentRenderer.getStatus().m_state == TransportState::Stopped);
+            expectEquals (latentRenderer.getStatus().m_songIndex, 1);
+
+            for (int ch = 0; ch < 8; ++ch)
+            {
+                expectEquals (actual.getMagnitude (ch, 0, readAhead), 0.0f, "nothing while priming");
+                float difference = 0.0f;
+
+                for (int i = 0; i < length; ++i)
+                    difference = juce::jmax (difference, std::abs (actual.getSample (ch, readAhead + i) - expected.getSample (ch, i)));
+
+                expectEquals (difference, 0.0f, "output " + juce::String (ch));
+            }
+
+            // The first count-in click is there, and B's end is heard up to its right locator
+            expectGreaterThan (peak (actual, readAhead, 2000), 0.01f);
+            expectGreaterThan (peak (expected, length - 4000 - 1000, 500), 0.1f);
+        }
+
+        beginTest ("Read ahead, play from a locator and a jump while playing start on the right frame, with nothing stale");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto& song = *playlist.getSongInstance ("Song");
+            addAudioTrack (song, sineWav, { 1, 1, 1, 0 });
+            expect (song.setLeftLocator ({ 2, 1, 1, 0 }).wasOk());
+
+            auto reference = buildPlayer (playlist);
+            auto latent = buildPlayer (playlist);
+            latent->m_songs[0]->m_tracks[0].m_inserts[0] = makeLatentChain (2, 300);
+            padPlaylistPlayer (*latent, 0, 44100.0, MBoxRenderer::maxChunkSize);
+            constexpr int readAhead = 300;
+
+            MBoxRenderer referenceRenderer, latentRenderer;
+            referenceRenderer.publish (std::move (reference));
+            latentRenderer.publish (std::move (latent));
+            MBoxTest::render (referenceRenderer, 1);
+            MBoxTest::render (latentRenderer, 1);
+
+            auto expectSame = [&] (const juce::AudioBuffer<float>& expected, int expectedStart, const juce::AudioBuffer<float>& actual,
+                                   int actualStart, int length, const juce::String& what)
+            {
+                float difference = 0.0f;
+
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < length; ++i)
+                        difference = juce::jmax (difference, std::abs (actual.getSample (ch, actualStart + i) - expected.getSample (ch, expectedStart + i)));
+
+                expectEquals (difference, 0.0f, what);
+            };
+
+            // From the left locator (inside the WAV): primed, then the same fade-in on the same frames
+            referenceRenderer.play();
+            latentRenderer.play();
+            auto expected = MBoxTest::render (referenceRenderer, 20000);
+            auto actual = MBoxTest::render (latentRenderer, 20000 + readAhead);
+            expectEquals (peak (actual, 0, readAhead), 0.0f);
+            expectSame (expected, 0, actual, readAhead, 20000, "play from the left locator");
+            expectEquals (latentRenderer.getStatus().m_position, referenceRenderer.getStatus().m_position);
+
+            // A jump while playing: the same fade-out, silence while priming, then the new place
+            referenceRenderer.playFrom (3 * bar + 5000);
+            latentRenderer.playFrom (3 * bar + 5000);
+            expected = MBoxTest::render (referenceRenderer, 20000);
+            actual = MBoxTest::render (latentRenderer, 20000 + readAhead);
+            const auto jump = 512;   // the fade-out (441 frames) ends with the block it ends in
+            expectSame (expected, 0, actual, 0, jump, "fade-out");
+            expectEquals (actual.getMagnitude (0, jump, readAhead), 0.0f, "no stale audio");
+            expectSame (expected, jump, actual, jump + readAhead, 20000 - jump, "after the jump");
+            expectEquals (latentRenderer.getStatus().m_position, referenceRenderer.getStatus().m_position);
+        }
+
+        beginTest ("Read ahead, MIDI and DMX go out on their transport frames");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto& song = *playlist.getSongInstance ("Song");
+            addAudioTrack (song, wav, { 1, 1, 1, 0 });
+            auto midi = std::make_unique<MBoxMidiTrack> (0, "Keys");
+            midi->addEvent ({ 2, 1, 1, 0 }, juce::MidiMessage::noteOn (1, 60, (std::uint8_t) 100));
+            song.addTrack (std::move (midi));
+            auto lights = std::make_unique<MBoxDMXTrack> (0, "Lights");
+            MBoxDmxCue cue;
+            cue.m_start = { 1, 1, 1, 0 };
+            cue.m_end = { 2, 1, 1, 0 };
+            cue.m_universe = 1;
+            cue.m_channel = 1;
+            cue.m_startValue = 0;
+            cue.m_endValue = 255;
+            lights->addCue (cue);
+            song.addTrack (std::move (lights));
+
+            auto player = buildPlayer (playlist);
+            player->m_songs[0]->m_tracks[0].m_inserts[0] = makeLatentChain (2, 300);
+            player->m_masterChains[0] = makeLatentChain (2, 80);
+            padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+            const auto readAhead = player->getReadAheadFrames();
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+            MBoxTest::render (renderer, 1);
+
+            auto drainAll = [&renderer]
+            {
+                std::vector<MBoxRenderer::MidiOut> sent;
+                renderer.drainMidi ([&] (const MBoxRenderer::MidiOut& m) { sent.push_back (m); });
+                return sent;
+            };
+
+            // The note at bar 2: not one frame early, on its frame
+            renderer.play();
+            MBoxTest::render (renderer, readAhead + bar - 1);
+            expectEquals (renderer.getStatus().m_position, (std::int64_t) bar - 1);
+            auto sent = drainAll();
+            expect (std::none_of (sent.begin(), sent.end(), [] (const auto& m) { return (m.m_bytes[0] & 0xf0) == 0x90 && m.m_port >= 0; }));
+            MBoxTest::render (renderer, 1, 8, 0.0f, 2, 1);   // position bar - 1
+            expect (drainAll().empty(), "not one frame early");
+            MBoxTest::render (renderer, 1, 8, 0.0f, 2, 1);   // position bar
+            sent = drainAll();
+            expectEquals ((int) sent.size(), 1);
+            expect (! sent.empty() && sent[0].m_bytes[0] == 0x90);
+
+            // DMX at the position, at once after a jump; the position holds while priming
+            MBoxRenderer::DmxFrame frame;
+            renderer.playFrom (bar / 2);
+            MBoxTest::render (renderer, 600);   // the fade-out
+            MBoxTest::render (renderer, 1, 8, 0.0f, 2, 1);
+            renderer.takeDmxFrame (frame);
+            expectEquals ((int) frame.m_values[0], 128);
+            expectEquals (renderer.getStatus().m_position, (std::int64_t) bar / 2);
+        }
+
+        beginTest ("A rebuild within the insert budget stays aligned; latency changes rebuild only for recorded paths");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            auto& song = *playlist.getSongInstance ("Song");
+            addAudioTrack (song, impulseWav, { 2, 1, 1, 0 });
+            int playerId = 0;
+            MBoxPlaylistTrack guitar;
+            guitar.m_name = "Guitar";
+            expect (playlist.addPlayer (guitar, &playerId).wasOk());
+
+            MBoxRig rig;
+            rig.m_insertLatencyBudget = 256;
+            const auto banks = createDefaultBanks();
+            const MBoxPlayerBuildContext context { m_clips, nullptr, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.0, {}, {}, {} };
+            juce::String error;
+            auto player = buildPlaylistPlayer (playlist, context, error);
+            expect (player != nullptr, error);
+            expectEquals (player->m_recordedReadAhead, 256);
+
+            // A WAV added: rebuilt alone, its new inserts padded to the read-ahead
+            addAudioTrack (song, impulseWav, { 3, 1, 1, 0 });
+            auto rebuilt = rebuildSongPlayer (playlist, "Song", *player, context, error);
+            expect (rebuilt != nullptr, error);
+            MBoxRenderer renderer;
+            renderer.publish (std::move (rebuilt));
+            MBoxTest::render (renderer, 1);
+            renderer.play();
+            const auto output = MBoxTest::render (renderer, 2 * bar + 3000);
+            expectEquals (MBoxTest::findOnset (output, 0), bar + 1000 + 256);
+            expectEquals (MBoxTest::findOnset (output, 0, bar + 2000), 2 * bar + 1000 + 256);
+
+            // Latency changes: a live input's chains need no rebuild, a recorded insert or a master does
+            auto changing = buildPlayer (playlist);
+            auto& tracks = changing->m_songs[0]->m_tracks;
+            auto* physical = findStripTrack (*changing->m_songs[0], *changing->m_strips.at (playerId));
+            TestDelayPlugin *slotPlugin = nullptr, *liveInsert = nullptr, *recordedInsert = nullptr, *masterPlugin = nullptr;
+            auto& liveInput = changing->m_strips.at (playerId)->m_liveInput;
+            liveInput.addSlotChain ({ 1, 3 }, makeLatentChainUnique (1, 10, &slotPlugin));
+            physical->m_inserts[0] = makeLatentChain (1, 10, &liveInsert);
+            tracks[0].m_inserts[0] = makeLatentChain (2, 10, &recordedInsert);
+            changing->m_masterChains[1] = makeLatentChain (2, 10, &masterPlugin);
+            padPlaylistPlayer (*changing, 0, 44100.0, MBoxRenderer::maxChunkSize);
+            bool live = false;
+            expect (! changing->takeLatencyChange (&live));
+            expect (! live);
+
+            slotPlugin->changeLatency (20);
+            expect (! changing->takeLatencyChange (&live), "a slot chain: no rebuild");
+            expect (live);
+            liveInsert->changeLatency (20);
+            expect (! changing->takeLatencyChange (&live), "a physical track's insert: no rebuild");
+            expect (live);
+            recordedInsert->changeLatency (20);
+            expect (changing->takeLatencyChange (&live), "a WAV's insert: rebuild");
+            expect (! live);
+            masterPlugin->changeLatency (20);
+            expect (changing->takeLatencyChange(), "a master: rebuild");
+        }
+
+        beginTest ("Switching between slot chains of different latencies crossfades in line at the output");
+        {
+            for (const auto toSlower : { false, true })
+            {
+                MBoxLiveInput input;
+                input.addSlotChain ({ 1, 1 }, makeLatentChainUnique (1, 100));
+                input.addSlotChain ({ 1, 2 }, std::make_unique<MBoxEffectChain> (1));
+                input.getSlotChain ({ 1, 2 })->prepare (44100.0, 256);
+                input.prepare (44100.0, 256);
+
+                const MBoxSlotRef first { 1, toSlower ? 2 : 1 }, second { 1, toSlower ? 1 : 2 };
+                std::vector<float> samples (256);
+                float minimum = 1.0f, maximum = 0.0f;
+
+                for (int block = 0; block < 20; ++block)
+                {
+                    std::fill (samples.begin(), samples.end(), 1.0f);
+                    input.process (samples.data(), 256, block < 10 ? first : second);
+
+                    if (block >= 2)
+                    {
+                        minimum = juce::jmin (minimum, *std::min_element (samples.begin(), samples.end()));
+                        maximum = juce::jmax (maximum, *std::max_element (samples.begin(), samples.end()));
+                    }
+                }
+
+                expectWithinAbsoluteError (minimum, 1.0f, 1.0e-5f, toSlower ? "to the slower chain" : "to the faster chain");
+                expectWithinAbsoluteError (maximum, 1.0f, 1.0e-5f, toSlower ? "to the slower chain" : "to the faster chain");
+            }
+        }
+
+        beginTest ("Read ahead, analysis taps with the analyzer's offsets all see a WAV impulse on its song frame");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            addAudioTrack (*playlist.getSongInstance ("Song"), impulseWav, { 2, 1, 1, 0 });
+            constexpr std::int64_t impulse = bar + 1000, start = bar + 37, end = bar + 30001;
+
+            auto player = buildPlayer (playlist);
+            auto& track = player->m_songs[0]->m_tracks[0];
+            track.m_inserts[0] = makeLatentChain (2, 300);
+            track.m_inserts[1] = makeLatentChain (2, 100);
+            player->m_masterChains[1] = makeLatentChain (2, 80);
+            padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+            const std::int64_t readAhead = player->getReadAheadFrames(), masterLatency = player->m_maxMasterLatency;
+            expectEquals ((int) readAhead, 380);
+
+            // MBoxAnalyzer's offsets: a WAV source -(R + Mmax), a recorded track after its inserts -Mmax, a master 0
+            auto makeTap = [&] (std::int64_t offset)
+            {
+                return std::make_unique<MBoxAnalysisTap> (MBoxAnalysisTapConfiguration(), 2, offset, start, end, 88200);
+            };
+
+            auto source = makeTap (-readAhead), inserts1 = makeTap (-masterLatency), inserts2 = makeTap (-masterLatency);
+            auto master1 = makeTap (0), master2 = makeTap (0);
+            const auto* published = player.get();
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+            MBoxTest::render (renderer, 1);
+
+            MBoxAnalysisCapturePlan plan;
+            plan.m_playerGeneration = published->m_generation;
+            plan.m_songIndex = 0;
+            plan.m_tracks.resize (1);
+            plan.m_tracks[0].m_wavSource = source.get();
+            plan.m_tracks[0].m_postInserts[0] = inserts1.get();
+            plan.m_tracks[0].m_postInserts[1] = inserts2.get();
+            plan.m_masters[0] = master1.get();
+            plan.m_masters[1] = master2.get();
+            plan.m_playStartFrame = start - 441;
+            plan.m_stopFrame = end;
+            plan.m_returnFrame = start;
+
+            renderer.setCapturePlan (&plan);
+            renderer.playAnalysis();
+            MBoxTest::render (renderer, 128 * 260);
+            expect (plan.m_finished.load());
+            expectEquals (plan.m_interruption.load(), (int) MBoxAnalysisCapturePlan::None);
+
+            for (auto* tap : { source.get(), inserts1.get(), inserts2.get(), master1.get(), master2.get() })
+            {
+                expectEquals ((int) tap->getCapturedSamples(), (int) (end - start));
+
+                std::vector<float> left (MBoxRenderer::maxChunkSize), right (MBoxRenderer::maxChunkSize);
+                float* out[] = { left.data(), right.data() };
+                MBoxCaptureBlock block;
+                std::int64_t found = -1, expected = start;
+
+                while (tap->getBuffer().tryPop (block, out))
+                {
+                    expectEquals (block.m_songSample, expected, "contiguous");
+                    expected += block.m_numFrames;
+
+                    for (int i = 0; i < block.m_numFrames && found < 0; ++i)
+                        if (std::abs (left[(size_t) i]) > 0.1f)
+                            found = block.m_songSample + i;
+                }
+
+                expectEquals (found, impulse);
+            }
+
+            renderer.setCapturePlan (nullptr);
+            MBoxTest::render (renderer, 128);
+        }
+
+        beginTest ("getLatency() reports each live input's own figures");
+        {
+            MBoxTest::TemporaryDirectory coreTemp;
+            MBoxCoreOptions options;
+            options.m_dataDirectory = coreTemp.m_directory.getFullPathName().toStdString();
+            options.m_tcpPort = 0;
+            options.m_openAudioDevice = false;
+            MBoxCoreAudio core (options);
+            expect (core.getInitialisationResult().wasOk(), core.getInitialisationResult().m_message);
+
+            expect (! core.getLatency().m_playlistLoaded);
+            expectEquals (core.getLatency().getTotalSamples (1), 0);
+            expect (core.addPlaylist ("Set").wasOk());
+            expect (core.addSong ("Set", "First").wasOk());
+            auto physical = std::make_unique<MBoxPhysicalTrack> (0, "Guitar");
+            physical->setPhysicalInput (1);
+            int trackId = 0;
+            expect (core.getSongInstance ("Set", "First")->addTrack (std::move (physical), &trackId).wasOk());
+            expect (core.songChanged ("Set", "First").wasOk());
+            core.getRig()->m_insertLatencyBudget = 64;
+            expect (core.rigChanged().wasOk());
+            expect (core.selectSong ("Set", "First").wasOk());
+            expect (MBoxTest::waitUntil ([&] { return ! core.getTransportInfo().m_loading && core.getLatency().m_playlistLoaded
+                                                     && core.getLatency().m_recordedReadAhead == 64; }));
+
+            const auto latency = core.getLatency();
+            expectEquals (latency.m_masterAlignment, 0);
+            expectEquals ((int) latency.m_masterChains.size(), numberOfMixBus);
+            expectEquals ((int) latency.m_liveInputs.size(), 1);
+
+            if (latency.m_liveInputs.size() == 1)
+            {
+                const auto& live = latency.m_liveInputs[0];
+                expectEquals (live.m_trackId, trackId);
+                expectEquals (juce::String (live.m_name), juce::String ("Guitar"));
+                expectEquals (live.m_input, 1);
+                expectEquals (live.m_slotChain, 0);
+                expectEquals ((int) live.m_inserts.size(), numberOfMixBus);
+                expectEquals (latency.getInputTotalSamples (0, 1), latency.m_deviceInput + latency.m_deviceOutput,
+                              "the read-ahead costs it nothing");
+                expectEquals (latency.getTotalSamples (2), latency.getInputTotalSamples (0, 2));
+            }
+        }
+
+        //======================================================================
+        // Latency policy: live inputs bypassing the master, alignment groups
+        //======================================================================
+        beginTest ("Live inputs bypassing a latent master: no master delay nor processing; a WAV stays on its frame on every bus");
+        {
+            struct Case { int m_master1, m_master2; bool m_bypass1, m_bypass2; };
+
+            for (const auto& c : { Case { 0, 80, false, true },      // a latent master on one bus, bypassed
+                                   Case { 80, 80, true, true },      // on both, both bypassed
+                                   Case { 50, 120, false, true },    // different latencies, the longer bypassed
+                                   Case { 50, 120, true, false } })  // the shorter bypassed
+            {
+                const auto name = juce::String (c.m_master1) + "/" + juce::String (c.m_master2) + " bypass "
+                                + juce::String ((int) c.m_bypass1) + juce::String ((int) c.m_bypass2) + ": ";
+                MBoxPlaylist playlist ("P");
+                playlist.addSong ("Song");
+                addAudioTrack (*playlist.getSongInstance ("Song"), impulseWav, { 2, 1, 1, 0 });
+                MBoxPlaylistTrack guitar;
+                guitar.m_name = "Guitar";
+                expect (playlist.addPlayer (guitar).wasOk());
+
+                auto player = buildPlayer (playlist);
+
+                if (c.m_master1 > 0)  player->m_masterChains[0] = makeLatentChain (2, c.m_master1);
+                if (c.m_master2 > 0)  player->m_masterChains[1] = makeLatentChain (2, c.m_master2);
+
+                padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+                const auto readAhead = player->getReadAheadFrames();
+                expectEquals (readAhead, juce::jmax (c.m_master1, c.m_master2));
+
+                MBoxRenderer renderer;
+                renderer.setLiveBypassesMaster (1, c.m_bypass1);
+                renderer.setLiveBypassesMaster (2, c.m_bypass2);
+                renderer.publish (std::move (player));
+                MBoxTest::render (renderer, 1);
+                renderer.play();
+                MBoxTest::render (renderer, 4000);   // primed, faded in, the routing settled
+
+                // The live impulse: a bypassed bus hears it at once, and nothing of it comes
+                // through the master (which would delay it by its latency)
+                const auto output = renderImpulse (renderer, 0, 1000, 3000);
+                const int masters[] = { c.m_master1, c.m_master2 };
+                const bool bypasses[] = { c.m_bypass1, c.m_bypass2 };
+
+                for (int bus = 0; bus < 2; ++bus)
+                {
+                    const auto channel = bus * 2;
+                    expectEquals (MBoxTest::findOnset (output, channel), 1000 + (bypasses[bus] ? 0 : masters[bus]),
+                                  name + "live, bus " + juce::String (bus + 1));
+
+                    if (bypasses[bus] && masters[bus] > 0)
+                        expectEquals (output.getMagnitude (channel, 1001, 2000), 0.0f, name + "nothing through the master");
+                }
+
+                // The WAV impulse: heard on its transport frame on both buses, through the masters
+                const auto position = renderer.getStatus().m_position;
+                constexpr std::int64_t impulse = bar + 1000;
+                const auto wavOutput = MBoxTest::render (renderer, (int) (impulse - position) + 2000);
+
+                for (const auto channel : { 0, 1, 2, 3 })
+                    expectEquals (MBoxTest::findOnset (wavOutput, channel), (int) (impulse - position),
+                                  name + "WAV, output " + juce::String (channel));
+            }
+        }
+
+        beginTest ("Switching the master bypass while audio runs crossfades without a discontinuity");
+        {
+            for (const auto masterLatency : { 0, 100 })
+            {
+                MBoxPlaylist playlist ("P");
+                playlist.addSong ("Song");
+                MBoxPlaylistTrack guitar;
+                guitar.m_name = "Guitar";
+                expect (playlist.addPlayer (guitar).wasOk());
+
+                auto player = buildPlayer (playlist);
+
+                if (masterLatency > 0)
+                    player->m_masterChains[0] = makeLatentChain (2, masterLatency);
+
+                padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+                MBoxRenderer renderer;
+                renderer.publish (std::move (player));
+                MBoxTest::render (renderer, 1);
+                renderer.play();
+
+                // A steady live signal: its level on bus 1 must not move through either switch
+                MBoxTest::render (renderer, 4000, 8, 0.5f);
+                const auto before = MBoxTest::render (renderer, 256, 8, 0.5f);
+                const auto steady = before.getSample (0, 255);
+                renderer.setLiveBypassesMaster (1, true);
+                const auto on = MBoxTest::render (renderer, 2000, 8, 0.5f);
+                renderer.setLiveBypassesMaster (1, false);
+                const auto off = MBoxTest::render (renderer, 2000, 8, 0.5f);
+
+                const auto name = "master latency " + juce::String (masterLatency);
+                expect (steady > 0.3f, name);
+
+                for (const auto* buffer : { &on, &off })
+                {
+                    const auto range = juce::FloatVectorOperations::findMinAndMax (buffer->getReadPointer (0), buffer->getNumSamples());
+                    expectWithinAbsoluteError (range.getStart(), steady, 1.0e-4f, name);
+                    expectWithinAbsoluteError (range.getEnd(), steady, 1.0e-4f, name);
+                    expect (largestStep (*buffer, 0) < 1.0e-4f, name + ": no step");
+                }
+            }
+        }
+
+        beginTest ("Back to no bypass, the output is bit-identical to a renderer that never bypassed");
+        {
+            auto makePlayer = [&]
+            {
+                MBoxPlaylist playlist ("P");
+                playlist.addSong ("Song");
+                addAudioTrack (*playlist.getSongInstance ("Song"), sineWav, { 1, 1, 1, 0 });
+                MBoxPlaylistTrack guitar;
+                guitar.m_name = "Guitar";
+                expect (playlist.addPlayer (guitar).wasOk());
+                auto player = buildPlayer (playlist);
+                player->m_masterChains[0] = makeLatentChain (2, 64);
+                player->m_songs[0]->m_tracks[0].m_inserts[1] = makeLatentChain (2, 32);
+                padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+                return player;
+            };
+
+            MBoxRenderer reference, toggled;
+            reference.publish (makePlayer());
+            toggled.publish (makePlayer());
+
+            for (auto* r : { &reference, &toggled })
+            {
+                MBoxTest::render (*r, 1);
+                r->play();
+            }
+
+            MBoxTest::render (reference, 3000, 8, 0.25f);
+            toggled.setLiveBypassesMaster (1, true);
+            MBoxTest::render (toggled, 1500, 8, 0.25f);
+            toggled.setLiveBypassesMaster (1, false);
+            MBoxTest::render (toggled, 1500, 8, 0.25f);
+
+            const auto expected = MBoxTest::render (reference, 4096, 8, 0.25f);
+            const auto actual = MBoxTest::render (toggled, 4096, 8, 0.25f);
+            bool identical = true;
+
+            for (int channel = 0; channel < 4; ++channel)
+                for (int i = 0; i < expected.getNumSamples(); ++i)
+                    identical = identical && juce::exactlyEqual (expected.getSample (channel, i), actual.getSample (channel, i));
+
+            expect (identical);
+        }
+
+        beginTest ("Alignment groups: members stay aligned on each bus, whatever their slots; others keep their own latency");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            int micId = 0, diId = 0, otherId = 0;
+            MBoxPlaylistTrack mic, di, other;
+            mic.m_name = "Mic";
+            mic.m_physicalInput = 0;
+            mic.m_alignmentGroup = 1;
+            di.m_name = "DI";
+            di.m_physicalInput = 1;
+            di.m_alignmentGroup = 1;
+            other.m_name = "Other";
+            other.m_physicalInput = 2;
+            expect (playlist.addPlayer (mic, &micId).wasOk());
+            expect (playlist.addPlayer (di, &diId).wasOk());
+            expect (playlist.addPlayer (other, &otherId).wasOk());
+
+            auto player = buildPlayer (playlist);
+            auto& song = *player->m_songs[0];
+            auto& micStrip = *player->m_strips.at (micId);
+            auto& diStrip = *player->m_strips.at (diId);
+            auto& otherStrip = *player->m_strips.at (otherId);
+            expectEquals (micStrip.m_alignmentGroup, 1);
+            expectEquals (otherStrip.m_alignmentGroup, 0);
+
+            // The mic: no slot chain, a 50-sample insert on bus 1. The DI: a 100-sample slot
+            // (then a dry one), a 30-sample insert on bus 2. The other input: a 40-sample slot.
+            auto& micTrack = *findStripTrack (song, micStrip);
+            auto& diTrack = *findStripTrack (song, diStrip);
+            auto& otherTrack = *findStripTrack (song, otherStrip);
+            micTrack.m_inserts[0] = makeLatentChain (1, 50);
+            diStrip.m_liveInput.addSlotChain ({ 1, 1 }, makeLatentChainUnique (1, 100));
+            diStrip.m_liveInput.addSlotChain ({ 1, 2 }, std::make_unique<MBoxEffectChain> (1));
+            diStrip.m_liveInput.getSlotChain ({ 1, 2 })->prepare (44100.0, MBoxRenderer::maxChunkSize);
+            diStrip.m_liveInput.prepare (44100.0, MBoxRenderer::maxChunkSize);
+            diTrack.m_slotChanges = { { 0, MBoxSlotRef { 1, 1 } }, { 20000, MBoxSlotRef { 1, 2 } } };
+            diTrack.m_inserts[1] = makeLatentChain (1, 30);
+            otherStrip.m_liveInput.addSlotChain ({ 2, 1 }, makeLatentChainUnique (1, 40));
+            otherStrip.m_liveInput.prepare (44100.0, MBoxRenderer::maxChunkSize);
+            otherTrack.m_slotChanges = { { 0, MBoxSlotRef { 2, 1 } } };
+            padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+
+            // Bus 1: max (0 + 50, 100 + 0) = 100; bus 2: max (0 + 0, 100 + 30) = 130
+            expectEquals (diStrip.m_liveInput.getLatencySamples (MBoxSlotRef { 1, 2 }), 100, "the dry slot padded to the longest");
+            expectEquals (micStrip.m_liveInput.getLatencySamples (std::nullopt) + micTrack.m_inserts[0]->getTotalLatencySamples(), 100,
+                          "the analyzer's figures for the mic on bus 1");
+            expectEquals (diStrip.m_liveInput.getLatencySamples (MBoxSlotRef { 1, 1 }) + diTrack.m_inserts[1]->getTotalLatencySamples(), 130,
+                          "the analyzer's figures for the DI on bus 2");
+            expectEquals (otherStrip.m_liveInput.getLatencySamples (MBoxSlotRef { 2, 1 }), 40);
+
+            MBoxRenderer renderer;
+            renderer.publish (std::move (player));
+            MBoxTest::render (renderer, 1);
+            renderer.play();
+            MBoxTest::render (renderer, 4000, 8, 0.0f, 3);
+
+            auto check = [&] (const juce::String& when)
+            {
+                for (const auto& [input, bus1, bus2] : { std::tuple { 0, 100, 130 }, std::tuple { 1, 100, 130 }, std::tuple { 2, 40, 40 } })
+                {
+                    const auto output = renderImpulse (renderer, input, 1000, 3000, 3);
+                    const auto name = when + ", input " + juce::String (input + 1);
+                    expectEquals (MBoxTest::findOnset (output, 0), 1000 + bus1, name + ", bus 1");
+                    expectEquals (MBoxTest::findOnset (output, 2), 1000 + bus2, name + ", bus 2");
+                }
+            };
+
+            check ("on the DI's latent slot");
+
+            // The DI switches to its dry slot at frame 20000: its timing doesn't move
+            MBoxTest::render (renderer, 20000 - (int) renderer.getStatus().m_position + 2000, 8, 0.0f, 3);
+            expect (renderer.getStatus().m_position > 20000);
+            check ("after the DI's slot switch");
+        }
+
+        beginTest ("Alignment groups: a change of group or of a member's latency takes a full build");
+        {
+            MBoxPlaylist playlist ("P");
+            playlist.addSong ("Song");
+            int micId = 0, diId = 0;
+            MBoxPlaylistTrack mic, di;
+            mic.m_name = "Mic";
+            di.m_name = "DI";
+            di.m_alignmentGroup = 2;
+            expect (playlist.addPlayer (mic, &micId).wasOk());
+            expect (playlist.addPlayer (di, &diId).wasOk());
+
+            auto player = buildPlayer (playlist);
+            juce::String error;
+            expect (rebuildSongPlayer (playlist, "Song", *player, makeContext(), error) != nullptr, "nothing changed: a song rebuild");
+            expect (playlist.setPlayerAlignmentGroup (micId, 2).wasOk());
+            expect (rebuildSongPlayer (playlist, "Song", *player, makeContext(), error) == nullptr, "a group changed");
+            expect (error.isEmpty());
+
+            // A member's slot chain changing its latency: a rebuild (not for a player of no group)
+            TestDelayPlugin *memberPlugin = nullptr, *otherPlugin = nullptr;
+            player->m_strips.at (diId)->m_liveInput.addSlotChain ({ 1, 1 }, makeLatentChainUnique (1, 10, &memberPlugin));
+            player->m_strips.at (micId)->m_liveInput.addSlotChain ({ 1, 1 }, makeLatentChainUnique (1, 10, &otherPlugin));
+            padPlaylistPlayer (*player, 0, 44100.0, MBoxRenderer::maxChunkSize);
+            bool live = false;
+            expect (! player->takeLatencyChange (&live));
+            otherPlugin->changeLatency (20);
+            expect (! player->takeLatencyChange (&live), "outside a group: no rebuild");
+            expect (live);
+            memberPlugin->changeLatency (20);
+            expect (player->takeLatencyChange (&live), "a group member: rebuild");
         }
 
        #if JUCE_MAC
@@ -1165,8 +1976,7 @@ public:
             // added to the running strip while the audio thread renders, then used
             auto banks = createDefaultBanks();
             banks[0].m_bankSlots[1].m_effectChain = { delay };
-            MBoxRig rig;
-            rig.m_slotLatencyBudget = 512;   // room for the plugin's latency, if any
+            const MBoxRig rig;   // no budget needed: a slot chain isn't padded, whatever its latency
             const MBoxPlayerBuildContext context { m_clips, &host, banks, rig, 44100.0, MBoxRenderer::maxChunkSize, 0.1, {}, {}, {} };
 
             MBoxPlaylist playlist ("P");

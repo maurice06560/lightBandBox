@@ -70,6 +70,10 @@ public:
         // Its reading is cleared.
         virtual void sessionTunerChanged() {}
 
+        // The library's latency figures changed (a latency event: a plugin's latency, a slot
+        // switch, the device, the bypass or warning settings). See MBoxCoreAudio::getLatency.
+        virtual void sessionLatencyChanged() {}
+
         // The tuner's pitch in Hz, about 20 times per second while it hears one; nullopt once
         // it's lost
         virtual void sessionTunerReading (std::optional<double>) {}
@@ -211,11 +215,16 @@ public:
     // Applied live (no rebuild) when the song is loaded; otherwise saved for the next load.
     juce::Result setTrackInput (int trackId, int input);
     juce::Result setTrackDIOutput (int trackId, int output);
+    // The alignment group (0 for none) of a physical track's player: rebuilds the loaded
+    // playlist (a short fade when audio sounds); otherwise saved for the next load
+    juce::Result setTrackAlignmentGroup (int trackId, int group);
     juce::Result setMasterVolume (double volumeDb);
     juce::Result setMasterBalance (double balance);
     juce::Result setMetronomeVolume (double volumeDb);
     // Whether the click plays in the selected bus at all (rack-wide)
     juce::Result setMetronomeInMix (bool on);
+    // Whether the selected bus's live inputs bypass its master chain (rack-wide, live)
+    juce::Result setLiveBypassesMaster (bool bypass);
 
     // The selected song's metronome. Allowed at any time, and applied live (no rebuild).
     juce::Result setMetronomeState (MetronomeState state);

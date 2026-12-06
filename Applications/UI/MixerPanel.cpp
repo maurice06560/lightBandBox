@@ -34,6 +34,10 @@ namespace
     mixer's insert scroll bar, or the wheel over the inserts, scrolls them all together. Clicking a plugin opens its window (during playback too, heard live); its ×
     (shown on hover) or its right-click menu removes it, and the menu bypasses it. Adding and
     removing are refused while a song plays or is paused.
+
+    A running plugin with latency shows it (in samples) after its name; when the chain is a live
+    latency offender (on a live input's path, above the rig's warning threshold), its pills are
+    outlined in the warning colour. The tooltip gives the plugin's and the chain's latency.
 */
 class MixerPanel::InsertSlots final : public juce::Component,
                                       public juce::TooltipClient
@@ -103,6 +107,7 @@ public:
         }
 
         g.setFont (ui::LookAndFeel::makeFont (10.0f, true));
+        const auto chainLatency = m_session.getCore().getEffectChainLatency (target());
 
         for (int row = 0; row <= count; ++row)
         {
@@ -131,8 +136,10 @@ public:
             g.setGradientFill (juce::ColourGradient (base.withAlpha (hovered ? 0.65f : 0.45f), area.getTopLeft(),
                                                      base.darker (0.6f).withAlpha (0.55f), area.getBottomLeft(), false));
             g.fillRoundedRectangle (area, area.getHeight() / 2.0f);
-            g.setColour (base.withAlpha (0.8f));
-            g.drawRoundedRectangle (area.reduced (0.5f), area.getHeight() / 2.0f, 1.0f);
+            const auto latency = pluginLatency (row);
+            const auto offender = chainLatency.m_warning && latency > 0;
+            g.setColour (offender ? palette.accentWarm : base.withAlpha (0.8f));
+            g.drawRoundedRectangle (area.reduced (0.5f), area.getHeight() / 2.0f, offender ? 1.5f : 1.0f);
 
             auto text = area.reduced (6.0f, 0.0f);
 
@@ -141,6 +148,16 @@ public:
                 g.setColour (juce::Colours::white.withAlpha (m_hoverRemove ? 1.0f : 0.6f));
                 g.drawText (juce::String (juce::CharPointer_UTF8 ("\xc3\x97")), removeBounds (row).toFloat(), juce::Justification::centred, false);
                 text.removeFromRight (8.0f);
+            }
+
+            // Its latency, when it has some: on the right, in the warning colour for an offender
+            if (latency > 0)
+            {
+                const auto label = juce::String (latency);
+                const auto width = juce::jmin (text.getWidth() / 2.0f,
+                                               juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), label) + 3.0f);
+                g.setColour (offender ? palette.accentWarm.brighter (0.3f) : juce::Colours::white.withAlpha (0.6f));
+                g.drawText (label, text.removeFromRight (width), juce::Justification::centredRight, false);
             }
 
             g.setColour (juce::Colours::white.withAlpha (0.95f));
@@ -200,8 +217,20 @@ public:
             return "Add a plugin to this strip";
 
         const auto& effect = (*inserts)[(size_t) m_hoverRow];
-        return effect.m_name + " by " + effect.m_manufacturer + " (" + PluginMenu::formatLabel (effect.m_format) + ")"
-             + (effect.m_bypassed ? ", bypassed" : "") + ". Click to open; right-click for more; x to remove.";
+        auto tip = effect.m_name + " by " + effect.m_manufacturer + " (" + PluginMenu::formatLabel (effect.m_format) + ")"
+                 + (effect.m_bypassed ? ", bypassed" : "") + ". Click to open; right-click for more; x to remove.";
+
+        // Latency: the plugin's and the whole chain's, while it runs
+        if (const auto chain = m_session.getCore().getEffectChainLatency (target()); chain.m_running)
+        {
+            tip << "\nLatency: " << pluginLatency (m_hoverRow) << " samples (this chain: " << chain.m_latencySamples << ")";
+
+            if (chain.m_warning)
+                tip << ". Above the live latency warning (" << m_session.getCore().getLiveLatencyWarning()
+                    << " samples): every live input through this chain hears it late.";
+        }
+
+        return tip;
     }
 
     /** How many rows a strip with this many inserts needs: the plugins and the Add pill. */
@@ -281,6 +310,13 @@ private:
             setMouseCursor (onMore ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
             repaint();
         }
+    }
+
+    /** The latency a running plugin of this chain reports now, 0 when not running. */
+    int pluginLatency (int row) const
+    {
+        const auto plugins = m_session.getCore().getRunningPlugins (target(), row);
+        return plugins.empty() || plugins.front() == nullptr ? 0 : plugins.front()->getLatencySamples();
     }
 
     MBoxEffectTarget target() const
@@ -419,7 +455,11 @@ struct MixerPanel::Strip final : public juce::Component
         if (trackId == masterId)
         {
             output.setTooltip ("The outputs this mix goes to");
+            liveBypass.setTooltip ("L (live direct): the live inputs bypass this mix's master plugins, for in-ear mixes. Musicians then "
+                                   "get none of the master's latency, and none of its processing (no limiter, no EQ on them); "
+                                   "the WAVs and clicks still go through it. The master volume and balance still apply.");
             addAndMakeVisible (output);
+            addAndMakeVisible (liveBypass);
             addAndMakeVisible (balance);
         }
         else if (trackId == clickId)
@@ -446,8 +486,9 @@ struct MixerPanel::Strip final : public juce::Component
 
         auto buttons = area.removeFromBottom (buttonsHeight);
         area.removeFromBottom (buttonsGap);
-        output.setBounds (buttons.reduced (1, 0));
         clickOn.setBounds (buttons.reduced (1, 0));
+        liveBypass.setBounds (buttons.removeFromRight (buttons.getWidth() / 2).reduced (1, 0));
+        output.setBounds (buttons.reduced (1, 0));
         mute.setBounds (buttons.removeFromLeft (buttons.getWidth() / 2).reduced (1, 0));
         solo.setBounds (buttons.reduced (1, 0));
 
@@ -522,6 +563,7 @@ struct MixerPanel::Strip final : public juce::Component
     ui::Button solo { "S", ui::Button::Variant::Solo, true };
     ui::Knob balance { "Balance", false };
     ui::Button output { "1/2" };
+    ui::Button liveBypass { "L", ui::Button::Variant::Standard, true };   // master strip: live inputs bypass the master
     ui::Button clickOn { "On", ui::Button::Variant::Standard, true };
     juce::String name;
     juce::Rectangle<int> plate;
@@ -773,6 +815,7 @@ void MixerPanel::sessionChanged()
             strip->output.setButtonText (outputsText (m_session, mixBus.getOutputs()));
             strip->output.setTooltip ("Where " + mixBus.getName() + " goes (for every song)");
             strip->output.setEnabled (! locked);
+            strip->liveBypass.setToggleState (mixBus.doesLiveBypassMaster(), juce::dontSendNotification);
             strip->name = mixBus.getName();
             strip->repaint();
             continue;
@@ -882,6 +925,7 @@ void MixerPanel::rebuildStrips()
         master->name = "Master";
         master->fader.onVolumeChange = [this] (float decibels) { m_session.setMasterVolume (UIHelpers::fromFaderDb (decibels)); };
         master->balance.onValueChange = [this, masterPtr] { m_session.setMasterBalance (masterPtr->balance.getValue() / balanceScale); };
+        master->liveBypass.onClick = [this, masterPtr] { m_session.setLiveBypassesMaster (masterPtr->liveBypass.getToggleState()); };
         master->output.onClick = [this, masterPtr]
         {
             const auto device = m_session.getCore().getCurrentDevice();
@@ -932,6 +976,14 @@ juce::String MixerPanel::outputsText (Session& session, std::pair<int, int> outp
         return "N/A";
 
     return ListEditorPanel::outputsText (outputs);
+}
+
+void MixerPanel::sessionLatencyChanged()
+{
+    // A plugin's latency, the warning threshold or a bypass changed: the pills show them
+    for (auto& strip : m_strips)
+        if (strip->inserts != nullptr)
+            strip->inserts->repaint();
 }
 
 void MixerPanel::timerCallback()

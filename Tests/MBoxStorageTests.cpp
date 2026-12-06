@@ -56,6 +56,60 @@ public:
             // WAVs inside the song folder are stored relative to it
             const auto trackJson = MBoxStorage::tracksToJson (song, tracksDirectory)["tracks"][0];
             expectEquals (trackJson["file"].toString(), juce::String ("media/backing.wav"));
+
+            // The latency policy: the warning threshold, the bypass per bus, the alignment group
+            expectEquals (loadedRig.m_liveLatencyWarningSamples, 64);
+            expect (! loadedRig.m_mixBuses[0].doesLiveBypassMaster());
+            expect (loadedRig.m_mixBuses[1].doesLiveBypassMaster());
+            const auto& loadedPlayers = loadedPlaylists[0]->getPlayers();
+            expectEquals ((int) loadedPlayers.size(), 1);
+            expectEquals (loadedPlayers.front().m_alignmentGroup, 3);
+            const auto* closerGuitar = MBoxPlaylist::getPlayerTrack (*loadedPlaylists[0]->getSongInstance ("Closer"),
+                                                                     loadedPlayers.front().m_id);
+            expect (closerGuitar != nullptr && closerGuitar->getAlignmentGroup() == 3, "the player's group in every song");
+        }
+
+        beginTest ("Files written before the latency policy load with its defaults");
+        {
+            MBoxTest::TemporaryDirectory temp;
+            const MBoxStorage storage (temp.m_directory);
+            MBoxPlaylists playlists;
+            MBoxRig rig;
+            auto banks = createDefaultBanks();
+            buildExample (storage, playlists, rig, banks);
+            expect (storage.save (playlists, rig, banks).wasOk());
+
+            // Take the new keys out, as an older build wrote them
+            const auto rigFile = temp.m_directory.getChildFile ("rig.json");
+            auto rigJson = juce::JSON::parse (rigFile);
+            rigJson.getDynamicObject()->removeProperty ("liveLatencyWarning");
+
+            for (auto& bus : *rigJson["mixBuses"].getArray())
+                bus.getDynamicObject()->removeProperty ("liveBypassesMaster");
+
+            expect (rigFile.replaceWithText (juce::JSON::toString (rigJson)));
+
+            const auto tracksFile = storage.getTracksDirectory ("Tour", "Opener").getChildFile ("track.json");
+            const auto tracksText = tracksFile.loadFileAsString();
+            expect (tracksText.contains ("\"alignmentGroup\""));
+            auto tracksJson = juce::JSON::parse (tracksText);
+
+            for (auto& track : *tracksJson["tracks"].getArray())
+                track.getDynamicObject()->removeProperty ("alignmentGroup");
+
+            expect (tracksFile.replaceWithText (juce::JSON::toString (tracksJson)));
+
+            MBoxPlaylists loadedPlaylists;
+            MBoxRig loadedRig;
+            MBoxBanks loadedBanks;
+            const auto result = storage.load (loadedPlaylists, loadedRig, loadedBanks);
+            expect (result.wasOk(), result.getErrorMessage());
+            expectEquals (loadedRig.m_liveLatencyWarningSamples, 32);
+            expect (! loadedRig.m_mixBuses[1].doesLiveBypassMaster());
+            expectEquals (loadedRig.m_insertLatencyBudget, 128, "the rest still loads");
+
+            if (! loadedPlaylists.empty() && ! loadedPlaylists[0]->getPlayers().empty())
+                expectEquals (loadedPlaylists[0]->getPlayers().front().m_alignmentGroup, 0);
         }
 
         beginTest ("Malformed files fail, naming the file");
@@ -125,6 +179,7 @@ private:
         guitar.setPhysicalInput (1);
         guitar.setDIOutput (6);
         guitar.setMonitored (true);
+        guitar.setAlignmentGroup (3);
         guitar.setBankSlotChange ({ 1, 1, 1, 0 }, { 1, 2 });
         guitar.setBankSlotChange ({ 17, 3, 1, 0 }, { 5, 5 });
         dynamic_cast<MBoxInfoTrack*> (song.getTrack (infoId))->addInfoClick ({ 8, 1, 1, 0 });
@@ -164,6 +219,8 @@ private:
         rig.m_device.m_bufferSize = 64;
         rig.m_insertLatencyBudget = 128;
         rig.m_slotLatencyBudget = 256;
+        rig.m_liveLatencyWarningSamples = 64;
+        rig.m_mixBuses[1].setLiveBypassesMaster (true);
 
         playlists.push_back (std::move (playlist));
         playlists.push_back (std::make_unique<MBoxPlaylist> ("Rehearsal"));

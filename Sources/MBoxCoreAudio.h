@@ -37,7 +37,8 @@ struct MBOX_EXPORT MBoxResult
 // Something that happened, for the UI and the TCP clients. m_name is the event name of the
 // protocol (transport, playlistLoading, playlistLoaded, songChanged, mixChanged,
 // deviceChanged, deviceLost, tunerChanged, tuner, analysisState, analysisProgress,
-// analysisCompleted, error) and m_json its data as a JSON object.
+// analysisCompleted, performance, loopbackResult, latency, error) and m_json its data as a JSON
+// object.
 //==============================================================================
 struct MBOX_EXPORT MBoxEvent
 {
@@ -72,32 +73,193 @@ struct MBOX_EXPORT MBoxDeviceInfo
     std::vector<std::string> m_outputNames;  // one per output channel
 };
 
-// The delay from a physical input to an output, in samples at m_sampleRate. Every path of the
-// loaded playlist is padded to the same latency, so a live input on mix bus b is heard
-// m_deviceInput + m_slotChains + m_inserts + m_masterChains[b - 1] + m_deviceOutput after it
-// reaches the interface.
+// The delay from a physical input to an output, in samples at m_sampleRate. A live input
+// carries only its own latency: on mix bus b it is heard m_deviceInput + its slot chain + its
+// inserts on b + its alignment padding on b + m_masterChains[b - 1] (none when the bus's live
+// inputs bypass its master) + m_deviceOutput after it reaches the interface.
+// Recorded material (WAVs, clicks, MIDI, DMX) is read ahead instead, so it is heard on the
+// transport position whatever the plugins: m_recordedReadAhead and m_masterAlignment are for
+// information only (they cost no live latency, only a short priming after a jump).
 struct MBOX_EXPORT MBoxLatencyInfo
 {
+    // One live input: a player of the loaded playlist (a physical track in every song)
+    struct LiveInput
+    {
+        int m_playerId { 0 };           // the playlist player (MBoxPlaylistTrack id)
+        int m_trackId { 0 };            // its physical track in the current song, 0 when none
+        std::string m_name;             // the player's name
+        int m_input { 0 };              // 0-based device input
+        int m_slotChain { 0 };          // the bank slot chain in use at the transport position (its plugins)
+        std::vector<int> m_inserts;     // its track's inserts in the current song (their plugins), one per mix bus
+        int m_alignmentGroup { 0 };     // 0: none
+        // Per mix bus: the padding its alignment group adds (on its slot chain and inserts), so
+        // the group's members stay aligned. 0 outside a group.
+        std::vector<int> m_alignmentPadding;
+    };
+
+    // A plugin chain on a live path whose latency (its plugins') exceeds m_warningThreshold: a
+    // bank slot chain a live input uses (m_playerId, m_bank, m_slot), a physical track's inserts
+    // in a song of the loaded playlist (m_playerId, m_song, m_trackId, m_bus), or the master
+    // chain of a bus with live inputs that don't bypass it (m_bus). m_name: the bank slot's,
+    // the track's or the bus's name.
+    struct Warning
+    {
+        enum class Kind { SlotChain, Insert, Master };
+
+        Kind m_kind { Kind::SlotChain };
+        int m_playerId { 0 };
+        int m_trackId { 0 };
+        std::string m_song;
+        int m_bus { 0 };
+        int m_bank { 0 };
+        int m_slot { 0 };
+        std::string m_name;
+        int m_latency { 0 };
+    };
+
     double m_sampleRate { 0.0 };
     // As the driver reports them: converters, safety offset and one buffer each. 0 without a device.
     int m_deviceInput { 0 };
     int m_deviceOutput { 0 };
     bool m_playlistLoaded { false };    // the plugin latencies are 0 without a loaded playlist
-    int m_slotChains { 0 };             // bank slot chains, padded to the longest (or the rig's budget)
-    int m_inserts { 0 };                // physical track inserts, padded the same way
     std::vector<int> m_masterChains;    // one per mix bus
+    // One per mix bus: whether its live inputs bypass its master chain (MBoxCoreAudio::setLiveBypassesMaster)
+    std::vector<bool> m_liveBypassesMaster;
+    std::vector<LiveInput> m_liveInputs;
+    int m_recordedReadAhead { 0 };      // the recorded tracks' inserts are padded to this (the rig's insert budget at least)
+    int m_masterAlignment { 0 };        // the longest master chain: recorded audio is read that much further ahead
+    int m_warningThreshold { 0 };       // the rig's live latency warning threshold (0: no warnings)
+    std::vector<Warning> m_warnings;
 
-    // The whole input-to-output delay on a mix bus (1-based)
+    // A live input's whole input-to-output delay on a mix bus (1-based); 0 for an index out of range
+    int getInputTotalSamples (size_t input, int bus) const noexcept
+    {
+        if (input >= m_liveInputs.size())
+            return 0;
+
+        const auto& live = m_liveInputs[input];
+        return m_deviceInput + live.m_slotChain + perBus (live.m_inserts, bus) + perBus (live.m_alignmentPadding, bus)
+             + getLiveMaster (bus) + m_deviceOutput;
+    }
+
+    double getInputTotalMilliseconds (size_t input, int bus) const noexcept
+    {
+        return toMilliseconds (getInputTotalSamples (input, bus));
+    }
+
+    // The worst live input's delay on a mix bus (1-based): without live inputs, what one with
+    // no latent plugin would get (device and master chain, unless bypassed)
     int getTotalSamples (int bus) const noexcept
     {
-        const auto master = bus >= 1 && bus <= (int) m_masterChains.size() ? m_masterChains[(size_t) bus - 1] : 0;
-        return m_deviceInput + m_slotChains + m_inserts + master + m_deviceOutput;
+        int total = m_deviceInput + getLiveMaster (bus) + m_deviceOutput;
+
+        for (size_t i = 0; i < m_liveInputs.size(); ++i)
+            total = getInputTotalSamples (i, bus) > total ? getInputTotalSamples (i, bus) : total;
+
+        return total;
     }
 
     double getTotalMilliseconds (int bus) const noexcept
     {
-        return m_sampleRate > 0.0 ? 1000.0 * getTotalSamples (bus) / m_sampleRate : 0.0;
+        return toMilliseconds (getTotalSamples (bus));
     }
+
+    // The master latency a live input gets on a mix bus (1-based): 0 when it bypasses the master
+    int getLiveMaster (int bus) const noexcept
+    {
+        const auto bypassed = bus >= 1 && bus <= (int) m_liveBypassesMaster.size() && m_liveBypassesMaster[(size_t) bus - 1];
+        return bypassed ? 0 : perBus (m_masterChains, bus);
+    }
+
+private:
+    static int perBus (const std::vector<int>& values, int bus) noexcept
+    {
+        return bus >= 1 && bus <= (int) values.size() ? values[(size_t) bus - 1] : 0;
+    }
+
+    double toMilliseconds (int samples) const noexcept
+    {
+        return m_sampleRate > 0.0 ? 1000.0 * samples / m_sampleRate : 0.0;
+    }
+};
+
+// How the audio callback keeps up, for validating a buffer size (see getPerformance()). Every
+// block (device callback, or the null device's 256-frame chunks) is timed around the renderer.
+// Durations in microseconds; a load is the time spent divided by the audio time processed
+// (1.0: the whole buffer period, a dropout above).
+struct MBOX_EXPORT MBoxPerformanceInfo
+{
+    bool m_device { false };            // a real device runs (false: the null device)
+    double m_sampleRate { 0.0 };
+    int m_bufferSize { 0 };             // what the device really runs (the null device: 256)
+    int m_requestedBufferSize { 0 };    // what was asked for (saved, or 64 by default); 0 without a device
+    // As the driver reports them (converters, safety offset and one buffer each). 0 without a device.
+    int m_inputLatencySamples { 0 };
+    int m_outputLatencySamples { 0 };
+    double m_inputLatencyMs { 0.0 };
+    double m_outputLatencyMs { 0.0 };
+
+    // The last window of about one second. m_windowValid is false until the first one ends
+    // (about a second after the device opened); the figures below are 0 until then.
+    bool m_windowValid { false };
+    double m_callbackMeanUs { 0.0 };
+    double m_callbackMaxUs { 0.0 };
+    double m_load { 0.0 };              // over the whole window
+    double m_peakLoad { 0.0 };          // of the slowest block in the window
+
+    // Since the device opened, or the last resetPerformance()
+    double m_allTimeMaxUs { 0.0 };
+    std::int64_t m_overruns { 0 };      // blocks that took longer than their own duration
+    std::int64_t m_blocks { 0 };        // blocks processed
+    // The driver's own xrun count; empty when the driver doesn't report one (CoreAudio and ALSA
+    // don't; ASIO and WASAPI do) or without a device
+    std::optional<int> m_driverXruns;
+    // JUCE's AudioDeviceManager count: the driver's (when reported) plus JUCE's own estimate
+    // from the callback timing. 0 without a device.
+    int m_juceXruns { 0 };
+    double m_cpuUsage { 0.0 };          // JUCE's AudioDeviceManager::getCpuUsage(), 0 to 1 (0 without a device)
+    // MIDI messages the renderer dropped because its queue to the MIDI sender was full (since
+    // startup, or the last resetPerformance())
+    std::int64_t m_droppedMidi { 0 };
+    // Pre-rendering: the times a recorded track on a bus wasn't rendered in time and played
+    // silence for a block (since startup, or the last resetPerformance()); 0 without pre-rendering
+    std::int64_t m_stemUnderruns { 0 };
+    // Live strips in parallel (MBoxCoreOptions::m_liveThreads): the threads processing them now,
+    // the audio thread included (1: serial), and those of them (the audio thread aside) in the
+    // device's audio workgroup (macOS; 0 elsewhere and without a device). Over the last window:
+    // whether the live strips mostly ran on the pool (the automatic serial rule runs light ones
+    // on the audio thread alone), the share of the live stages that did (0 to 1), and the share
+    // of the live jobs the pool's other threads took (0 to 1; the audio thread took the rest).
+    int m_liveThreads { 1 };
+    int m_liveWorkgroupThreads { 0 };
+    bool m_liveParallel { false };
+    double m_liveParallelShare { 0.0 };
+    double m_liveWorkerShare { 0.0 };
+};
+
+// The outcome of measureLoopbackLatency(). Channels are 1-based.
+struct MBOX_EXPORT MBoxLoopbackResult
+{
+    bool m_ok { false };
+    std::string m_message;              // why it failed, or a one-line summary
+    int m_outputChannel { 0 };
+    int m_inputChannel { 0 };
+    double m_sampleRate { 0.0 };
+    int m_bufferSize { 0 };
+    // Measured: from writing a sample to the output buffer to reading it back from the input
+    // buffer, the whole round trip (both buffers, converters, cable). 0 when it failed.
+    int m_measuredSamples { 0 };
+    double m_measuredMs { 0.0 };
+    // The driver's input + output latency, which the measurement checks
+    int m_reportedSamples { 0 };
+    double m_reportedMs { 0.0 };
+    int m_differenceSamples { 0 };      // measured - reported
+    double m_differenceMs { 0.0 };
+    // Confidence: the correlation peak over its RMS elsewhere, in dB. Below 20 dB the
+    // measurement fails. Also how many of the repetitions found the same delay (within 1 sample).
+    double m_peakToNoiseDb { 0.0 };
+    int m_repetitionsAgreeing { 0 };
+    int m_repetitions { 0 };
 };
 
 // Which effect chain an effect call refers to. Numbers are 1-based.
@@ -121,6 +283,21 @@ struct MBOX_EXPORT MBoxEffectInfo
     std::string m_format;       // "VST3" or "AudioUnit"
     std::string m_category;     // the plugin's category ("EQ", "Dynamics"...), empty when unknown
     int m_position { 0 };       // 0-based, in processing order
+    // The latency the running plugin reports now, in samples (the longest of its instances
+    // when a bank slot runs on several inputs); 0 when it isn't running (playlist not loaded)
+    int m_latencySamples { 0 };
+};
+
+// The current latency of a running effect chain (see MBoxCoreAudio::getEffectChainLatency)
+struct MBOX_EXPORT MBoxEffectChainLatency
+{
+    bool m_running { false };   // false: the chain isn't running (playlist not loaded), the figures are 0
+    int m_latencySamples { 0 }; // its plugins' total, as they report it now (the longest instance for a bank slot)
+    int m_padding { 0 };        // the delay added to it (a recorded track's read-ahead, an alignment group)
+    // Whether it is a live latency offender: on a live path (a bank slot chain, a physical
+    // track's inserts, the master of a bus with live inputs that don't bypass it) with a
+    // latency above the rig's warning threshold (MBoxCoreAudio::getLiveLatencyWarning)
+    bool m_warning { false };
 };
 
 // A plugin parameter. Plugins only reliably expose a normalised value; m_physicalValue is set
@@ -166,6 +343,35 @@ struct MBOX_EXPORT MBoxCoreOptions
     std::string m_dataDirectory;      // empty: ONE_BOX_DATA_DIR, or <user home>/OneBox
     int m_tcpPort { -1 };             // -1: ONE_BOX_DATA_TCP_PORT, or 5050. 0: no TCP server
     bool m_openAudioDevice { true };  // false runs without audio (tests)
+    // Linux only (a no-op elsewhere): locks the process's memory, current and future, into RAM
+    // at startup (mlockall), so the audio thread never waits for a page fault. Needs a memlock
+    // limit large enough (ulimit -l, or limits.conf); a failure is logged and startup goes on.
+    bool m_lockMemory { false };
+    // Pre-rendering: worker threads render the recorded tracks (WAVs and info clicks, through
+    // their inserts) ahead of the playhead, so the audio callback only runs the live inputs,
+    // the metronome, the masters and the mix. Mix moves stay instant (they apply after the
+    // rendered audio); insert changes on a recorded track are heard m_preRenderAheadMs later.
+    // false renders everything in the audio callback.
+    bool m_preRender { true };
+    int m_preRenderWorkers { 1 };          // 1 to 8 threads (each recorded track belongs to one)
+    double m_preRenderAheadMs { 40.0 };    // how far ahead of the playhead they render (10 to 500)
+    // With pre-rendering: the WAVs are memory-mapped instead of decoded into RAM, so a loaded
+    // playlist holds none of its audio (the system's file cache keeps what was read lately) and
+    // loads at once. Off on Windows by default: there a mapped file, and the folders holding it,
+    // can't be renamed or removed while the playlist is loaded (renaming a song, removing it).
+   #if defined (_WIN32)
+    bool m_mapAudioFiles { false };
+   #else
+    bool m_mapAudioFiles { true };
+   #endif
+    // The threads processing the live inputs' chains (slot chains and inserts), the audio thread
+    // included: 1 processes them all on the audio thread; 2 to 8 runs them side by side on a
+    // real-time pool started with the device (the device's audio workgroup on macOS; MMCSS "Pro
+    // Audio" on Windows; SCHED_RR on Linux when permitted), which buys headroom for heavy chains
+    // at small buffers. 0 chooses: min (3, performance cores - 2), at least 1. Light live chains
+    // (or fewer than 2 live inputs at work) still run on the audio thread alone; the output is the
+    // same either way.
+    int m_liveThreads { 0 };
 };
 
 //==============================================================================
@@ -290,6 +496,14 @@ class MBOX_EXPORT MBoxCoreAudio {
     // The device output (1-based, 0 for none) the player's DI goes to, after its bank slot.
     // Saved, and applied live with a short crossfade: no rebuild.
     MBoxResult setTrackDIOutput (int trackId, int output);
+    // The player's alignment group, 0 for none (1 to maxAlignmentGroups). The live inputs of one
+    // group stay sample-aligned with each other on every bus (two microphones on one source, a
+    // DI and a microphone): each member's path (slot chain plus inserts) is padded to the
+    // group's longest on that bus, over every slot the members can switch to and every song,
+    // so a member pays the group's worst latency. Saved; the loaded playlist is rebuilt in
+    // full (a short fade when audio sounds). Fails for a track that isn't a physical track, or
+    // while an analysis prepares or captures.
+    MBoxResult setTrackAlignmentGroup (int trackId, int group);
     // The instrument an audio or physical track of the selected song plays: the analysis
     // measures its capture points with that instrument's profiles. Saved; audio is unaffected.
     MBoxResult setTrackInstrument (int trackId, MBoxInstrumentType instrument);
@@ -298,6 +512,15 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setMetronomeVolume (int bus, double volumeDb);
     // Whether the metronome plays in a bus at all (rack-wide, saved in rig.json)
     MBoxResult setMetronomeInMix (int bus, bool on);
+    // Whether a bus's live inputs bypass its master chain (rack-wide, saved in rig.json; off by
+    // default). For in-ear mixes with a latent master (a limiter's look-ahead, a linear-phase
+    // EQ): the master chain then processes the recorded material only (WAVs, clicks, the
+    // metronome), and the live inputs join after it, so they get none of its latency AND none of
+    // its processing (no limiting, no EQ of the master); they still get the master volume and
+    // balance. Recorded material stays on the transport position. Applied live with a 10 ms
+    // crossfade, no rebuild. Fails during an analysis capture.
+    MBoxResult setLiveBypassesMaster (int bus, bool bypass);
+    bool getLiveBypassesMaster (int bus) const;
     // "off", "fourCountdownOnly" or "on", for the selected song
     MBoxResult setMetronomeState (const std::string& state);
     // The selected song's mix of one bus, as a JSON array of
@@ -328,6 +551,10 @@ class MBOX_EXPORT MBoxCoreAudio {
                                     const std::vector<std::pair<std::string, float>>& values);
     // The index of the effect with an instance id in a chain, -1 when it isn't there
     int findEffect (const MBoxEffectTarget& target, const std::string& instanceId) const;
+    // A chain's current latency (its running plugins', as they report it now: a change made in
+    // a plugin shows at once) and whether it is a live latency offender. Not running (the
+    // playlist isn't loaded): m_running false. Inserts are the selected song's.
+    MBoxEffectChainLatency getEffectChainLatency (const MBoxEffectTarget& target) const;
 
     // The installed plugins (the scanned list), for adding effects
     std::vector<MBoxAvailableEffect> getAvailableEffects() const;
@@ -363,9 +590,19 @@ class MBOX_EXPORT MBoxCoreAudio {
     std::vector<std::string> getAvailableDeviceTypes() const;
     std::vector<std::string> getAvailableDeviceNames (const std::string& type, bool forInput) const;
     MBoxDeviceInfo getCurrentDevice() const;
-    // The current input-to-output latency: the device's, and the loaded playlist's plugins'.
-    // Cheap (cached values), so a UI can poll it.
+    // The current input-to-output latency: the device's, and per live input of the loaded
+    // playlist its own plugins' (its slot chain at the transport position and its inserts in the
+    // current song), its alignment padding and its bus's master (unless bypassed), with the live
+    // latency warnings. Cheap (no rebuild; plugin latencies as they report them now, so a live
+    // chain's latency change shows at once), so a UI can poll it. A latency event carries the
+    // same figures whenever one of them changes (at most 4 times per second).
     MBoxLatencyInfo getLatency() const;
+    // The live latency warning threshold in samples (rack-wide, saved in rig.json; 32 by
+    // default, 0 disables the warnings, at most MBoxRig::maxLiveLatencyWarning): a chain on a
+    // live path whose plugins' latency exceeds it is listed in MBoxLatencyInfo::m_warnings and
+    // logged once when it appears. No rebuild.
+    MBoxResult setLiveLatencyWarning (int samples);
+    int getLiveLatencyWarning() const;
     std::vector<int> getAvailableBufferSizes() const;
     // Empty names mean the type's default devices. Fails for a device that can't be opened or
     // doesn't support 44100 Hz: the previous device is then opened again (or, when even that
@@ -373,6 +610,30 @@ class MBOX_EXPORT MBoxCoreAudio {
     MBoxResult setAudioDevice (const std::string& type, const std::string& inputDevice, const std::string& outputDevice);
     // On failure the previous buffer size is restored
     MBoxResult setBufferSize (int bufferSize);
+
+    //==========================================================================
+    // Performance and latency measurement
+    //
+    // The audio callback's timing, xruns and the device's real settings. Cheap (atomics read),
+    // so a UI can poll it. performance events carry the same figures about once a second, and
+    // at once when the overrun or xrun count grows.
+    MBoxPerformanceInfo getPerformance() const;
+    // Restarts the figures counted since the device opened (all-time maximum, overruns, blocks,
+    // xruns). The window figures carry on.
+    MBoxResult resetPerformance();
+
+    // Measures the real round trip from a device output to a device input (1-based), which the
+    // user has patched together with a cable: a burst at about -12 dBFS plays on the output
+    // four times over one second (the output's other sound is replaced meanwhile), the input
+    // is recorded, and the delay found by cross-correlation. Fails at once when no real device
+    // is open, the transport isn't stopped, an analysis captures, a channel doesn't exist, or
+    // a measurement already runs. Otherwise the outcome arrives about a second later on the
+    // message thread: as a loopbackResult event, and through onResult when given. It fails
+    // ("No signal found") without a clear signal within about 2 s, and when the transport
+    // starts or the device restarts meanwhile.
+    MBoxResult measureLoopbackLatency (int outputChannel, int inputChannel,
+                                       std::function<void (const MBoxLoopbackResult&)> onResult = {});
+    bool isMeasuringLoopbackLatency() const;
 
     //==========================================================================
     // MIDI and DMX tracks (edited through getSongInstance(), like the other tracks). MIDI

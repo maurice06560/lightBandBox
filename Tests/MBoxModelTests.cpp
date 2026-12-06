@@ -265,6 +265,25 @@ public:
             expect (playlist.applySongEdit (a, playersChanged).failed());
             expectEquals (MBoxPlaylist::getPlayerTrack (a, maurice)->getName(), juce::String ("Momo"));
 
+            // The alignment group: none by default, set once for every song, edited in a song too
+            expectEquals (playlist.getPlayer (maurice)->m_alignmentGroup, 0);
+            expect (playlist.setPlayerAlignmentGroup (maurice, 2).wasOk());
+            expect (playlist.setPlayerAlignmentGroup (maurice, maxAlignmentGroups + 1).failed());
+            expect (playlist.setPlayerAlignmentGroup (maurice, -1).failed());
+            expectEquals (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("C"), maurice)->getAlignmentGroup(), 2);
+            MBoxPlaylist::getPlayerTrack (a, maurice)->setAlignmentGroup (4);
+            expect (playlist.applySongEdit (a, playersChanged).wasOk());
+            expectEquals (playlist.getPlayer (maurice)->m_alignmentGroup, 4);
+            expectEquals (MBoxPlaylist::getPlayerTrack (*playlist.getSongInstance ("B"), maurice)->getAlignmentGroup(), 4);
+            MBoxPlaylist::getPlayerTrack (a, maurice)->setAlignmentGroup (99);
+            expectEquals (MBoxPlaylist::getPlayerTrack (a, maurice)->getAlignmentGroup(), maxAlignmentGroups, "clamped");
+            MBoxPlaylist::getPlayerTrack (a, maurice)->setAlignmentGroup (4);
+
+            // The rig's latency policy defaults: warn above 32 samples, no master bypass
+            const MBoxRig rig;
+            expectEquals (rig.m_liveLatencyWarningSamples, 32);
+            expect (! rig.m_mixBuses[0].doesLiveBypassMaster() && ! rig.m_mixBuses[1].doesLiveBypassMaster());
+
             // Removed from one song: removed from all
             expect (a.removeTrack (a.findTrack ("Bass")->getId()).wasOk());
             expect (playlist.applySongEdit (a, playersChanged).wasOk());

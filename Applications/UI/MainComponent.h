@@ -19,7 +19,9 @@
         [                       status bar                       ]
 
     The status bar shows the last message on the left, and the data folder and the input to
-    output latency (on the selected mix bus) on the right.
+    output latency (on the selected mix bus) on the right: the slowest live input's, with each
+    input's figures and the live latency warnings in its tooltip (in the warning colour while
+    there are warnings). It follows the library's latency events.
 
     While a playlist loads, a modal overlay shows its progress and blocks the rest of the app.
 
@@ -33,6 +35,7 @@
     change), Cmd-C / Cmd-V copy and paste the selected playlist.
 */
 class MainComponent final : public juce::Component,
+                            public juce::TooltipClient,
                             private Session::Listener
 {
 public:
@@ -63,9 +66,12 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;
+    /** Over the latency in the status bar: every live input's figures and the warnings. */
+    juce::String getTooltip() override;
 
 private:
     void sessionChanged() override;
+    void sessionLatencyChanged() override  { sessionChanged(); }
     void updateLatencyText();
     void showInList (Session::ListTab, const Bar&) override;
     /** Shows the Tuner window while the tuner is on, whoever switched it (this UI or TCP). */
@@ -84,6 +90,9 @@ private:
     LoadingOverlay m_loadingOverlay { m_session };   // over everything, while a playlist loads
 
     juce::String m_latencyText;   // bottom right of the status bar
+    juce::String m_latencyDetails;                // its tooltip
+    bool m_latencyWarning = false;                // there are live latency warnings
+    juce::Rectangle<int> m_latencyBounds;         // where paint() drew it
 
     bool m_browserShown = true;
     bool m_editorShown = false;   // hidden at startup
