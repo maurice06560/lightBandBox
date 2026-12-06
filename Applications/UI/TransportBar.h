@@ -4,7 +4,7 @@
 #include "UIHelpers.h"
 
 /** Top bar: transport buttons, position readouts (bar, time, tempo and signature at the playhead),
-    metronome toggle, and the app actions (Save, Banks, Audio device, Tuner, Analysis).
+    and the app actions (Save, Banks, Audio device, Tuner, Analysis).
 
     Analysis mode (Docs/AnalysisUIPlan.md §2): the Analysis toggle lights red; Play (red too)
     is enabled once the analysis end is set and starts the analysis; Stop is enabled only
@@ -50,7 +50,6 @@ private:
     ui::IconButton m_mixerToggle { ui::IconButton::Icon::Mixer, ui::Button::Variant::Standard, true };
     ui::IconButton m_play { ui::IconButton::Icon::Play, ui::Button::Variant::Accent };
     ui::IconButton m_stop { ui::IconButton::Icon::Stop };
-    ui::IconButton m_metronome { ui::IconButton::Icon::Metronome, ui::Button::Variant::Standard, true };
 
     ui::Label m_songTitle { {}, ui::Label::Style::Title };
     ui::Label m_songCaption { {}, ui::Label::Style::Caption };

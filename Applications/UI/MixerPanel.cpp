@@ -724,8 +724,7 @@ void MixerPanel::sessionChanged()
             if (UIHelpers::hasMix (track->getType()))   // MIDI and DMX have nothing to mix
                 ids.push_back (track->getId());
 
-        if (showsClick (*song))
-            ids.push_back (Strip::clickId);
+        ids.push_back (Strip::clickId);
 
         ids.push_back (Strip::masterId);
     }
@@ -866,8 +865,7 @@ void MixerPanel::rebuildStrips()
             m_strips.push_back (std::move (strip));
         }
 
-        // The metronome's level in this bus, live (rack-wide, like the bus)
-        if (showsClick (*song))
+        // The metronome's level in this bus, live (rack-wide, like the bus); always shown
         {
             auto click = std::make_unique<Strip> (m_session, m_pluginWindows, Strip::clickId, juce::Colour (0xff8a6fc9));
             auto* clickPtr = click.get();
@@ -923,11 +921,6 @@ void MixerPanel::rebuildStrips()
     }
 
     layoutStrips();
-}
-
-bool MixerPanel::showsClick (const MBoxSong& song) const
-{
-    return song.getMetronomeState() != MetronomeState::Off;
 }
 
 juce::String MixerPanel::outputsText (Session& session, std::pair<int, int> outputs)

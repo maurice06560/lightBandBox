@@ -17,8 +17,9 @@ struct MBoxClickEvent
 //==============================================================================
 // The synthesised click sounds, rendered once into short mono buffers.
 // - Metronome: a sine "beep" with a fast decay; the accented click (beat 1) is higher and louder.
-// - Info: a two-tone "woodblock" with a sharper attack, so cue clicks are easy to tell apart
-//   from the metronome when both play.
+// - Info (cues): metallic, noisy cymbal sounds above 4 kHz, so they cut through even a loud
+//   metronome: beat 1 is a long crash with a ringing bell, the other beats short hi-hat ticks.
+//   Each is scaled to the RMS of the matching metronome click once centred (-3 dB pan law).
 //==============================================================================
 class MBoxClickSounds
 {

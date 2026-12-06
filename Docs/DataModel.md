@@ -466,7 +466,8 @@ struct MBoxPlayerStrip           // a player's runtime part, shared by every son
   `Continue` goes on to the next song after `m_endStopDelay` seconds and that song's count-in.
   After the last song, playback stops. Between songs, only the count-in clicks sound.
 - The metronome clicks every beat-unit, beat 1 accented; the count-in is 4 beat-units at the
-  left locator's tempo and signature. Info clicks sound different from the metronome.
+  left locator's tempo and signature. Info clicks (cues) are cymbal-like sounds above 4 kHz,
+  as loud as the metronome: a crash on beat 1, short ticks on the other beats.
 - Live inputs sound while playing. Monitored ones also sound while stopped or paused, and ignore
   the transport fade, so play, pause and stop don't interrupt them; switching monitoring fades
   over 10 ms. The transport fade is applied to each source after its inserts (and to the DI

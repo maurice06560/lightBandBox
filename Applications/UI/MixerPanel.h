@@ -5,8 +5,8 @@
 #include "UIHelpers.h"
 
 /** Bottom mixer, showing the selected mix bus (Session::getSelectedBus()): one channel strip per
-    track of the selected song (inserts, balance, fader, mute / solo), a Metronome strip while the
-    song's metronome isn't off (its level in this bus, rack-wide), and the bus's master strip
+    track of the selected song (inserts, balance, fader, mute / solo), a Metronome strip, always
+    shown (its level in this bus, rack-wide), and the bus's master strip
     (master chain, balance, volume and the outputs the bus goes to, rack-wide). SubmixPanel, next
     to it, selects the bus.
 
@@ -54,9 +54,6 @@ private:
     void beginGroupDrag (int trackId);
     void applyGroupDrag (int trackId);
     Strip* findStrip (int trackId) const;
-
-    /** The click has a strip while the selected song's metronome isn't off. */
-    bool showsClick (const MBoxSong& song) const;
 
     Session& m_session;
     PluginWindows& m_pluginWindows;

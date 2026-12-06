@@ -832,7 +832,7 @@ void MBoxRenderer::renderSegment (MBoxSongPlayer& song, const float* const* inpu
         auto& settings = m_buses[(size_t) bus];
         auto* left = m_busBuffers.getWritePointer (bus * 2);
         auto* right = m_busBuffers.getWritePointer (bus * 2 + 1);
-        const auto metronomeGain = settings.m_metronomeGain.load (std::memory_order_relaxed) * minusThreeDb;
+        const auto metronomeGain = settings.m_metronomeGain.load (std::memory_order_relaxed);
 
         juce::FloatVectorOperations::addWithMultiply (left, click, metronomeGain, numFrames);
         juce::FloatVectorOperations::addWithMultiply (right, click, metronomeGain, numFrames);

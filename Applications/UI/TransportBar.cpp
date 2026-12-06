@@ -4,7 +4,7 @@
 TransportBar::TransportBar (Session& session)
     : m_session (session)
 {
-    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_mixerToggle, &m_play, &m_stop, &m_metronome, &m_songTitle, &m_songCaption, &m_mixBus,
+    for (auto* c : std::initializer_list<juce::Component*> { &m_browserToggle, &m_editorToggle, &m_mixerToggle, &m_play, &m_stop, &m_songTitle, &m_songCaption, &m_mixBus,
                                                               &m_position, &m_time, &m_tempo, &m_signature,
                                                               &m_positionCaption, &m_timeCaption, &m_tempoCaption, &m_signatureCaption,
                                                               &m_save, &m_banks, &m_audio, &m_tuner, &m_analysis })
@@ -25,7 +25,6 @@ TransportBar::TransportBar (Session& session)
 
     m_play.setTooltip ("Play from the edit cursor / pause / resume (space); Ctrl-Space restarts from the edit cursor");
     m_stop.setTooltip ("Stop (S); the next play starts again from the edit cursor");
-    m_metronome.setTooltip ("Metronome on/off for this song (the count-in only setting is in the Song editor)");
     m_save.setTooltip ("Changes are saved automatically about a second later; this saves at once (Cmd-S)");
     m_banks.setTooltip ("Edit the banks and their effect chains");
     m_audio.setTooltip ("Choose the audio device");
@@ -33,14 +32,6 @@ TransportBar::TransportBar (Session& session)
 
     m_play.onClick = [this] { togglePlayPause(); };
     m_stop.onClick = [this] { stop(); };
-    m_metronome.onClick = [this]
-    {
-        const auto on = m_metronome.getToggleState();
-
-        if (m_session.setMetronomeState (on ? MetronomeState::On : MetronomeState::Off).failed())
-            sessionChanged();   // put the button back
-    };
-
     m_save.onClick  = [this] { m_session.saveAll(); };
     m_banks.onClick = [this] { if (onShowBanks != nullptr) onShowBanks(); };
     m_audio.onClick = [this] { if (onShowAudioDevice != nullptr) onShowAudioDevice(); };
@@ -178,8 +169,6 @@ void TransportBar::resized()
     }
 
     area.removeFromRight (16);
-    m_metronome.setBounds (area.removeFromRight (52));
-    area.removeFromRight (16);
 
     // Readouts in the centre, captions underneath.
     const int readoutWidths[] { 130, 110, 110, 80 };
@@ -218,7 +207,6 @@ void TransportBar::sessionChanged()
                                    + " track(s), " + juce::String (song->getTotalBar()) + " bars"
                                    + (m_session.isSelectionLoaded() ? juce::String() : juce::String ("  |  loading...")),
                                juce::dontSendNotification);
-        m_metronome.setToggleState (song->getMetronomeState() != MetronomeState::Off, juce::dontSendNotification);
     }
     else
     {
@@ -229,7 +217,6 @@ void TransportBar::sessionChanged()
     if (m_session.isAnalysisMode() && song != nullptr)
         m_songCaption.setText (analysisCaption(), juce::dontSendNotification);
 
-    m_metronome.setEnabled (song != nullptr);
     updateButtons();
     updateReadouts();
 }
